@@ -1227,6 +1227,8 @@ export default function Pedidos() {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingPedido, setEditingPedido] = useState(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
 
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, type: 'save', title: '', details: [], onConfirm: null });
   const openConfirm = (type, title, details, onConfirm) => setConfirmModal({ isOpen: true, type, title, details, onConfirm });
@@ -1601,6 +1603,43 @@ export default function Pedidos() {
     return Math.max(0, bruto - (bruto * percDesconto) / 100);
   };
 
+  const filteredPedidos = useMemo(() => {
+    const term = (searchQuery || '').trim().toLowerCase();
+    return pedidos.filter((p) => {
+      if (statusFilter !== 'all' && (p.status || 'pending') !== statusFilter) {
+        return false;
+      }
+      if (!term) return true;
+
+      const docId = formatId(p.id, p.tipo).toLowerCase();
+      const rawId = String(p.id || '').toLowerCase();
+      const cliNome = String(p.cliente?.nome || '').toLowerCase();
+      const cliTel = String(p.cliente?.telefone || '').toLowerCase();
+      const cliEmail = String(p.cliente?.email || '').toLowerCase();
+      const cliEnd = String(p.cliente?.endereco || '').toLowerCase();
+      const cliObs = String(p.cliente?.obs || '').toLowerCase();
+      const dateStr = p.createdAt ? new Date(p.createdAt).toLocaleDateString('pt-BR').toLowerCase() : '';
+      const valStr = fmt(totalPedido(p)).replace('.', ',');
+      const itemsMatch = Array.isArray(p.itens) && p.itens.some((it) =>
+        String(it.nomePeca || '').toLowerCase().includes(term) ||
+        String(it.indiceFt || '').toLowerCase().includes(term)
+      );
+
+      return (
+        docId.includes(term) ||
+        rawId.includes(term) ||
+        cliNome.includes(term) ||
+        cliTel.includes(term) ||
+        cliEmail.includes(term) ||
+        cliEnd.includes(term) ||
+        cliObs.includes(term) ||
+        dateStr.includes(term) ||
+        valStr.includes(term) ||
+        itemsMatch
+      );
+    });
+  }, [pedidos, searchQuery, statusFilter]);
+
 
   return (
     <>
@@ -1616,7 +1655,73 @@ export default function Pedidos() {
         </div>
 
         <div className="card">
-          <h3 className="list-title">📋 Histórico de Documentos</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
+            <h3 className="list-title" style={{ margin: 0 }}>
+              📋 Histórico de Documentos ({filteredPedidos.length}{filteredPedidos.length !== pedidos.length ? ` de ${pedidos.length}` : ''})
+            </h3>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap', flex: '1 1 420px', justifyContent: 'flex-end' }}>
+              <div style={{ position: 'relative', flex: '1 1 280px', maxWidth: '460px' }}>
+                <input
+                  type="text"
+                  placeholder="🔍 Buscar pedido por cliente, nº (P-001), peça/FT, telefone ou data..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '0.55rem 2.1rem 0.55rem 0.85rem',
+                    borderRadius: '8px',
+                    border: '1.5px solid var(--border-color)',
+                    background: 'var(--bg-primary)',
+                    color: 'var(--text-primary)',
+                    fontSize: '0.86rem'
+                  }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    title="Limpar busca"
+                    style={{
+                      position: 'absolute',
+                      right: '8px',
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      background: 'transparent',
+                      border: 'none',
+                      color: 'var(--text-muted)',
+                      cursor: 'pointer',
+                      fontSize: '0.95rem',
+                      fontWeight: 700,
+                      padding: '2px 5px'
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                style={{
+                  padding: '0.55rem 0.75rem',
+                  borderRadius: '8px',
+                  border: '1.5px solid var(--border-color)',
+                  background: 'var(--bg-primary)',
+                  color: 'var(--text-primary)',
+                  fontSize: '0.84rem',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                <option value="all">Todos os Status</option>
+                <option value="pending">⏳ Pendentes</option>
+                <option value="paid">✅ Pagos</option>
+                <option value="refused">❌ Recusados</option>
+              </select>
+            </div>
+          </div>
 
           {loading ? (
             <div className="empty-state" style={{padding: '3rem 0'}}>
@@ -1628,6 +1733,19 @@ export default function Pedidos() {
               <div className="empty-icon">📄</div>
               <p>Nenhum documento gerado ainda.</p>
               <p className="empty-sub">Clique em <strong>"+ Novo Documento"</strong> para começar.</p>
+            </div>
+          ) : filteredPedidos.length === 0 ? (
+            <div className="empty-state" style={{ padding: '2.5rem 0' }}>
+              <div className="empty-icon">🔍</div>
+              <p>Nenhum pedido encontrado para o filtro informado.</p>
+              <button
+                type="button"
+                className="btn-outline btn-sm"
+                style={{ marginTop: '0.6rem' }}
+                onClick={() => { setSearchQuery(''); setStatusFilter('all'); }}
+              >
+                Limpar filtros
+              </button>
             </div>
           ) : (
             <div className="table-responsive">
@@ -1646,7 +1764,7 @@ export default function Pedidos() {
                   </tr>
                 </thead>
                 <tbody>
-                  {pedidos.map(p => (
+                  {filteredPedidos.map(p => (
                     <tr key={p.id}>
                       <td><span className="badge">{formatId(p.id, p.tipo)}</span></td>
                       <td>
