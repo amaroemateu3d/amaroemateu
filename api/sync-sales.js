@@ -1111,6 +1111,253 @@ async function executeBlackFridayRestore(allListings = []) {
 }
 
 // ============================================================================
+// AUTO-RENOVAÇÃO AUTOMÁTICA DE PROMOÇÕES (SHOPEE + MERCADO LIVRE)
+// ============================================================================
+
+async function autoRenewShopeePromos(tokenObj) {
+  const token = tokenObj.access_token;
+  const shopId = Number(tokenObj.ml_user_id);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ONE_DAY = 24 * 60 * 60;
+  const SIXTY_DAYS = 60 * ONE_DAY;
+
+  const [ongoingResp, upcomingResp] = await Promise.all([
+    shopeeSignedFetch('/api/v2/discount/get_discount_list', {
+      method: 'GET',
+      token,
+      shopId,
+      query: { discount_status: 'ongoing', page_no: 1, page_size: 50 }
+    }),
+    shopeeSignedFetch('/api/v2/discount/get_discount_list', {
+      method: 'GET',
+      token,
+      shopId,
+      query: { discount_status: 'upcoming', page_no: 1, page_size: 50 }
+    })
+  ]);
+
+  const ongoing = ongoingResp?.response?.discount_list || [];
+  const upcoming = upcomingResp?.response?.discount_list || [];
+
+  // Se já existe uma campanha futura (upcoming) agendada, não duplica
+  if (upcoming.length > 0) {
+    return { checked: true, renewed: false, reason: 'upcoming_already_scheduled' };
+  }
+
+  // Verifica se há campanhas ativas a menos de 24h de expirar
+  const expiringSoon = ongoing.filter(
+    (d) => Number(d.end_time || 0) > nowSec && Number(d.end_time) - nowSec <= ONE_DAY
+  );
+
+  let sourceDiscounts = expiringSoon;
+  let nextStartSec = 0;
+
+  if (expiringSoon.length > 0) {
+    const maxEnd = Math.max(...expiringSoon.map((d) => Number(d.end_time || nowSec)));
+    nextStartSec = maxEnd + 60; // inicia 1 minuto após o fim da atual (zero janela sem promo!)
+  } else if (ongoing.length === 0) {
+    // Nenhuma campanha ativa no momento — busca campanhas expiradas nos últimos 7 dias para reativar
+    const expiredResp = await shopeeSignedFetch('/api/v2/discount/get_discount_list', {
+      method: 'GET',
+      token,
+      shopId,
+      query: { discount_status: 'expired', page_no: 1, page_size: 30 }
+    });
+    const expired = expiredResp?.response?.discount_list || [];
+    sourceDiscounts = expired.filter(
+      (d) => Number(d.end_time || 0) >= nowSec - 7 * ONE_DAY
+    );
+    nextStartSec = nowSec + 120;
+  } else {
+    return { checked: true, renewed: false, activeCount: ongoing.length };
+  }
+
+  if (sourceDiscounts.length === 0) {
+    return { checked: true, renewed: false, reason: 'no_source_discounts' };
+  }
+
+  // Coleta todos os itens e preços promocionais das campanhas a renovar
+  const itemsById = new Map();
+  for (const src of sourceDiscounts) {
+    try {
+      const dd = await shopeeSignedFetch('/api/v2/discount/get_discount', {
+        method: 'GET',
+        token,
+        shopId,
+        query: { discount_id: src.discount_id, page_no: 1, page_size: 100 }
+      });
+      const list = dd?.response?.item_list || [];
+      for (const it of list) {
+        if (!it?.item_id) continue;
+        itemsById.set(Number(it.item_id), it);
+      }
+    } catch {
+      // ignora erro de campanha individual
+    }
+  }
+
+  if (itemsById.size === 0) {
+    return { checked: true, renewed: false, reason: 'no_items_in_source' };
+  }
+
+  const startIso = new Date(nextStartSec * 1000).toISOString().slice(0, 10);
+  const created = await shopeeSignedFetch('/api/v2/discount/add_discount', {
+    method: 'POST',
+    token,
+    shopId,
+    body: {
+      discount_name: `Auto-Renovação AM3D ${startIso}`,
+      start_time: nextStartSec,
+      end_time: nextStartSec + SIXTY_DAYS
+    }
+  });
+  const newDiscountId = created?.response?.discount_id;
+  if (!newDiscountId) {
+    return { checked: true, renewed: false, reason: 'failed_create_discount' };
+  }
+
+  let addedItems = 0;
+  let failedItems = 0;
+  for (const it of itemsById.values()) {
+    try {
+      const hasModels = Array.isArray(it.model_list) && it.model_list.length > 0;
+      const itemPayload = hasModels
+        ? {
+            item_id: Number(it.item_id),
+            purchase_limit: Number(it.purchase_limit || 0),
+            model_list: it.model_list
+              .filter((m) => Number(m.model_promotion_price || 0) > 0)
+              .map((m) => ({
+                model_id: Number(m.model_id),
+                model_promotion_price: Number(m.model_promotion_price)
+              }))
+          }
+        : {
+            item_id: Number(it.item_id),
+            purchase_limit: Number(it.purchase_limit || 0),
+            item_promotion_price: Number(it.item_promotion_price)
+          };
+
+      if (hasModels && (!itemPayload.model_list || itemPayload.model_list.length === 0)) continue;
+      if (!hasModels && !(itemPayload.item_promotion_price > 0)) continue;
+
+      await shopeeSignedFetch('/api/v2/discount/add_discount_item', {
+        method: 'POST',
+        token,
+        shopId,
+        body: {
+          discount_id: Number(newDiscountId),
+          item_list: [itemPayload]
+        }
+      });
+      addedItems++;
+    } catch {
+      failedItems++;
+    }
+  }
+
+  return {
+    checked: true,
+    renewed: true,
+    newDiscountId,
+    startAt: new Date(nextStartSec * 1000).toISOString(),
+    addedItems,
+    failedItems
+  };
+}
+
+async function autoRenewMlPromos(mlToken, allListings = []) {
+  // Roda a checagem de expiração do ML apenas 1x por dia (às 03h BRT) para manter o cron horário leve
+  const brNow = getBrazilNow();
+  if (brNow.getUTCHours() !== 3) {
+    return { checked: false, reason: 'scheduled_daily_03h' };
+  }
+
+  const mlRows = (allListings || []).filter(
+    (l) => l.platform === 'ml' && l.status === 'active' && l.ml_item_id && Number(l.price_promo || 0) > 0
+  );
+  if (mlRows.length === 0) return { checked: true, renewed: 0 };
+
+  const headers = {
+    Authorization: `Bearer ${mlToken.access_token}`,
+    'Content-Type': 'application/json'
+  };
+  const nowMs = Date.now();
+  const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
+  const brEnd = new Date(brNow.getTime() + 14 * 24 * 60 * 60 * 1000);
+  const startDate = `${brNow.toISOString().slice(0, 10)}T00:00:00`;
+  const finishDate = `${brEnd.toISOString().slice(0, 10)}T23:59:59`;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  let renewed = 0;
+  for (const row of mlRows) {
+    try {
+      const prResp = await fetch(
+        `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?app_version=v2`,
+        { headers }
+      );
+      if (!prResp.ok) continue;
+      const prData = await prResp.json().catch(() => []);
+      const promos = Array.isArray(prData) ? prData : (prData?.results || []);
+
+      const activePd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started');
+      const candPd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
+      const hasOtherActive = promos.some((p) => p.status === 'started' && p.type !== 'PRICE_DISCOUNT');
+
+      // Caso A: PRICE_DISCOUNT ativa mas vence em menos de 48h -> renova por +14 dias no mesmo preço
+      if (activePd && activePd.finish_date) {
+        const finMs = new Date(activePd.finish_date).getTime();
+        if (finMs > 0 && finMs - nowMs <= TWO_DAYS_MS) {
+          const keepPrice = Number(activePd.price || row.price_promo);
+          await fetch(
+            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
+            { method: 'DELETE', headers }
+          );
+          await sleep(1800);
+          const rePost = await fetch(
+            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?app_version=v2`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                promotion_type: 'PRICE_DISCOUNT',
+                deal_price: keepPrice,
+                start_date: startDate,
+                finish_date: finishDate
+              })
+            }
+          );
+          if (rePost.ok) renewed++;
+        }
+      } else if (!activePd && !hasOtherActive && candPd && Number(row.price_promo) > 0) {
+        // Caso B: Estava em promoção no sistema mas expirou (virou candidate) -> reativa no mesmo preço
+        const target = Number(row.price_promo);
+        const maxAllowed = Number(candPd.max_discounted_price || 0);
+        if (maxAllowed === 0 || target <= maxAllowed + 0.01) {
+          const rePost = await fetch(
+            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?app_version=v2`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                promotion_type: 'PRICE_DISCOUNT',
+                deal_price: target,
+                start_date: startDate,
+                finish_date: finishDate
+              })
+            }
+          );
+          if (rePost.ok) renewed++;
+        }
+      }
+    } catch {
+      // ignora erro individual
+    }
+  }
+  return { checked: true, renewed };
+}
+
+// ============================================================================
 // HANDLER PRINCIPAL
 // ============================================================================
 
@@ -1236,7 +1483,8 @@ export default async function handler(req, res) {
           overridesByFt: mlOverridesByFt
         });
         const mlStocksSynced = await syncMlListingsStocks(mlToken, allListings);
-        summary.ml = { ...mlRes, listingsStockSynced: mlStocksSynced };
+        const mlPromoRenew = await autoRenewMlPromos(mlToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
+        summary.ml = { ...mlRes, listingsStockSynced: mlStocksSynced, promoAutoRenew: mlPromoRenew };
         summary.stockDeductedUnits += mlRes.stockDeductedUnits;
         summary.stockRestoredUnits += mlRes.stockRestoredUnits;
       }
@@ -1264,7 +1512,8 @@ export default async function handler(req, res) {
           overridesByFt: shopeeOverridesByFt
         });
         const shopeeStocksSynced = await syncShopeeListingsStocks(shopeeToken, allListings);
-        summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced };
+        const shopeePromoRenew = await autoRenewShopeePromos(shopeeToken).catch((e) => ({ error: e?.message || String(e) }));
+        summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew };
         summary.stockDeductedUnits += shopeeRes.stockDeductedUnits;
         summary.stockRestoredUnits += shopeeRes.stockRestoredUnits;
       }
