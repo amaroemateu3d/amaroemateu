@@ -1306,9 +1306,21 @@ export async function removeMlSellerPromotion({
       }
     );
   } catch (err) {
+    // Se a promoção já tinha sido removida anteriormente (ex: tela desatualizada), não falha!
+    const listCheck = await loadPromosIfNeeded();
+    const stillStarted = listCheck.some(
+      (p) =>
+        p.status === 'started' &&
+        p.type === promotionType &&
+        (!promotionId || promotionId === promotionType || String(p.id) === String(promotionId))
+    );
+    if (!stillStarted) {
+      return { alreadyRemoved: true };
+    }
+
     // Se tentou sair de uma DEAL (Campanha Tradicional) mas há uma SMART (Desconto Inteligente) empilhada por cima, remove a SMART primeiro e depois a DEAL
     if (promotionType === 'DEAL' || promotionType === 'SELLER_CAMPAIGN') {
-      const list = await loadPromosIfNeeded();
+      const list = listCheck;
       const stackedSmart = list.filter(
         (p) =>
           p.status === 'started' &&

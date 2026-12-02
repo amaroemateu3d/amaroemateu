@@ -87,7 +87,22 @@ export async function mlProxyFetch(mlPathOrUrl, options = {}) {
 
   const proxyUrl = `/api/mlproxy?target=${encodeURIComponent(targetUrl)}`;
 
-  const resp = await fetch(proxyUrl, options);
+  const finalOptions = { ...options };
+  if (typeof finalOptions.body === 'string') {
+    const trimmedBody = finalOptions.body.trim();
+    if (trimmedBody.startsWith('{') || trimmedBody.startsWith('[')) {
+      const mergedHeaders = { ...(finalOptions.headers || {}) };
+      const hasContentType = Object.keys(mergedHeaders).some(
+        (k) => k.toLowerCase() === 'content-type'
+      );
+      if (!hasContentType) {
+        mergedHeaders['Content-Type'] = 'application/json';
+      }
+      finalOptions.headers = mergedHeaders;
+    }
+  }
+
+  const resp = await fetch(proxyUrl, finalOptions);
   const text = await resp.text();
   let data = null;
   try {

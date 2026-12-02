@@ -61,6 +61,10 @@ export default async function handler(req, res) {
         }
       } else {
         fetchOptions.body = req.body;
+        const rawStr = typeof req.body === 'string' ? req.body.trim() : '';
+        if ((rawStr.startsWith('{') || rawStr.startsWith('[')) && (!forwardHeaders['Content-Type'] || contentType.includes('text/plain'))) {
+          forwardHeaders['Content-Type'] = 'application/json';
+        }
       }
     }
 
