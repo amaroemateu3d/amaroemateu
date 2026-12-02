@@ -634,6 +634,7 @@ export default function AdsIa() {
               metrics,
               estoqueTotal: varStock,
               vendasMes: vendasMesFt,
+              adsUnits: Number(apiAdsForPeriod?.units || 0),
               soldQuantityTotal,
               competitor,
               promoInfo,
@@ -735,6 +736,7 @@ export default function AdsIa() {
               metrics,
               estoqueTotal: estoqueAnuncio,
               vendasMes: vendasMesFt,
+              adsUnits: Number(apiAdsForPeriod?.units || 0),
               soldQuantityTotal: soldQtyMl,
               competitor,
               promoInfo,
@@ -883,6 +885,7 @@ export default function AdsIa() {
           metrics,
           estoqueTotal,
           vendasMes: vendasMesFt,
+          adsUnits: Number(apiAdsForPeriod?.units || 0),
           soldQuantityTotal: soldQtySimple,
           competitor,
           promoInfo,
@@ -919,7 +922,6 @@ export default function AdsIa() {
 
     return expanded.filter((row) => {
       if (onlyCadastrados && !row.isCadastrado) return false;
-      if (statusFilter !== 'all' && row.aiRec.severity !== statusFilter) return false;
       if (searchTerm.trim()) {
         const q = searchTerm.toLowerCase();
         return (
@@ -944,18 +946,31 @@ export default function AdsIa() {
     adsMetricsMap,
     competitorMap,
     onlyCadastrados,
-    statusFilter,
     searchTerm,
     promosAdsCache,
     adsPeriod,
     rampState,
   ]);
 
-  // Totais do painel superior
+  const isRowSemPromo = (row) => {
+    const activePromos = Array.isArray(row.promoInfo?.activePromos) ? row.promoInfo.activePromos : [];
+    const promoPerc = Number(row.promoInfo?.promoPerc || 0);
+    return activePromos.length === 0 && promoPerc < 0.5;
+  };
+
+  // Lista filtrada pelo card de alerta clicado no topo
+  const displayedRows = useMemo(() => {
+    if (statusFilter === 'all') return analyzedRows;
+    if (statusFilter === 'sem_promo') return analyzedRows.filter(isRowSemPromo);
+    return analyzedRows.filter((row) => row.aiRec.severity === statusFilter);
+  }, [analyzedRows, statusFilter]);
+
+  // Totais do painel superior (sempre mostra todos os contadores mesmo com 1 filtro selecionado)
   const summaryStats = useMemo(() => {
     const baseList = analyzedRows;
     const criticos = baseList.filter((r) => r.aiRec.severity === 'critico').length;
     const atencao = baseList.filter((r) => r.aiRec.severity === 'atencao').length;
+    const semPromo = baseList.filter(isRowSemPromo).length;
     const oportunidades = baseList.filter((r) => r.aiRec.severity === 'oportunidade').length;
     const saudaveis = baseList.filter((r) => r.aiRec.severity === 'saudavel').length;
     const totalAdsGasto = baseList.reduce((acc, r) => acc + r.metrics.gastoAdsMes, 0);
@@ -963,6 +978,7 @@ export default function AdsIa() {
       total: baseList.length,
       criticos,
       atencao,
+      semPromo,
       oportunidades,
       saudaveis,
       totalAdsGasto,
@@ -2795,13 +2811,13 @@ export default function AdsIa() {
       )}
 
       {/* Cards de Resumo / Semáforo */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '12px' }}>
         <div
           className="card"
           onClick={() => setStatusFilter('all')}
           style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'all' ? '2px solid var(--accent-primary)' : undefined }}
         >
-          <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', fontWeight: 700 }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', fontWeight: 700 }}>
             PRODUTOS ANALISADOS
           </span>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '4px' }}>
@@ -2814,7 +2830,7 @@ export default function AdsIa() {
           onClick={() => setStatusFilter('critico')}
           style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'critico' ? '2px solid #DC2626' : undefined }}
         >
-          <span style={{ fontSize: '0.76rem', color: '#DC2626', fontWeight: 700 }}>
+          <span style={{ fontSize: '0.74rem', color: '#DC2626', fontWeight: 700 }}>
             🔴 ALERTA / ABAIXO DO PISO
           </span>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#DC2626', marginTop: '4px' }}>
@@ -2827,7 +2843,7 @@ export default function AdsIa() {
           onClick={() => setStatusFilter('atencao')}
           style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'atencao' ? '2px solid #D97706' : undefined }}
         >
-          <span style={{ fontSize: '0.76rem', color: '#D97706', fontWeight: 700 }}>
+          <span style={{ fontSize: '0.74rem', color: '#D97706', fontWeight: 700 }}>
             🟡 ABAIXO DA SAUDÁVEL
           </span>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#D97706', marginTop: '4px' }}>
@@ -2837,10 +2853,24 @@ export default function AdsIa() {
 
         <div
           className="card"
+          onClick={() => setStatusFilter('sem_promo')}
+          style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'sem_promo' ? '2px solid #7C3AED' : undefined }}
+          title="Filtrar anúncios que estão rodando sem promoção ativa neste canal"
+        >
+          <span style={{ fontSize: '0.74rem', color: '#7C3AED', fontWeight: 700 }}>
+            🏷️ SEM PROMOÇÃO
+          </span>
+          <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#7C3AED', marginTop: '4px' }}>
+            {summaryStats.semPromo}
+          </div>
+        </div>
+
+        <div
+          className="card"
           onClick={() => setStatusFilter('oportunidade')}
           style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'oportunidade' ? '2px solid #2563EB' : undefined }}
         >
-          <span style={{ fontSize: '0.76rem', color: '#2563EB', fontWeight: 700 }}>
+          <span style={{ fontSize: '0.74rem', color: '#2563EB', fontWeight: 700 }}>
             🎯 OPORTUNIDADES (PROMO / ATAQUE)
           </span>
           <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#2563EB', marginTop: '4px' }}>
@@ -2853,7 +2883,7 @@ export default function AdsIa() {
           onClick={() => setStatusFilter('saudavel')}
           style={{ padding: '1rem', cursor: 'pointer', border: statusFilter === 'saudavel' ? '2px solid #059669' : undefined }}
         >
-          <span style={{ fontSize: '0.76rem', color: '#059669', fontWeight: 700 }}>
+          <span style={{ fontSize: '0.74rem', color: '#059669', fontWeight: 700 }}>
             🟢 SAUDÁVEIS • GASTO ADS MÊS
           </span>
           <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#059669', marginTop: '4px' }}>
@@ -2934,7 +2964,7 @@ export default function AdsIa() {
                   cursor: 'pointer',
                 }}
               >
-                Limpar filtro ({statusFilter}) ×
+                Limpar filtro ({statusFilter === 'sem_promo' ? 'Sem Promoção' : statusFilter}) ×
               </button>
             )}
           </div>
@@ -2972,7 +3002,7 @@ export default function AdsIa() {
                 </tr>
               </thead>
               <tbody>
-                {analyzedRows.map((row) => {
+                {displayedRows.map((row) => {
                   const { metrics, aiRec, competitor } = row;
                   const isCritico = aiRec.severity === 'critico';
                   const isAtencao = aiRec.severity === 'atencao';

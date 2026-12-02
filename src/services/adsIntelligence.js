@@ -288,6 +288,7 @@ export function evaluateAiRecommendation(item, rules) {
     metrics,
     estoqueTotal,
     vendasMes,
+    adsUnits = 0,
     soldQuantityTotal,
     competitor,
     promoInfo,
@@ -332,8 +333,9 @@ export function evaluateAiRecommendation(item, rules) {
     };
   }
 
-  // 2. Corta-Sangria: Ads gastando sem vendas
-  if (gastoAdsMes >= Math.max(8, metrics.lucroLiquidoSemAds) && vendasMes === 0) {
+  // 2. Corta-Sangria: Ads gastando sem vendas (considera vendas do mês E vendas atribuídas no período de Ads para evitar falso alerta na virada de mês)
+  const effectiveVendasPeriodo = Math.max(Number(vendasMes || 0), Number(adsUnits || 0));
+  if (gastoAdsMes >= Math.max(8, metrics.lucroLiquidoSemAds) && effectiveVendasPeriodo === 0) {
     return {
       severity: 'critico',
       badge: '🔴 Corta-Sangria Ads',
