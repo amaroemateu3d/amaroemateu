@@ -1431,6 +1431,27 @@ export async function applyMlSellerPromotion({
     };
   }
 
+  // Se o candidato PRICE_DISCOUNT já informa max_discounted_price menor que o cleanTarget,
+  // o ML vai rejeitar por credibilidade (ERROR_CREDIBILITY_DISCOUNTED_PRICE).
+  // Retornamos imediatamente sem precisar disparar erro!
+  if (
+    eligible.type === 'PRICE_DISCOUNT' &&
+    eligible.status === 'candidate' &&
+    Number(eligible.max_discounted_price || 0) > 0 &&
+    cleanTarget > Number(eligible.max_discounted_price) + 0.01
+  ) {
+    return {
+      appliedAs: 'credibility_blocked',
+      maxCrediblePrice: Number(eligible.max_discounted_price),
+      minCrediblePrice: Number(eligible.min_discounted_price || 0),
+      originalPrice: Number(eligible.original_price || 0),
+      previousPromoPrice: null,
+      promoWasRemoved: false,
+      removedBlocking,
+      promoList,
+    };
+  }
+
   const payload = {
     deal_price: cleanTarget,
     promotion_type: eligible.type,
@@ -1449,6 +1470,12 @@ export async function applyMlSellerPromotion({
     payload.finish_date = `${brEnd.toISOString().slice(0, 10)}T23:59:59`;
   }
 
+  let deletedStartedPd = false;
+  const previousPromoPrice =
+    eligible.status === 'started' && Number(eligible.price || 0) > 0
+      ? Number(eligible.price)
+      : null;
+
   try {
     // Caso 1: Se for PRICE_DISCOUNT e já estiver "started", o ML exige DELETE primeiro, aguardar virar "candidate" e então POST
     if (eligible.type === 'PRICE_DISCOUNT' && eligible.status === 'started') {
@@ -1458,6 +1485,7 @@ export async function applyMlSellerPromotion({
         promotionType: 'PRICE_DISCOUNT',
         empresaId,
       });
+      deletedStartedPd = true;
       await new Promise((r) => setTimeout(r, 1800));
       // Se também houver uma DEAL ativa (ex: Black Friday) que aceita esse preço, atualiza ela via PUT também
       const activeDeal = promoList.find(
@@ -1527,6 +1555,36 @@ export async function applyMlSellerPromotion({
       result: res,
     };
   } catch (postErr) {
+    const errMsgLower = String(postErr?.message || '').toLowerCase();
+    // Tratamento específico: ML bloqueou o desconto por credibilidade (preço desejado acima do teto histórico aceito em promoção)
+    if (
+      errMsgLower.includes('credibility') ||
+      errMsgLower.includes('not credible') ||
+      errMsgLower.includes('max_discounted_price')
+    ) {
+      let freshList = promoList;
+      try {
+        freshList = await fetchPromos();
+      } catch {
+        // mantém lista anterior
+      }
+      const freshPd = freshList.find((p) => p.type === 'PRICE_DISCOUNT');
+      const maxCrediblePrice =
+        Number(freshPd?.max_discounted_price || 0) ||
+        Number(eligible.max_discounted_price || 0) ||
+        previousPromoPrice ||
+        0;
+      return {
+        appliedAs: 'credibility_blocked',
+        maxCrediblePrice,
+        minCrediblePrice: Number(freshPd?.min_discounted_price || eligible.min_discounted_price || 0),
+        originalPrice: Number(freshPd?.original_price || eligible.original_price || 0),
+        previousPromoPrice,
+        promoWasRemoved: deletedStartedPd,
+        removedBlocking,
+        promoList: freshList,
+      };
+    }
     // Fallback A: se o usuário clicou em um convite expirado (LIGHTNING / DEAL / SMART que deu "No candidates found"), aplica como PRICE_DISCOUNT (Desconto Individual)!
     if (
       eligible.type !== 'PRICE_DISCOUNT' &&
@@ -1657,6 +1715,73 @@ export async function applyMlSellerPromotion({
     }
     throw postErr;
   }
+}
+
+/**
+ * Remove promoções ativas do anúncio no ML e define o preço diretamente no anúncio (PUT /items/{id}).
+ * Usado quando o ML bloqueia a promoção por credibilidade (ERROR_CREDIBILITY_DISCOUNTED_PRICE)
+ * e o vendedor precisa aplicar um preço acima do teto promocional do ML para proteger sua margem.
+ */
+export async function applyMlDirectBasePrice({
+  mlItemId,
+  targetPrice,
+  empresaId,
+}) {
+  if (!mlItemId) throw new Error('Item MLB não informado.');
+  const token = await getValidMlToken(empresaId);
+  const headers = { Authorization: `Bearer ${token.access_token}` };
+  const cleanTarget = Number(Number(targetPrice).toFixed(2));
+  if (!cleanTarget || cleanTarget <= 0) throw new Error('Preço alvo inválido.');
+
+  let promoList = [];
+  try {
+    const promoResp = await mlProxyFetch(
+      `/seller-promotions/items/${encodeURIComponent(mlItemId)}?app_version=v2`,
+      { headers }
+    );
+    promoList = Array.isArray(promoResp)
+      ? promoResp
+      : Array.isArray(promoResp?.results)
+      ? promoResp.results
+      : [];
+  } catch {
+    promoList = [];
+  }
+
+  const startedPromos = promoList
+    .filter((p) => p.status === 'started')
+    .sort((a, b) => (a.type === 'SMART' || a.type === 'PRE_NEGOTIATED' ? -1 : b.type === 'SMART' || b.type === 'PRE_NEGOTIATED' ? 1 : 0));
+
+  for (const sp of startedPromos) {
+    try {
+      await removeMlSellerPromotion({
+        mlItemId,
+        promotionId: sp.id,
+        promotionType: sp.type,
+        offerId: sp.ref_id || sp.offer_id || (Array.isArray(sp.offers) && sp.offers[0]?.id) || null,
+        empresaId,
+      });
+    } catch {
+      // ignora se alguma campanha já tiver sido encerrada
+    }
+  }
+
+  if (startedPromos.length > 0) {
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  const res = await mlProxyFetch(`/items/${encodeURIComponent(mlItemId)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ price: cleanTarget }),
+  });
+
+  return {
+    mlItemId,
+    price: cleanTarget,
+    removedCount: startedPromos.length,
+    result: res,
+  };
 }
 
 /**

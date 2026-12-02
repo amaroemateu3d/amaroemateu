@@ -35,6 +35,7 @@ import {
   createMlAdCampaign,
   updateMlAdCampaign,
   applyMlSellerPromotion,
+  applyMlDirectBasePrice,
   removeMlSellerPromotion,
   applyShopeeCustomPromoPrice,
   syncMlBaseCadastroAndPromo,
@@ -386,11 +387,18 @@ export default function AdsIa() {
               empresaId: profile?.empresa_id,
             });
           } else if (activeChannel === 'ml' && row.primaryMl?.ml_item_id) {
-            await applyMlSellerPromotion({
+            const batchPromoRes = await applyMlSellerPromotion({
               mlItemId: row.primaryMl.ml_item_id,
               targetPrice: newPrice,
               empresaId: profile?.empresa_id,
             });
+            if (batchPromoRes?.appliedAs === 'credibility_blocked') {
+              await applyMlDirectBasePrice({
+                mlItemId: row.primaryMl.ml_item_id,
+                targetPrice: newPrice,
+                empresaId: profile?.empresa_id,
+              });
+            }
           }
           ok++;
         } catch {
@@ -1137,6 +1145,42 @@ export default function AdsIa() {
               `🚀 Promoção (${promoRes.promotion?.name || promoRes.promotion?.type || promoLabel}) aplicada no anúncio ${row.primaryMl.ml_item_id}! Preço promocional: R$ ${safePrice.toFixed(2)} (${pctOffCadastro}% OFF mantendo o Cadastro intacto).${removedNote}`
             );
             await handleRefreshSingleMlItem(row.primaryMl.ml_item_id);
+          } else if (promoRes.appliedAs === 'credibility_blocked') {
+            const maxCap = Number(promoRes.maxCrediblePrice || 0);
+            const fallbackPromoPrice = Number(promoRes.previousPromoPrice || maxCap || 0);
+            const applyDirect = window.confirm(
+              `⚠️ Trava de Credibilidade do Mercado Livre!\n\nO Mercado Livre só permite desconto promocional (% OFF) neste anúncio até o teto máximo de R$ ${maxCap.toFixed(2)} (regra anti-falso desconto baseada no histórico recente).\nPor isso o ML não aceita colocar R$ ${safePrice.toFixed(2)} como promoção riscada agora.\n\n👉 Deseja aplicar R$ ${safePrice.toFixed(2)} diretamente como PREÇO NORMAL do anúncio ${row.primaryMl.ml_item_id} (sem selo % OFF por enquanto, garantindo sua margem imediatamente)?\n\n• OK = Aplicar R$ ${safePrice.toFixed(2)} direto no anúncio agora.\n• Cancelar = Manter a promoção no teto do ML (R$ ${fallbackPromoPrice.toFixed(2)}).`
+            );
+            if (applyDirect) {
+              await applyMlDirectBasePrice({
+                mlItemId: row.primaryMl.ml_item_id,
+                targetPrice: safePrice,
+                empresaId: profile?.empresa_id,
+              });
+              setCustomTargetPrices((prev) => {
+                const next = { ...prev };
+                delete next[`${activeChannel}__${key}`];
+                return next;
+              });
+              alert(
+                `✅ Preço R$ ${safePrice.toFixed(2)} aplicado diretamente no anúncio ${row.primaryMl.ml_item_id} no Mercado Livre!\n\n(Assim que o ML absorver o novo preço no histórico, você poderá reativar a promoção com preço riscado novamente.)`
+              );
+              await handleRefreshSingleMlItem(row.primaryMl.ml_item_id);
+            } else {
+              // Se a promoção anterior tinha sido removida para testar o novo valor, restaura no teto anterior para não deixar o anúncio no preço cheio!
+              if (promoRes.promoWasRemoved && fallbackPromoPrice > 0) {
+                try {
+                  await applyMlSellerPromotion({
+                    mlItemId: row.primaryMl.ml_item_id,
+                    targetPrice: fallbackPromoPrice,
+                    empresaId: profile?.empresa_id,
+                  });
+                } catch {
+                  // ignora se já estiver ativa
+                }
+              }
+              await handleRefreshSingleMlItem(row.primaryMl.ml_item_id);
+            }
           } else if (promoRes.appliedAs === 'removed_blocking_deal') {
             alert(
               `✅ Retiramos o anúncio ${row.primaryMl.ml_item_id} da campanha "${promoRes.removedBlocking.map((p) => p.name || p.type).join(', ')}" que estava forçando o preço abaixo do seu Piso!\n\nAgora você pode ativar um Desconto Individual de ${pctOffCadastro}% OFF (R$ ${safePrice.toFixed(2)}) na Central de Promoções.`
