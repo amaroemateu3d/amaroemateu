@@ -292,6 +292,7 @@ export function evaluateAiRecommendation(item, rules) {
     competitor,
     promoInfo,
     dynamicMargin,
+    channel = 'ml',
   } = item;
 
   const {
@@ -367,7 +368,7 @@ export function evaluateAiRecommendation(item, rules) {
     };
   }
 
-  // 3.6. Anúncio rodando no Preço de Cadastro cheio no ML (Sem promoção de 30% OFF ativa!)
+  // 3.6. Anúncio rodando no Preço de Cadastro cheio (Sem promoção de 30% OFF ativa!)
   if (
     promoInfo &&
     activePromos.length === 0 &&
@@ -375,16 +376,17 @@ export function evaluateAiRecommendation(item, rules) {
     metrics.precoBaseVenda > 0 &&
     precoPraticado > metrics.precoBaseVenda + 0.5
   ) {
+    const isShopee = channel === 'shopee';
     const targetDeal = Number(Math.max(precoPiso, metrics.precoBaseVenda).toFixed(2));
     const bestCandidate =
       candidatePromos.find((p) => p.type === 'PRICE_DISCOUNT') ||
       goodCampaignInvite ||
       null;
     return {
-      severity: 'atencao',
-      badge: '🏷️ Sem Promo Ativa no ML',
+      severity: 'oportunidade',
+      badge: isShopee ? '🏷️ Sem Promo Ativa na Shopee' : '🏷️ Sem Promo Ativa no ML',
       title: `Rodando no Preço de Cadastro (R$ ${precoPraticado.toFixed(2)}) sem os 30% OFF`,
-      explanation: `No Mercado Livre este item está com o Preço de Cadastro cheio (R$ ${precoPraticado.toFixed(2)}) e sem promoção ativa. Ative a promoção para cair no Preço de Venda de R$ ${targetDeal.toFixed(2)} (-30% OFF)!`,
+      explanation: `${isShopee ? 'Na Shopee' : 'No Mercado Livre'} este item está com o Preço de Cadastro cheio (R$ ${precoPraticado.toFixed(2)}) e sem promoção ativa. Ative a promoção para cair no Preço de Venda de R$ ${targetDeal.toFixed(2)} (-30% OFF)!`,
       suggestedPrice: targetDeal,
       actionLabel: `Ativar 30% OFF (R$ ${targetDeal.toFixed(2)})`,
       recommendedPromo: bestCandidate,
@@ -2261,6 +2263,7 @@ export async function applyShopeeCustomPromoPrice({
 
   // 3. Monta payload preservando as outras variações caso o item tenha sido removido/re-adicionado
   let targetDiscountId = existingDiscountId || fallbackDiscountId;
+  let createdNewCampaign = false;
   if (!targetDiscountId) {
     const nowSec = Math.floor(Date.now() / 1000) + 120;
     const endSec = nowSec + 60 * 24 * 60 * 60;
@@ -2271,6 +2274,7 @@ export async function applyShopeeCustomPromoPrice({
       body: { discount_name: `Oferta AM3D ${new Date().toISOString().slice(0, 10)}`, start_time: nowSec, end_time: endSec },
     });
     targetDiscountId = discResp?.response?.discount_id;
+    createdNewCampaign = true;
   }
 
   let itemPayload;
@@ -2322,6 +2326,7 @@ export async function applyShopeeCustomPromoPrice({
     promoPrice: cleanTarget,
     pctOff,
     discountId: targetDiscountId,
+    createdNewCampaign,
   };
 }
 

@@ -638,6 +638,7 @@ export default function AdsIa() {
               competitor,
               promoInfo,
               dynamicMargin,
+              channel: activeChannel,
             },
             rowRules
           );
@@ -738,6 +739,7 @@ export default function AdsIa() {
               competitor,
               promoInfo,
               dynamicMargin,
+              channel: activeChannel,
             },
             rowRules
           );
@@ -885,6 +887,7 @@ export default function AdsIa() {
           competitor,
           promoInfo,
           dynamicMargin,
+          channel: activeChannel,
         },
         rowRules
       );
@@ -1110,10 +1113,15 @@ export default function AdsIa() {
           delete next[`${activeChannel}__${key}`];
           return next;
         });
+        const newCampNote = resShp.createdNewCampaign
+          ? `\n\n⏱️ Como não havia nenhuma campanha ativa na loja Shopee, criamos uma campanha nova (válida por 60 dias). Ela entra no ar na Shopee em ~2 minutos — após isso, clique em "Puxar Promoções & Ads Shopee" para confirmar.`
+          : '';
         alert(
-          `🚀 Promoção aplicada na Shopee (${row.primaryMl.ml_item_id}${matchedVar ? ` • ${matchedVar.name || matchedVar.label}` : ''})!\n\n• Preço de Cadastro: R$ ${resShp.cadastroPrice.toFixed(2)}\n• Preço Promocional: R$ ${resShp.promoPrice.toFixed(2)} (-${resShp.pctOff}% OFF)`
+          `🚀 Promoção aplicada na Shopee (${row.primaryMl.ml_item_id}${matchedVar ? ` • ${matchedVar.name || matchedVar.label}` : ''})!\n\n• Preço de Cadastro: R$ ${resShp.cadastroPrice.toFixed(2)}\n• Preço Promocional: R$ ${resShp.promoPrice.toFixed(2)} (-${resShp.pctOff}% OFF)${newCampNote}`
         );
-        await handleSyncPromosAndAds();
+        if (!resShp.createdNewCampaign) {
+          await handleSyncPromosAndAds();
+        }
       } else if (activeChannel === 'ml' && row.primaryMl?.ml_item_id) {
         const cadastroRef =
           row.promoInfo?.originalPrice ||
