@@ -5270,7 +5270,7 @@ export default function AdsIa() {
                               {listing?.title || `Item ${b.item_id}`}
                             </div>
                             <div style={{ fontSize: '0.7rem', color: '#EA580C', fontWeight: 800 }}>
-                              ⏱️ {formatCooldownHms(b.cooldown_second)}
+                              ⏱️ {formatCooldownHms(b.cool_down_second ?? b.cooldown_second)}
                             </div>
                           </div>
                         </div>
