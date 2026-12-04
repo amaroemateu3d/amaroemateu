@@ -31,6 +31,8 @@ import {
   fetchMlPromosAndAdsStats,
   fetchSingleMlItemPromo,
   fetchShopeePromosAndAdsStats,
+  fetchShopeeBoostedList,
+  triggerShopeeBoostNow,
   updateMlAdStatusOrCampaign,
   createMlAdCampaign,
   updateMlAdCampaign,
@@ -165,9 +167,106 @@ export default function AdsIa() {
   const [rampState, setRampState] = useState(() => loadRampState());
   const [showStandardizeModal, setShowStandardizeModal] = useState(false);
   const [showTutorialModal, setShowTutorialModal] = useState(false);
+  const [showShopeeBoostModal, setShowShopeeBoostModal] = useState(false);
+  const [shopeeBoostConfig, setShopeeBoostConfig] = useState({
+    enabled: true,
+    mode: 'rotate_all',
+    favoriteItemIds: [],
+    cursor: 0,
+    lastBoostAt: null,
+    lastBoostedIds: [],
+  });
+  const [shopeeBoostedList, setShopeeBoostedList] = useState([]);
+  const [loadingShopeeBoost, setLoadingShopeeBoost] = useState(false);
+  const [boostingNowShopee, setBoostingNowShopee] = useState(false);
   const [targetBaseMargin, setTargetBaseMargin] = useState(35);
   const [standardizingBusy, setStandardizingBusy] = useState(false);
   const [standardizeProgress, setStandardizeProgress] = useState('');
+
+  const persistShopeeBoostConfig = async (nextCfg) => {
+    setShopeeBoostConfig(nextCfg);
+    try {
+      await fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?on_conflict=channel_id`, {
+        method: 'POST',
+        headers: {
+          ...getHeaders(),
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          channel_id: 'shopee_auto_boost',
+          nome: 'Auto-Impulsionar Shopee (5 produtos a cada 4h)',
+          settings: nextCfg,
+          empresa_id: profile?.empresa_id || 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9',
+        }),
+      });
+    } catch (err) {
+      console.warn('[Shopee Boost] Erro ao salvar config:', err);
+    }
+  };
+
+  const handleOpenShopeeBoostModal = async () => {
+    setShowShopeeBoostModal(true);
+    setLoadingShopeeBoost(true);
+    try {
+      const list = await fetchShopeeBoostedList({ empresaId: profile?.empresa_id });
+      setShopeeBoostedList(list);
+    } catch (err) {
+      console.warn('[Shopee Boost] Erro ao consultar lista impulsionada:', err);
+    } finally {
+      setLoadingShopeeBoost(false);
+    }
+  };
+
+  const handleTriggerShopeeBoostNow = async () => {
+    setBoostingNowShopee(true);
+    try {
+      const res = await triggerShopeeBoostNow();
+      if (Array.isArray(res.activeBoosted)) {
+        setShopeeBoostedList(res.activeBoosted);
+      } else {
+        const list = await fetchShopeeBoostedList({ empresaId: profile?.empresa_id });
+        setShopeeBoostedList(list);
+      }
+      if (res.cursor !== undefined) {
+        setShopeeBoostConfig((prev) => ({
+          ...prev,
+          cursor: res.cursor,
+          lastBoostAt: new Date().toISOString(),
+          lastBoostedIds: Array.isArray(res.boostedNow) ? res.boostedNow.map(String) : prev.lastBoostedIds,
+        }));
+      }
+      const qtd = Array.isArray(res.boostedNow) ? res.boostedNow.length : 0;
+      if (qtd > 0) {
+        alert(`🚀 ${qtd} produto(s) impulsionado(s) agora na Shopee! Eles ficarão no topo por 4 horas e depois o robô impulsiona os próximos automaticamente.`);
+      } else if (res.reason === 'all_5_slots_active') {
+        alert('ℹ️ Todos os 5 slots de "Impulsionar Agora" da Shopee já estão ativos neste ciclo de 4 horas. Assim que liberar, o robô impulsiona os próximos automaticamente!');
+      } else {
+        alert(`ℹ️ Nenhum novo item impulsionado agora (${res.reason || 'sem slots livres'}).`);
+      }
+    } catch (err) {
+      alert('Erro ao impulsionar na Shopee: ' + err.message);
+    } finally {
+      setBoostingNowShopee(false);
+    }
+  };
+
+  const handleToggleShopeeBoostFavorite = (itemId) => {
+    const idStr = String(itemId);
+    const curFavs = Array.isArray(shopeeBoostConfig.favoriteItemIds)
+      ? shopeeBoostConfig.favoriteItemIds.map(String)
+      : [];
+    const nextFavs = curFavs.includes(idStr)
+      ? curFavs.filter((id) => id !== idStr)
+      : [...curFavs, idStr];
+    persistShopeeBoostConfig({ ...shopeeBoostConfig, favoriteItemIds: nextFavs });
+  };
+
+  const formatCooldownHms = (sec) => {
+    const s = Math.max(0, Number(sec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m restantes` : `${m} min restantes`;
+  };
 
   const handleToggleRamp = (rowKey) => {
     setRampState((prev) => {
@@ -224,6 +323,11 @@ export default function AdsIa() {
       defData.forEach((d) => {
         nextDefaults[d.channel_id] = d.settings;
       });
+
+      // Hidrata configuração de Auto-Impulsionar Shopee (5 a cada 4h)
+      if (nextDefaults.shopee_auto_boost && typeof nextDefaults.shopee_auto_boost === 'object') {
+        setShopeeBoostConfig((prev) => ({ ...prev, ...nextDefaults.shopee_auto_boost }));
+      }
 
       // Hidrata as configurações globais da IA de Ads salvas na nuvem (qualquer PC puxa sempre a última salva)
       const cloudConfig = nextDefaults.ads_ia_config;
@@ -1998,6 +2102,40 @@ export default function AdsIa() {
                   ? '📊 Estratégia Shopee Ads (4 Grupos ROAS)'
                   : `📊 Campanhas Ads (${promosAdsCache?.campaigns?.length || 0})`}
               </button>
+              {activeChannel === 'shopee' && (
+                <button
+                  type="button"
+                  onClick={handleOpenShopeeBoostModal}
+                  style={{
+                    padding: '0.52rem 0.9rem',
+                    borderRadius: '8px',
+                    border: shopeeBoostConfig.enabled ? '1px solid #059669' : '1px solid var(--border-color)',
+                    background: shopeeBoostConfig.enabled
+                      ? 'linear-gradient(135deg, #10B981, #059669)'
+                      : 'var(--bg-surface)',
+                    color: shopeeBoostConfig.enabled ? '#fff' : 'var(--text-primary)',
+                    fontWeight: 800,
+                    fontSize: '0.8rem',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                  title="Configurar o robô automático que impulsiona 5 produtos na Shopee a cada 4 horas (24h por dia)"
+                >
+                  🚀 Auto-Impulsionar (4h){' '}
+                  <span
+                    style={{
+                      fontSize: '0.68rem',
+                      padding: '1px 6px',
+                      borderRadius: '999px',
+                      background: shopeeBoostConfig.enabled ? 'rgba(255,255,255,0.22)' : 'rgba(100,116,139,0.18)',
+                    }}
+                  >
+                    {shopeeBoostConfig.enabled ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowStandardizeModal(true)}
@@ -4960,6 +5098,259 @@ export default function AdsIa() {
                 }}
               >
                 Entendi, Fechar Tutorial
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Auto-Impulsionar Shopee (5 produtos a cada 4h) */}
+      {showShopeeBoostModal && (
+        <div className="modal-overlay" onClick={() => setShowShopeeBoostModal(false)}>
+          <div
+            className="modal-content"
+            style={{ maxWidth: '820px', width: '95%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <h3 style={{ margin: 0 }}>🚀 Auto-Impulsionar Shopee (5 Produtos a cada 4 Horas)</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Funciona 24h na nuvem (mesmo com seu PC desligado). Sempre que liberar vaga no ciclo de 4h, impulsiona os próximos 5 anúncios automaticamente.
+                </p>
+              </div>
+              <button type="button" className="btn-icon" onClick={() => setShowShopeeBoostModal(false)}>
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="modal-body" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              {/* Controles principais: Ligar/Desligar + Modo + Botão Impulsionar Agora */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: shopeeBoostConfig.enabled ? 'rgba(16,185,129,0.08)' : 'var(--bg-secondary)',
+                  border: shopeeBoostConfig.enabled ? '1px solid rgba(16,185,129,0.35)' : '1px solid var(--border-color)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontWeight: 800, fontSize: '0.86rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(shopeeBoostConfig.enabled)}
+                      onChange={(e) =>
+                        persistShopeeBoostConfig({ ...shopeeBoostConfig, enabled: e.target.checked })
+                      }
+                      style={{ width: '17px', height: '17px', accentColor: '#059669' }}
+                    />
+                    {shopeeBoostConfig.enabled ? '🟢 Auto-Impulsionar 24h ATIVO' : '⚪ Auto-Impulsionar PAUSADO'}
+                  </label>
+
+                  <select
+                    value={shopeeBoostConfig.mode || 'rotate_all'}
+                    onChange={(e) =>
+                      persistShopeeBoostConfig({ ...shopeeBoostConfig, mode: e.target.value, cursor: 0 })
+                    }
+                    style={{
+                      padding: '0.4rem 0.65rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--bg-surface)',
+                      color: 'var(--text-primary)',
+                      fontSize: '0.8rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <option value="rotate_all">🔄 Rodízio em Todos os Anúncios Ativos (com estoque)</option>
+                    <option value="favorites_only">⭐ Apenas nos Favoritos Marcados abaixo</option>
+                  </select>
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={handleOpenShopeeBoostModal}
+                    disabled={loadingShopeeBoost}
+                    style={{
+                      padding: '0.45rem 0.8rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--bg-surface)',
+                      color: 'var(--text-primary)',
+                      fontWeight: 700,
+                      fontSize: '0.78rem',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {loadingShopeeBoost ? 'Verificando...' : '🔄 Atualizar Slots'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTriggerShopeeBoostNow}
+                    disabled={boostingNowShopee || shopeeBoostedList.length >= 5}
+                    style={{
+                      padding: '0.48rem 0.95rem',
+                      borderRadius: '8px',
+                      border: 'none',
+                      background: shopeeBoostedList.length >= 5 ? '#94A3B8' : 'linear-gradient(135deg, #EE4D2D, #EA580C)',
+                      color: '#fff',
+                      fontWeight: 800,
+                      fontSize: '0.8rem',
+                      cursor: shopeeBoostedList.length >= 5 ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {boostingNowShopee
+                      ? 'Impulsionando...'
+                      : shopeeBoostedList.length >= 5
+                      ? '✅ 5/5 Slots Cheios'
+                      : `🚀 Impulsionar ${5 - shopeeBoostedList.length} Agora`}
+                  </button>
+                </div>
+              </div>
+
+              {/* Slots impulsionados agora na Shopee */}
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: 'rgba(238, 77, 45, 0.06)',
+                  border: '1px solid rgba(238, 77, 45, 0.25)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <strong style={{ fontSize: '0.86rem', color: '#C2410C' }}>
+                    🔥 Impulsionados Neste Momento ({shopeeBoostedList.length} / 5)
+                  </strong>
+                  {shopeeBoostConfig.lastBoostAt && (
+                    <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                      Último disparo: {new Date(shopeeBoostConfig.lastBoostAt).toLocaleString('pt-BR')}
+                    </span>
+                  )}
+                </div>
+
+                {loadingShopeeBoost ? (
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Consultando Shopee...</div>
+                ) : shopeeBoostedList.length === 0 ? (
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    Nenhum produto impulsionado neste momento (5 vagas livres). Clique em <strong>&ldquo;🚀 Impulsionar 5 Agora&rdquo;</strong> ou aguarde a próxima execução horária automática.
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' }}>
+                    {shopeeBoostedList.map((b) => {
+                      const listing = shopeeListings.find((l) => String(l.ml_item_id) === String(b.item_id));
+                      return (
+                        <div
+                          key={b.item_id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            padding: '8px 10px',
+                            borderRadius: '8px',
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--border-color)',
+                          }}
+                        >
+                          {listing?.thumbnail_url && (
+                            <img
+                              src={listing.thumbnail_url}
+                              alt=""
+                              style={{ width: '36px', height: '36px', borderRadius: '6px', objectFit: 'cover', flexShrink: 0 }}
+                            />
+                          )}
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: '0.76rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {listing?.title || `Item ${b.item_id}`}
+                            </div>
+                            <div style={{ fontSize: '0.7rem', color: '#EA580C', fontWeight: 800 }}>
+                              ⏱️ {formatCooldownHms(b.cooldown_second)}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Lista de Anúncios Ativos da Shopee p/ marcar Favoritos */}
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <strong style={{ fontSize: '0.86rem' }}>
+                    ⭐ Favoritos / Fila da Loja ({(shopeeBoostConfig.favoriteItemIds || []).length} marcado(s))
+                  </strong>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                    {shopeeBoostConfig.mode === 'favorites_only'
+                      ? 'Somente os itens com estrela ⭐ entram no rodízio automático.'
+                      : 'No modo Rodízio Total, todos giram (e os com estrela ⭐ têm prioridade na fila).'}
+                  </span>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '6px', maxHeight: '300px', overflowY: 'auto' }}>
+                  {shopeeListings
+                    .filter((l) => l.status === 'active')
+                    .map((l) => {
+                      const isFav = (shopeeBoostConfig.favoriteItemIds || []).map(String).includes(String(l.ml_item_id));
+                      const isBoostedNow = shopeeBoostedList.some((b) => String(b.item_id) === String(l.ml_item_id));
+                      const totalSt =
+                        Array.isArray(l.variations) && l.variations.length > 0
+                          ? l.variations.reduce((acc, v) => acc + Number(v.stock_ml ?? v.stock ?? 0), 0)
+                          : Number(l.stock_ml ?? 0);
+                      return (
+                        <div
+                          key={l.ml_item_id}
+                          onClick={() => handleToggleShopeeBoostFavorite(l.ml_item_id)}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            padding: '7px 10px',
+                            borderRadius: '8px',
+                            cursor: 'pointer',
+                            border: isFav ? '1.5px solid #F59E0B' : '1px solid var(--border-color)',
+                            background: isFav ? 'rgba(245,158,11,0.08)' : 'var(--bg-surface)',
+                          }}
+                        >
+                          <span style={{ fontSize: '1.05rem', flexShrink: 0 }}>{isFav ? '⭐' : '☆'}</span>
+                          {l.thumbnail_url && (
+                            <img
+                              src={l.thumbnail_url}
+                              alt=""
+                              style={{ width: '32px', height: '32px', borderRadius: '5px', objectFit: 'cover', flexShrink: 0 }}
+                            />
+                          )}
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: '0.76rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {l.title}
+                            </div>
+                            <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', display: 'flex', gap: '8px' }}>
+                              <span>{l.ft_id || l.sku || l.ml_item_id}</span>
+                              <span>📦 Est: {totalSt} un</span>
+                              {isBoostedNow && <span style={{ color: '#EA580C', fontWeight: 800 }}>🔥 Impulsionado</span>}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setShowShopeeBoostModal(false)}
+                className="btn-primary"
+                style={{ padding: '0.5rem 1.2rem' }}
+              >
+                Fechar
               </button>
             </div>
           </div>

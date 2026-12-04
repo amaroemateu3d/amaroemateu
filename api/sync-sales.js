@@ -1266,6 +1266,182 @@ async function autoRenewShopeePromos(tokenObj) {
   };
 }
 
+// ============================================================================
+// AUTO-IMPULSIONAR SHOPEE (5 PRODUTOS A CADA 4 HORAS — RODÍZIO + FAVORITOS)
+// ============================================================================
+
+async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = false } = {}) {
+  const token = tokenObj.access_token;
+  const shopId = Number(tokenObj.ml_user_id);
+
+  // 1. Carrega configuração salva (ou usa padrão ativo em rodízio total)
+  let savedConfig = {
+    enabled: true,
+    mode: 'rotate_all', // 'rotate_all' | 'favorites_only'
+    favoriteItemIds: [],
+    cursor: 0,
+    lastBoostAt: null,
+    lastBoostedIds: []
+  };
+  try {
+    const cfgRows = await supaFetch('ecommerce_channel_defaults?channel_id=eq.shopee_auto_boost&limit=1');
+    if (Array.isArray(cfgRows) && cfgRows[0]?.settings) {
+      savedConfig = { ...savedConfig, ...cfgRows[0].settings };
+    }
+  } catch {
+    // usa default se ainda não existir
+  }
+
+  // 2. Consulta slots atualmente impulsionados na Shopee
+  const boostedResp = await shopeeSignedFetch('/api/v2/product/get_boosted_list', {
+    method: 'GET',
+    token,
+    shopId
+  });
+  const activeBoosted = Array.isArray(boostedResp?.response?.item_list)
+    ? boostedResp.response.item_list
+    : [];
+  const activeIdsSet = new Set(activeBoosted.map((it) => String(it.item_id)));
+  const freeSlots = Math.max(0, 5 - activeBoosted.length);
+
+  if (!savedConfig.enabled && !forceManual) {
+    return {
+      enabled: false,
+      boostedNow: [],
+      activeBoosted,
+      freeSlots,
+      reason: 'disabled_by_user'
+    };
+  }
+
+  if (freeSlots === 0) {
+    return {
+      enabled: savedConfig.enabled,
+      boostedNow: [],
+      activeBoosted,
+      freeSlots: 0,
+      reason: 'all_5_slots_active'
+    };
+  }
+
+  // 3. Filtra anúncios ativos da Shopee com estoque disponível > 0
+  const getListingStock = (l) => {
+    if (Array.isArray(l.variations) && l.variations.length > 0) {
+      return l.variations.reduce((acc, v) => acc + Number(v.stock_ml ?? v.stock ?? 0), 0);
+    }
+    return Number(l.stock_ml ?? 0);
+  };
+
+  const eligibleAll = (allListings || [])
+    .filter((l) => l.platform === 'shopee' && l.status === 'active' && l.ml_item_id && getListingStock(l) > 0)
+    .sort((a, b) => String(a.ml_item_id).localeCompare(String(b.ml_item_id), undefined, { numeric: true }));
+
+  if (eligibleAll.length === 0) {
+    return {
+      enabled: savedConfig.enabled,
+      boostedNow: [],
+      activeBoosted,
+      freeSlots,
+      reason: 'no_eligible_active_items_with_stock'
+    };
+  }
+
+  const favSet = new Set((savedConfig.favoriteItemIds || []).map((id) => String(id)));
+  let pool = eligibleAll;
+  if (savedConfig.mode === 'favorites_only' && favSet.size > 0) {
+    const favPool = eligibleAll.filter((l) => favSet.has(String(l.ml_item_id)));
+    if (favPool.length > 0) pool = favPool;
+  } else if (favSet.size > 0) {
+    // Em rodízio total, se o usuário marcou favoritos, eles ficam na frente da fila circular mas toda a loja gira
+    const favs = eligibleAll.filter((l) => favSet.has(String(l.ml_item_id)));
+    const rest = eligibleAll.filter((l) => !favSet.has(String(l.ml_item_id)));
+    pool = [...favs, ...rest];
+  }
+
+  const poolSize = pool.length;
+  const startCursor = ((Number(savedConfig.cursor || 0) % poolSize) + poolSize) % poolSize;
+  const chosenIds = [];
+  let nextCursor = startCursor;
+
+  for (let step = 0; step < poolSize && chosenIds.length < freeSlots; step++) {
+    const idx = (startCursor + step) % poolSize;
+    const candidateId = String(pool[idx].ml_item_id);
+    nextCursor = (idx + 1) % poolSize;
+    if (!activeIdsSet.has(candidateId)) {
+      chosenIds.push(Number(candidateId));
+    }
+  }
+
+  if (chosenIds.length === 0) {
+    return {
+      enabled: savedConfig.enabled,
+      boostedNow: [],
+      activeBoosted,
+      freeSlots,
+      reason: 'no_non_boosted_candidates'
+    };
+  }
+
+  // 4. Dispara POST /api/v2/product/boost_item na Shopee
+  const boostRes = await shopeeSignedFetch('/api/v2/product/boost_item', {
+    method: 'POST',
+    token,
+    shopId,
+    body: {
+      item_id_list: chosenIds
+    }
+  });
+
+  const successList = boostRes?.response?.success_list?.item_id_list || [];
+  const failureList = boostRes?.response?.failure_list || [];
+
+  // 5. Atualiza o cursor e histórico no Supabase
+  const nextSettings = {
+    ...savedConfig,
+    cursor: nextCursor,
+    lastBoostAt: new Date().toISOString(),
+    lastBoostedIds: successList.length > 0 ? successList.map(String) : chosenIds.map(String)
+  };
+
+  try {
+    await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        channel_id: 'shopee_auto_boost',
+        settings: nextSettings
+      })
+    });
+  } catch {
+    // não interrompe se falhar gravação do cursor
+  }
+
+  // Reconsulta a lista impulsionada atualizada para retornar o cooldown exato
+  let refreshedBoosted = activeBoosted;
+  try {
+    const afterResp = await shopeeSignedFetch('/api/v2/product/get_boosted_list', {
+      method: 'GET',
+      token,
+      shopId
+    });
+    if (Array.isArray(afterResp?.response?.item_list)) {
+      refreshedBoosted = afterResp.response.item_list;
+    }
+  } catch {
+    // mantém lista anterior
+  }
+
+  return {
+    enabled: nextSettings.enabled,
+    mode: nextSettings.mode,
+    boostedNow: successList,
+    failedList: failureList,
+    activeBoosted: refreshedBoosted,
+    cursor: nextCursor,
+    poolSize
+  };
+}
+
 async function autoRenewMlPromos(mlToken, allListings = []) {
   // Roda a checagem de expiração do ML apenas 1x por dia (às 03h BRT) para manter o cron horário leve
   const brNow = getBrazilNow();
@@ -1411,6 +1587,17 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, mode: 'restore_bf', ...restoreRes });
     }
 
+    if (mode === 'boost_shopee') {
+      const shopeeToken = await getValidShopeeToken();
+      if (!shopeeToken) {
+        return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
+      }
+      const snapshot = await supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' });
+      const allListings = snapshot?.listings || [];
+      const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: true });
+      return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
+    }
+
     // 1. Carrega FTs, Listings, Overrides (via RPC seguro) e Pedidos já sincronizados do mês
     const [snapshot, existingSynced] = await Promise.all([
       supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
@@ -1513,7 +1700,8 @@ export default async function handler(req, res) {
         });
         const shopeeStocksSynced = await syncShopeeListingsStocks(shopeeToken, allListings);
         const shopeePromoRenew = await autoRenewShopeePromos(shopeeToken).catch((e) => ({ error: e?.message || String(e) }));
-        summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew };
+        const shopeeAutoBoost = await autoBoostShopeeItems(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
+        summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew, autoBoost: shopeeAutoBoost };
         summary.stockDeductedUnits += shopeeRes.stockDeductedUnits;
         summary.stockRestoredUnits += shopeeRes.stockRestoredUnits;
       }

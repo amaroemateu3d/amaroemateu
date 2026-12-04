@@ -2418,3 +2418,36 @@ export function evaluateAdsChoice({
     color: '#64748B',
   };
 }
+
+/**
+ * Consulta na Shopee quais produtos estão impulsionados agora (até 5 slots a cada 4h)
+ * e o tempo restante de cooldown (cooldown_second) de cada um.
+ */
+export async function fetchShopeeBoostedList({ empresaId } = {}) {
+  const tokenObj = await getValidShopeeToken(empresaId);
+  const token = tokenObj.access_token;
+  const shopId = tokenObj.ml_user_id;
+  const resp = await shopeeProxyFetch('/api/v2/product/get_boosted_list', {
+    method: 'GET',
+    token,
+    shopId,
+  });
+  return Array.isArray(resp?.response?.item_list) ? resp.response.item_list : [];
+}
+
+/**
+ * Dispara o impulsionamento imediato (preenchendo slots livres) via API serverless
+ * (respeitando o modo e os favoritos salvos no Supabase).
+ */
+export async function triggerShopeeBoostNow() {
+  const resp = await fetch('/api/sync-sales?mode=boost_shopee&source=manual_boost', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || `Falha ao impulsionar na Shopee (HTTP ${resp.status})`);
+  }
+  return data;
+}
