@@ -747,6 +747,7 @@ async function syncMlListingsStocks(tokenObj, allListings) {
       if (nextStockMl !== Number(prev.stock_ml) || body.status !== prev.status || JSON.stringify(nextVars) !== JSON.stringify(prevVars)) {
         updates.push({
           ...prev,
+          platform: prev.platform || 'ml',
           status: body.status || prev.status,
           stock_ml: nextStockMl,
           variations: nextVars,
@@ -757,7 +758,7 @@ async function syncMlListingsStocks(tokenObj, allListings) {
   }
 
   if (updates.length > 0) {
-    await supaFetch('marketplace_listings?on_conflict=ml_item_id', {
+    await supaFetch('marketplace_listings?on_conflict=platform,ml_item_id', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify(updates)
@@ -831,6 +832,7 @@ async function syncShopeeListingsStocks(tokenObj, allListings) {
         if (nextStock !== Number(prev.stock_ml) || JSON.stringify(nextVars) !== JSON.stringify(prev.variations)) {
           updates.push({
             ...prev,
+            platform: prev.platform || 'shopee',
             stock_ml: nextStock,
             variations: nextVars,
             updated_at: nowIso
@@ -843,7 +845,7 @@ async function syncShopeeListingsStocks(tokenObj, allListings) {
   }
 
   if (updates.length > 0) {
-    await supaFetch('marketplace_listings?on_conflict=ml_item_id', {
+    await supaFetch('marketplace_listings?on_conflict=platform,ml_item_id', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify(updates)
@@ -1095,7 +1097,7 @@ async function executeBlackFridayRestore(allListings = []) {
   }
 
   if (listingUpdates.length > 0) {
-    await supaFetch('marketplace_listings?on_conflict=ml_item_id', {
+    await supaFetch('marketplace_listings?on_conflict=platform,ml_item_id', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify(listingUpdates)
@@ -1284,12 +1286,23 @@ async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = 
     lastBoostedIds: []
   };
   try {
-    const cfgRows = await supaFetch('ecommerce_channel_defaults?channel_id=eq.shopee_auto_boost&limit=1');
-    if (Array.isArray(cfgRows) && cfgRows[0]?.settings) {
-      savedConfig = { ...savedConfig, ...cfgRows[0].settings };
+    const cfgObj = await supaFetch('rpc/sync_get_shopee_boost_config', {
+      method: 'POST',
+      body: '{}'
+    });
+    if (cfgObj && typeof cfgObj === 'object' && Object.keys(cfgObj).length > 0) {
+      savedConfig = { ...savedConfig, ...cfgObj };
     }
   } catch {
-    // usa default se ainda não existir
+    // fallback se RPC falhar
+    try {
+      const cfgRows = await supaFetch('ecommerce_channel_defaults?channel_id=eq.shopee_auto_boost&limit=1');
+      if (Array.isArray(cfgRows) && cfgRows[0]?.settings) {
+        savedConfig = { ...savedConfig, ...cfgRows[0].settings };
+      }
+    } catch {
+      // usa default se ainda não existir
+    }
   }
 
   // 2. Consulta slots atualmente impulsionados na Shopee
@@ -1403,17 +1416,14 @@ async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = 
     lastBoostedIds: successList.length > 0 ? successList.map(String) : chosenIds.map(String)
   };
 
+  let saveConfigError = null;
   try {
-    await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+    await supaFetch('rpc/sync_save_shopee_boost_config', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({
-        channel_id: 'shopee_auto_boost',
-        settings: nextSettings
-      })
+      body: JSON.stringify({ p_settings: nextSettings })
     });
-  } catch {
-    // não interrompe se falhar gravação do cursor
+  } catch (err) {
+    saveConfigError = err?.message || String(err);
   }
 
   // Reconsulta a lista impulsionada atualizada para retornar o cooldown exato
@@ -1438,7 +1448,8 @@ async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = 
     failedList: failureList,
     activeBoosted: refreshedBoosted,
     cursor: nextCursor,
-    poolSize
+    poolSize,
+    ...(saveConfigError ? { saveConfigError } : {})
   };
 }
 
@@ -1594,7 +1605,8 @@ export default async function handler(req, res) {
       }
       const snapshot = await supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' });
       const allListings = snapshot?.listings || [];
-      const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: true });
+      const isAutoCron = String(req.query?.auto || '') === '1' || runType === 'cron_boost';
+      const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: !isAutoCron });
       return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
     }
 
@@ -1669,7 +1681,7 @@ export default async function handler(req, res) {
           existingSyncedMap,
           overridesByFt: mlOverridesByFt
         });
-        const mlStocksSynced = await syncMlListingsStocks(mlToken, allListings);
+        const mlStocksSynced = await syncMlListingsStocks(mlToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
         const mlPromoRenew = await autoRenewMlPromos(mlToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
         summary.ml = { ...mlRes, listingsStockSynced: mlStocksSynced, promoAutoRenew: mlPromoRenew };
         summary.stockDeductedUnits += mlRes.stockDeductedUnits;
@@ -1698,7 +1710,7 @@ export default async function handler(req, res) {
           existingSyncedMap,
           overridesByFt: shopeeOverridesByFt
         });
-        const shopeeStocksSynced = await syncShopeeListingsStocks(shopeeToken, allListings);
+        const shopeeStocksSynced = await syncShopeeListingsStocks(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
         const shopeePromoRenew = await autoRenewShopeePromos(shopeeToken).catch((e) => ({ error: e?.message || String(e) }));
         const shopeeAutoBoost = await autoBoostShopeeItems(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
         summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew, autoBoost: shopeeAutoBoost };
