@@ -2087,7 +2087,7 @@ export async function syncShopeeBaseCadastroAndPromo({
   let baseUpdated = false;
   let promoApplied = false;
 
-  await shopeeProxyFetch('/api/v2/product/update_price', {
+  const updResp = await shopeeProxyFetch('/api/v2/product/update_price', {
     method: 'POST',
     token,
     shopId,
@@ -2096,6 +2096,13 @@ export async function syncShopeeBaseCadastroAndPromo({
       price_list: priceList,
     },
   });
+  const updFailures = updResp?.response?.failure_list || [];
+  if (Array.isArray(updFailures) && updFailures.length > 0) {
+    const reasons = updFailures
+      .map((f) => f.failed_reason || f.fail_message || f.error || JSON.stringify(f))
+      .join(' | ');
+    throw new Error(`A Shopee recusou atualizar o preço base: ${reasons}`);
+  }
   baseUpdated = true;
 
   // Tenta criar/adicionar em uma campanha de desconto da loja na Shopee (/api/v2/discount)
@@ -2255,12 +2262,21 @@ export async function applyShopeeCustomPromoPrice({
       ? models.map((m) => ({ model_id: Number(m.model_id), original_price: effectiveCadastro }))
       : [{ model_id: 0, original_price: effectiveCadastro }];
 
-    await shopeeProxyFetch('/api/v2/product/update_price', {
+    const updPriceResp = await shopeeProxyFetch('/api/v2/product/update_price', {
       method: 'POST',
       token,
       shopId,
       body: { item_id: Number(itemId), price_list: priceList },
     });
+    const priceFailures = updPriceResp?.response?.failure_list || [];
+    if (Array.isArray(priceFailures) && priceFailures.length > 0) {
+      const reasons = priceFailures
+        .map((f) => f.failed_reason || f.fail_message || f.error || JSON.stringify(f))
+        .join(' | ');
+      throw new Error(
+        `A Shopee recusou alterar o preço base de R$ ${currentOrig.toFixed(2)} para R$ ${effectiveCadastro.toFixed(2)}: ${reasons}`
+      );
+    }
   }
 
   // 3. Monta payload preservando as outras variações caso o item tenha sido removido/re-adicionado
@@ -2305,19 +2321,33 @@ export async function applyShopeeCustomPromoPrice({
     const singlePayload = hasModel && targetModelId
       ? { item_id: Number(itemId), purchase_limit: 0, model_list: [{ model_id: targetModelId, model_promotion_price: cleanTarget }] }
       : itemPayload;
-    await shopeeProxyFetch('/api/v2/discount/update_discount_item', {
+    const discUpdResp = await shopeeProxyFetch('/api/v2/discount/update_discount_item', {
       method: 'POST',
       token,
       shopId,
       body: { discount_id: Number(targetDiscountId), item_list: [singlePayload] },
     });
+    const discUpdErrors = discUpdResp?.response?.error_list || [];
+    if (Array.isArray(discUpdErrors) && discUpdErrors.length > 0) {
+      const reasons = discUpdErrors
+        .map((e) => e.fail_message || e.fail_error || JSON.stringify(e))
+        .join(' | ');
+      throw new Error(`A Shopee recusou atualizar o desconto promocional: ${reasons}`);
+    }
   } else {
-    await shopeeProxyFetch('/api/v2/discount/add_discount_item', {
+    const discAddResp = await shopeeProxyFetch('/api/v2/discount/add_discount_item', {
       method: 'POST',
       token,
       shopId,
       body: { discount_id: Number(targetDiscountId), item_list: [itemPayload] },
     });
+    const discAddErrors = discAddResp?.response?.error_list || [];
+    if (Array.isArray(discAddErrors) && discAddErrors.length > 0) {
+      const reasons = discAddErrors
+        .map((e) => e.fail_message || e.fail_error || JSON.stringify(e))
+        .join(' | ');
+      throw new Error(`A Shopee recusou aplicar a promoção de R$ ${cleanTarget.toFixed(2)}: ${reasons}`);
+    }
   }
 
   const pctOff = effectiveCadastro > cleanTarget ? Math.round(((effectiveCadastro - cleanTarget) / effectiveCadastro) * 100) : 0;
