@@ -16,6 +16,7 @@ import { getResultados, parseNumber } from '../utils/financeCalculators';
 import {
   fetchStoredMlListings,
   syncListingsFromML,
+  extractFtIdFromMlSku,
   mlProxyFetch,
   getValidMlToken,
 } from '../services/mercadolivre';
@@ -578,22 +579,36 @@ export default function AdsIa() {
     const expanded = [];
     const channelListings = activeChannel === 'shopee' ? shopeeListings : mlListings;
 
+    const isListingLinkedToFt = (l, ftIndice) => {
+      if (!l || !ftIndice) return false;
+      const base = String(l.ft_id || '').split('__var__')[0];
+      if (base === ftIndice) return true;
+      if (!base && l.ft_id !== '__IGNORED__' && extractFtIdFromMlSku(l.sku) === ftIndice) {
+        return true;
+      }
+      if (Array.isArray(l.variations)) {
+        return l.variations.some((v) => {
+          const vBase = String(v.ft_id || '').split('__var__')[0];
+          if (vBase === ftIndice) return true;
+          if (!vBase && v.ft_id !== '__IGNORED__' && extractFtIdFromMlSku(v.sku) === ftIndice) {
+            return true;
+          }
+          return false;
+        });
+      }
+      return false;
+    };
+
     savedFts.forEach((ft) => {
-      const isCadastrado = Boolean(overrides[activeChannel]?.[ft.indiceFt]?.cadastrado);
       const effFtBase = getEffectiveFt(ft, activeChannel);
       const vendasMesFt = Number(
         vendasMensal[currentMonth]?.[activeChannel]?.[ft.indiceFt] || 0
       );
 
-      // Todos os anúncios do canal atual (ML ou Shopee) vinculados a esta FT (no pai ou nas variações)
-      const linkedListings = channelListings.filter((l) => {
-        const base = String(l.ft_id || '').split('__var__')[0];
-        if (base === ft.indiceFt) return true;
-        if (Array.isArray(l.variations)) {
-          return l.variations.some((v) => String(v.ft_id || '').split('__var__')[0] === ft.indiceFt);
-        }
-        return false;
-      });
+      // Todos os anúncios do canal atual (ML ou Shopee) vinculados a esta FT (no pai, nas variações ou via SKU)
+      const linkedListings = channelListings.filter((l) => isListingLinkedToFt(l, ft.indiceFt));
+      const hasActiveListing = linkedListings.some((l) => !l.status || l.status === 'active');
+      const isCadastrado = Boolean(overrides[activeChannel]?.[ft.indiceFt]?.cadastrado) || hasActiveListing;
 
       const ftVars = Array.isArray(ft.variacoesEstoque) ? ft.variacoesEstoque : [];
 
@@ -1381,7 +1396,18 @@ export default function AdsIa() {
         return;
       }
 
-      const mlIds = mlListings.map((l) => l.ml_item_id).filter(Boolean);
+      let activeMlListings = mlListings;
+      try {
+        const syncRes = await syncListingsFromML(profile?.empresa_id);
+        if (Array.isArray(syncRes?.listings) && syncRes.listings.length > 0) {
+          activeMlListings = syncRes.listings;
+          setMlListings(syncRes.listings);
+        }
+      } catch (syncErr) {
+        console.warn('[AdsIA] Aviso ao atualizar lista de anúncios ML:', syncErr);
+      }
+
+      const mlIds = activeMlListings.map((l) => l.ml_item_id).filter(Boolean);
       const res = await fetchMlPromosAndAdsStats({
         mlItemIds: mlIds,
         empresaId: profile?.empresa_id,

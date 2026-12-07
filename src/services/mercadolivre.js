@@ -385,6 +385,18 @@ export function extractParentSku(item) {
   return '';
 }
 
+export function extractFtIdFromMlSku(sku) {
+  if (!sku || typeof sku !== 'string') return null;
+  const clean = sku.trim().toUpperCase();
+  const match = clean.match(/\bFT[-_\s]?(\d{1,4})([A-Z])?\b/i);
+  if (match) {
+    const num = String(parseInt(match[1], 10)).padStart(2, '0');
+    const suffix = match[2] ? match[2].toUpperCase() : '';
+    return `FT-${num}${suffix}`;
+  }
+  return null;
+}
+
 export function extractVariationSku(variation, fallbackParentSku = '') {
   if (!variation) return fallbackParentSku;
   if (variation.seller_custom_field && String(variation.seller_custom_field).trim()) {
@@ -601,15 +613,17 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
       const varThumb = v.picture_ids?.[0]
         ? `https://http2.mlstatic.com/D_${v.picture_ids[0]}-I.jpg`
         : parentThumb;
+      const varSku = extractVariationSku(v, parentSku);
+      const autoVarFt = prevVar?.ft_id || extractFtIdFromMlSku(varSku);
 
       return {
         id: varIdStr,
         name: extractVariationLabel(v),
-        sku: extractVariationSku(v, parentSku),
+        sku: varSku,
         price: Number(v.price ?? item.price ?? 0),
         stock_ml: Number(v.available_quantity ?? 0),
         stock_physical: prevVar?.stock_physical !== undefined ? Number(prevVar.stock_physical) : 0,
-        ft_id: prevVar?.ft_id || null,
+        ft_id: autoVarFt || null,
         thumbnail_url: varThumb
       };
     });
@@ -618,6 +632,15 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
       variations.length > 0
         ? variations.reduce((acc, v) => acc + Number(v.stock_ml || 0), 0)
         : Number(item.available_quantity ?? 0);
+
+    let resolvedFtId = prevRecord?.ft_id || null;
+    if (!resolvedFtId && parentSku) {
+      resolvedFtId = extractFtIdFromMlSku(parentSku);
+    }
+    if (!resolvedFtId && variations.length > 0) {
+      const firstWithFt = variations.find((v) => v.ft_id && v.ft_id !== '__IGNORED__');
+      if (firstWithFt) resolvedFtId = firstWithFt.ft_id;
+    }
 
     return {
       empresa_id: safeEmpId,
@@ -634,7 +657,7 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
       stock_physical: prevRecord?.stock_physical !== undefined ? Number(prevRecord.stock_physical) : 0,
       logistic_type: logisticType,
       variations,
-      ft_id: prevRecord?.ft_id || null,
+      ft_id: resolvedFtId,
       updated_at: nowIso
     };
   });
