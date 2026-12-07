@@ -212,23 +212,32 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
       ? parseNumber(effectiveFt.precoRealAtivo)
       : precoBaseVenda;
 
-  // Métricas de Ads informadas ou puxadas da API
+  // Métricas de Ads informadas ou puxadas da API (alinhadas ao mesmo período: 7d / 15d / 30d)
   const gastoAdsMes = parseNumber(itemAdsMetrics.gastoAds);
   const vendasMes = Math.max(0, Number(itemAdsMetrics.vendasMes || 0));
-  const faturamentoMes = precoPraticado * vendasMes;
+  const apiAcosPerc = parseNumber(itemAdsMetrics.acosPerc || 0);
+  const apiAdsRev = parseNumber(itemAdsMetrics.apiAdsTotalAmount || 0);
+  const periodTotalRev = parseNumber(itemAdsMetrics.periodTotalRev || 0);
 
-  const gastoAdsUnit = vendasMes > 0 && gastoAdsMes > 0 ? gastoAdsMes / vendasMes : 0;
-  const acosRealPerc =
-    faturamentoMes > 0 && gastoAdsMes > 0
-      ? (gastoAdsMes / faturamentoMes) * 100
-      : parseNumber(itemAdsMetrics.acosPerc || 0);
+  // TACOS real do mesmo período (Gasto Ads Xd / Faturamento Total Xd [orgânico + Ads]),
+  // com fallback para o ACOS real da própria API do canal (evita dividir 30d de Ads por poucas vendas do início do mês)
+  const effectivePeriodRev = Math.max(periodTotalRev, apiAdsRev);
+  let acosRealPerc = 0;
+  if (gastoAdsMes > 0) {
+    if (effectivePeriodRev > 0) {
+      const rawTacos = (gastoAdsMes / effectivePeriodRev) * 100;
+      acosRealPerc = apiAcosPerc > 0 ? Math.min(rawTacos, apiAcosPerc) : rawTacos;
+    } else if (apiAcosPerc > 0) {
+      acosRealPerc = apiAcosPerc;
+    } else if (itemAdsMetrics.isManualSpend && vendasMes > 0 && precoPraticado > 0) {
+      acosRealPerc = (gastoAdsMes / (precoPraticado * vendasMes)) * 100;
+    }
+  }
 
   const margemMinima = Math.max(HARD_MIN_MARGIN_PERC, parseNumber(rules.margemMinimaPerc));
   const margemSaudavel = Math.max(margemMinima, parseNumber(rules.margemSaudavelPerc ?? margemMinima));
-  // Se há vendas no mês e gasto em R$, embutimos o custo fixo de Ads por unidade no numerador
-  // (assim o Preço Piso fica 100% ESTÁVEL e nunca muda quando alteramos o preço de venda!)
-  const custoFixoComAds = custoFixoUnit + gastoAdsUnit;
-  const acosParaPiso = gastoAdsUnit > 0 ? 0 : acosRealPerc > 0 ? acosRealPerc : 0;
+  const custoFixoComAds = custoFixoUnit;
+  const acosParaPiso = acosRealPerc;
 
   // Denominador para Preço de Queima (Margem 0%)
   const denomQueima = 1 - (aliquotaCanalPerc + acosParaPiso) / 100;
@@ -242,11 +251,8 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
   const denomSaudavel = 1 - (aliquotaCanalPerc + acosParaPiso + margemSaudavel) / 100;
   const precoSaudavel = denomSaudavel > 0.05 ? custoFixoComAds / denomSaudavel : precoPiso * 1.15;
 
-  // Lucro e margem reais considerando o preço praticado hoje e o gasto de Ads
-  const custoVariavelHoje =
-    gastoAdsUnit > 0
-      ? precoPraticado * (aliquotaCanalPerc / 100) + gastoAdsUnit
-      : precoPraticado * ((aliquotaCanalPerc + acosRealPerc) / 100);
+  // Lucro e margem reais considerando o preço praticado hoje e o TACOS/ACOS real do período
+  const custoVariavelHoje = precoPraticado * ((aliquotaCanalPerc + acosRealPerc) / 100);
   const lucroLiquidoPosAds =
     precoPraticado > 0 ? precoPraticado - custoFixoUnit - custoVariavelHoje : 0;
   const margemPosAdsPerc =

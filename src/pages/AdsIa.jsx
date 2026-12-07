@@ -595,6 +595,54 @@ export default function AdsIa() {
     const expanded = [];
     const channelListings = activeChannel === 'shopee' ? shopeeListings : mlListings;
 
+    // Agrupa faturamento total (orgânico + Ads) na mesma janela do filtro adsPeriod (7d / 15d / 30d)
+    const periodCutoffMs = Date.now() - Number(adsPeriod || 30) * 24 * 60 * 60 * 1000;
+    const periodSalesByMlId = {};
+    const periodSalesByFt = {};
+    (dailySalesOrders || []).forEach((o) => {
+      if (o.platform !== activeChannel) return;
+      const dtMs = new Date(o.order_date || o.synced_at || 0).getTime();
+      if (!dtMs || dtMs < periodCutoffMs) return;
+      const q = Number(o.quantity || 0);
+      const rev = q * Number(o.unit_price || 0);
+      if (rev <= 0 && q <= 0) return;
+      if (o.ml_item_id) {
+        const key = String(o.ml_item_id);
+        if (!periodSalesByMlId[key]) periodSalesByMlId[key] = { units: 0, rev: 0 };
+        periodSalesByMlId[key].units += q;
+        periodSalesByMlId[key].rev += rev;
+      }
+      const baseFt = String(o.ft_id || '').split('__var__')[0];
+      if (baseFt) {
+        if (!periodSalesByFt[baseFt]) periodSalesByFt[baseFt] = { units: 0, rev: 0 };
+        periodSalesByFt[baseFt].units += q;
+        periodSalesByFt[baseFt].rev += rev;
+      }
+    });
+
+    const buildAdsMetricsPayload = (manualAds, apiAdsForPeriod, mlId, ftIndice, vendasMesFt) => {
+      const hasManualSpend = manualAds.gastoAds !== undefined && manualAds.gastoAds !== '';
+      const periodSales =
+        (mlId && periodSalesByMlId[String(mlId)]) ||
+        periodSalesByFt[ftIndice] ||
+        { units: 0, rev: 0 };
+      return {
+        ...manualAds,
+        ...(hasManualSpend
+          ? { isManualSpend: true }
+          : apiAdsForPeriod
+          ? {
+              gastoAds: apiAdsForPeriod.cost,
+              acosPerc: apiAdsForPeriod.acos,
+              apiAdsTotalAmount: apiAdsForPeriod.totalAmount || 0,
+            }
+          : {}),
+        periodTotalRev: periodSales.rev || 0,
+        periodTotalUnits: periodSales.units || 0,
+        vendasMes: vendasMesFt,
+      };
+    };
+
     const isListingLinkedToFt = (l, ftIndice) => {
       if (!l || !ftIndice) return false;
       const base = String(l.ft_id || '').split('__var__')[0];
@@ -716,19 +764,13 @@ export default function AdsIa() {
               : {}),
           };
 
-          const effectiveManualAds = {
-            ...manualAds,
-            ...(manualAds.gastoAds === undefined || manualAds.gastoAds === ''
-              ? apiAdsForPeriod
-                ? { gastoAds: apiAdsForPeriod.cost, acosPerc: apiAdsForPeriod.acos }
-                : {}
-              : {}),
-          };
-
-          const metricsBase = {
-            ...effectiveManualAds,
-            vendasMes: vendasMesFt,
-          };
+          const metricsBase = buildAdsMetricsPayload(
+            manualAds,
+            apiAdsForPeriod,
+            mlId,
+            ft.indiceFt,
+            vendasMesFt
+          );
 
           const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;
           const daysSinceLastSale = lastSaleIso
@@ -834,14 +876,13 @@ export default function AdsIa() {
           const estoqueAnuncio =
             Number(l.stock_physical ?? l.stock_ml ?? getEstoqueTotalFt(ft));
 
-          const effectiveManualAds = {
-            ...manualAds,
-            ...(manualAds.gastoAds === undefined || manualAds.gastoAds === ''
-              ? apiAdsForPeriod
-                ? { gastoAds: apiAdsForPeriod.cost, acosPerc: apiAdsForPeriod.acos }
-                : {}
-              : {}),
-          };
+          const effectiveManualAds = buildAdsMetricsPayload(
+            manualAds,
+            apiAdsForPeriod,
+            mlId,
+            ft.indiceFt,
+            vendasMesFt
+          );
 
           const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;
           const daysSinceLastSale = lastSaleIso
@@ -976,14 +1017,13 @@ export default function AdsIa() {
           : {}),
       };
 
-      const effectiveManualAds = {
-        ...manualAds,
-        ...(manualAds.gastoAds === undefined || manualAds.gastoAds === ''
-          ? apiAdsForPeriod
-            ? { gastoAds: apiAdsForPeriod.cost, acosPerc: apiAdsForPeriod.acos }
-            : {}
-          : {}),
-      };
+      const effectiveManualAds = buildAdsMetricsPayload(
+        manualAds,
+        apiAdsForPeriod,
+        mlId,
+        ft.indiceFt,
+        vendasMesFt
+      );
 
       const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;
       const daysSinceLastSale = lastSaleIso
@@ -1085,6 +1125,7 @@ export default function AdsIa() {
     promosAdsCache,
     adsPeriod,
     rampState,
+    dailySalesOrders,
   ]);
 
   const isRowSemPromo = (row) => {
