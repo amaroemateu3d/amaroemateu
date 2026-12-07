@@ -576,17 +576,11 @@ export default function AdsIa() {
     };
     const itemOv = overrides[chId]?.[baseFt.indiceFt] || {};
     const merged = { ...baseFt, ...defaults, ...itemOv };
-    const realMonthPrice =
-      merged?.precoRealVendaMes?.[currentMonth] || merged?.precoRealVenda;
-    const precoRealAtivo =
-      parseNumber(realMonthPrice) > 0 ? parseNumber(realMonthPrice) : null;
+    // Na IA de Ads, o preço base é sempre o preço configurado atual (ou o preço ao vivo do anúncio ML/Shopee),
+    // nunca sobrescrito pela média histórica de pedidos passados (precoRealVendaMes) que o sync horário recalcula para o DRE.
     return {
       ...merged,
-      precoRealAtivo,
-      precoVendaManual:
-        precoRealAtivo !== null
-          ? String(precoRealAtivo)
-          : merged.precoVendaManual,
+      precoRealAtivo: null,
     };
   };
 
@@ -1392,6 +1386,10 @@ export default function AdsIa() {
             );
           }
         }
+      } else if (!row.primaryMl?.ml_item_id) {
+        alert(
+          `✅ Preço R$ ${safePrice.toFixed(2)} salvo no sistema para ${row.ftId}!\n\nℹ️ Este item não possui anúncio vinculado na aba ${activeChannel === 'shopee' ? 'Shopee' : 'Mercado Livre'} neste momento, então nada foi alterado no site. Se ele estiver no ar, clique em "Puxar Promoções & Ads" ou verifique o vínculo do SKU.`
+        );
       }
     } catch (err) {
       alert('Erro ao aplicar preço sugerido: ' + err.message);
