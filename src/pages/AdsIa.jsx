@@ -628,7 +628,7 @@ export default function AdsIa() {
           ? {
               gastoAds: apiAdsForPeriod.cost,
               acosPerc: apiAdsForPeriod.acos,
-              apiAdsTotalAmount: apiAdsForPeriod.totalAmount || 0,
+              apiAdsTotalAmount: apiAdsForPeriod.salesAmount || apiAdsForPeriod.totalAmount || 0,
             }
           : {}),
         periodTotalRev: periodSales.rev || 0,
@@ -1511,7 +1511,13 @@ export default function AdsIa() {
         return { ...prev, adsByItem: nextAdsByItem };
       });
     } catch (err) {
-      alert(`Erro ao ${nextStatus === 'paused' ? 'pausar' : 'ativar'} Ads no ML: ` + err.message);
+      if (err?.openMlAdsPanel) {
+        if (window.confirm(`${err.message}\n\nDeseja abrir o painel de Product Ads do Mercado Livre agora?`)) {
+          window.open('https://www.mercadolivre.com.br/publicidade/product-ads', '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        alert(`Erro ao ${nextStatus === 'paused' ? 'pausar' : 'ativar'} Ads no ML: ` + err.message);
+      }
     } finally {
       setUpdatingAdKey(null);
     }

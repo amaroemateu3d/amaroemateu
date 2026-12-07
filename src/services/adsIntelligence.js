@@ -1084,17 +1084,41 @@ export async function updateMlAdStatusOrCampaign({
   if (status) body.status = status;
   if (campaignId) body.campaign_id = Number(campaignId);
 
-  return mlProxyFetch(
-    `/advertising/MLB/advertisers/${encodeURIComponent(advertiserId)}/product_ads/ads/${encodeURIComponent(mlItemId)}`,
-    {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token.access_token}`,
-        'api-version': '2',
-      },
-      body: JSON.stringify(body),
+  const encAdv = encodeURIComponent(advertiserId);
+  const encItem = encodeURIComponent(mlItemId);
+  const candidatePaths = [
+    `/advertising/advertisers/${encAdv}/product_ads/ads/${encItem}`,
+    `/advertising/MLB/advertisers/${encAdv}/product_ads/ads/${encItem}`,
+    `/advertising/MLB/product_ads/ads/${encItem}`,
+  ];
+
+  let lastErr = null;
+  for (const path of candidatePaths) {
+    try {
+      return await mlProxyFetch(path, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token.access_token}`,
+          'api-version': '2',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      lastErr = err;
+      // Só tenta o próximo path se for 404 (rota inexistente); se for 401/403/400 para imediatamente
+      if (err?.status !== 404) break;
     }
-  );
+  }
+
+  if (lastErr?.status === 404 || lastErr?.status === 401 || lastErr?.status === 403) {
+    const err = new Error(
+      `O Mercado Livre não libera pausar/mover Product Ads via API para este App (HTTP ${lastErr.status}). Pause o anúncio ${mlItemId} diretamente no painel de Publicidade do Mercado Livre.`
+    );
+    err.status = lastErr.status;
+    err.openMlAdsPanel = true;
+    throw err;
+  }
+  throw lastErr;
 }
 
 export async function createMlAdCampaign({
