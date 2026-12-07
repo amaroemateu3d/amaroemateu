@@ -22,6 +22,7 @@ import {
 } from '../services/mercadolivre';
 import { fetchStoredShopeeListings } from '../services/shopee';
 import {
+  HARD_MIN_MARGIN_PERC,
   calculateAdShieldMetrics,
   evaluateAiRecommendation,
   evaluateAdsChoice,
@@ -335,6 +336,14 @@ export default function AdsIa() {
       if (cloudConfig && typeof cloudConfig === 'object') {
         if (cloudConfig.rules && typeof cloudConfig.rules === 'object') {
           const mergedRules = { ...loadAdsIaRules(), ...cloudConfig.rules };
+          mergedRules.margemMinimaPerc = Math.max(
+            HARD_MIN_MARGIN_PERC,
+            parseNumber(mergedRules.margemMinimaPerc || 30)
+          );
+          mergedRules.margemSaudavelPerc = Math.max(
+            mergedRules.margemMinimaPerc,
+            parseNumber(mergedRules.margemSaudavelPerc ?? mergedRules.margemMinimaPerc)
+          );
           setRules(mergedRules);
           saveAdsIaRules(mergedRules);
         }
@@ -440,7 +449,14 @@ export default function AdsIa() {
   };
 
   const handleCheckMinMarginAlert = (valOverride = null) => {
-    const targetMin = Math.max(0, parseNumber(valOverride ?? rules.margemMinimaPerc));
+    const rawMin = parseNumber(valOverride ?? rules.margemMinimaPerc);
+    if (rawMin < HARD_MIN_MARGIN_PERC) {
+      alert(
+        `🛡️ Trava Absoluta de Margem: o sistema nunca aceita margem mínima abaixo de ${HARD_MIN_MARGIN_PERC}%.\n\nO valor foi restaurado para ${HARD_MIN_MARGIN_PERC}%. Se precisar vender algum item abaixo de ${HARD_MIN_MARGIN_PERC}%, faça a alteração diretamente no site do Mercado Livre ou Shopee.`
+      );
+      handleRuleChange('margemMinimaPerc', HARD_MIN_MARGIN_PERC);
+    }
+    const targetMin = Math.max(HARD_MIN_MARGIN_PERC, rawMin);
     const belowRows = analyzedRows.filter((r) => {
       if (r.metrics.precoPraticado <= 0) return false;
       return r.metrics.margemPosAdsPerc < targetMin - 0.15 || r.metrics.precoPraticado < r.metrics.precoPiso - 0.05;
@@ -1148,7 +1164,7 @@ export default function AdsIa() {
     const safePrice = Number(newPrice);
     if (!safePrice || safePrice < row.metrics.precoPiso - 0.02) {
       return alert(
-        `🛑 Bloqueado pelo Escudo de Margem! O valor R$ ${safePrice.toFixed(2)} está abaixo do seu Preço Piso (R$ ${row.metrics.precoPiso.toFixed(2)}).`
+        `🛑 Bloqueado pelo Escudo de Margem (Trava Mínima ${Math.max(HARD_MIN_MARGIN_PERC, parseNumber(rules.margemMinimaPerc))}%)!\n\nO valor R$ ${safePrice.toFixed(2)} está abaixo do Preço Piso (R$ ${row.metrics.precoPiso.toFixed(2)}).\nO sistema nunca aceita valores abaixo de ${HARD_MIN_MARGIN_PERC}% de margem — se precisar vender abaixo desse valor, altere diretamente no site do Mercado Livre ou Shopee.`
       );
     }
 
@@ -1640,6 +1656,11 @@ export default function AdsIa() {
   };
 
   const handleStandardizeSystemPrices = async (onlyActive = true) => {
+    if (parseNumber(targetBaseMargin) < HARD_MIN_MARGIN_PERC) {
+      return alert(
+        `🛑 Bloqueado pela Trava Absoluta: não é permitido padronizar preços abaixo de ${HARD_MIN_MARGIN_PERC}% de margem.`
+      );
+    }
     const targetFts = savedFts.filter((ft) =>
       onlyActive ? Boolean(overrides[activeChannel]?.[ft.indiceFt]?.cadastrado) : true
     );
@@ -1697,6 +1718,11 @@ export default function AdsIa() {
   };
 
   const handlePushStandardizedToMl = async (specificFt = null) => {
+    if (parseNumber(targetBaseMargin) < HARD_MIN_MARGIN_PERC) {
+      return alert(
+        `🛑 Bloqueado pela Trava Absoluta: não é permitido enviar preços abaixo de ${HARD_MIN_MARGIN_PERC}% de margem.`
+      );
+    }
     const targetFts = specificFt
       ? [specificFt]
       : savedFts.filter((ft) => Boolean(overrides[activeChannel]?.[ft.indiceFt]?.cadastrado));
@@ -2788,7 +2814,7 @@ export default function AdsIa() {
               <div style={{ display: 'flex', gap: '4px' }}>
                 <input
                   type="number"
-                  min="0"
+                  min={HARD_MIN_MARGIN_PERC}
                   max="60"
                   step="0.5"
                   value={rules.margemMinimaPerc}
@@ -2796,7 +2822,7 @@ export default function AdsIa() {
                   onBlur={(e) => handleCheckMinMarginAlert(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') handleCheckMinMarginAlert(e.currentTarget.value); }}
                   style={ruleInputStyle}
-                  title="Trava rígida: nenhum produto ou promoção pode ficar abaixo desta margem"
+                  title={`Trava absoluta: o sistema nunca aceita margem abaixo de ${HARD_MIN_MARGIN_PERC}%`}
                 />
                 <button
                   type="button"
@@ -3055,6 +3081,56 @@ export default function AdsIa() {
           </div>
         </div>
       </div>
+
+      {/* Aviso automático quando houver itens abaixo da Trava Absoluta de 15% */}
+      {(() => {
+        const belowHardMin = analyzedRows.filter(
+          (r) => r.metrics.precoPraticado > 0 && r.metrics.margemPosAdsPerc < HARD_MIN_MARGIN_PERC - 0.15
+        );
+        if (belowHardMin.length === 0) return null;
+        return (
+          <div
+            style={{
+              marginBottom: '12px',
+              padding: '0.85rem 1.1rem',
+              borderRadius: '10px',
+              background: '#FEF2F2',
+              border: '1.5px solid #FCA5A5',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}
+          >
+            <div style={{ color: '#991B1B', fontSize: '0.84rem', lineHeight: 1.4 }}>
+              <strong>🚨 Atenção — {belowHardMin.length} anúncio(s) abaixo da trava mínima de {HARD_MIN_MARGIN_PERC}%:</strong>{' '}
+              {belowHardMin.slice(0, 4).map((r) => `${r.ftId} (${r.metrics.margemPosAdsPerc.toFixed(1)}%)`).join(', ')}
+              {belowHardMin.length > 4 ? ` e mais ${belowHardMin.length - 4}...` : ''}.{' '}
+              <span style={{ color: '#7F1D1D' }}>
+                O sistema bloqueia aplicar preços abaixo de {HARD_MIN_MARGIN_PERC}% (se quiser manter algum abaixo, ajuste direto no site da {activeChannel === 'shopee' ? 'Shopee' : 'Mercado Livre'}).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('critico')}
+              style={{
+                padding: '0.42rem 0.85rem',
+                borderRadius: '8px',
+                border: '1px solid #DC2626',
+                background: '#DC2626',
+                color: '#fff',
+                fontWeight: 700,
+                fontSize: '0.78rem',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              🔴 Ver {belowHardMin.length} abaixo de {HARD_MIN_MARGIN_PERC}%
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Tabela Principal do Copiloto IA */}
       <div className="card" style={{ padding: 0, overflow: 'hidden' }}>

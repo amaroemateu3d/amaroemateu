@@ -1040,6 +1040,14 @@ export default function Vendas() {
        const aliquotasPerc = (parseNumber(tempFt.impostosNF) + parseNumber(tempFt.taxaMLPerc) + parseNumber(tempFt.custoEnvioPerc)) / 100;
        
        const precoVenda = parseNumber(safeVal);
+       if (precoVenda > 0 && res.margemContribuicaoPerc < 14.95) {
+         const denom15 = 1 - aliquotasPerc - 0.15;
+         const piso15 = denom15 > 0.05 ? custosFixos / denom15 : 0;
+         alert(
+           `🛑 Bloqueado pela Trava Absoluta de 15%!\n\nO valor R$ ${precoVenda.toFixed(2)} deixaria a margem em ${res.margemContribuicaoPerc.toFixed(1)}% (abaixo de 15%).\n• Preço mínimo permitido no sistema (15%): R$ ${piso15.toFixed(2)}\n\nSe realmente precisar vender abaixo de 15%, faça a alteração diretamente no site do Mercado Livre ou Shopee.`
+         );
+         return;
+       }
        const precoRank = precoVenda > 0 && aliquotasPerc < 1 ? (custosFixos / (1 - aliquotasPerc)).toFixed(2) : "";
        const precoAnuncio = precoVenda > 0 ? (precoVenda / 0.7).toFixed(2) : "";
 
@@ -1123,6 +1131,14 @@ export default function Vendas() {
       const custosFixos = res.custoFisicoUnit + res.custosExtras + parseNumber(tempFt.taxaFixaVenda);
       const aliquotasPerc = (parseNumber(tempFt.impostosNF) + parseNumber(tempFt.taxaMLPerc) + parseNumber(tempFt.custoEnvioPerc)) / 100;
       const precoVenda = parseNumber(safeVal);
+      if (precoVenda > 0 && res.margemContribuicaoPerc < 14.95) {
+        const denom15 = 1 - aliquotasPerc - 0.15;
+        const piso15 = denom15 > 0.05 ? custosFixos / denom15 : 0;
+        alert(
+          `🛑 Bloqueado pela Trava Absoluta de 15%!\n\nO valor R$ ${precoVenda.toFixed(2)} deixaria a margem em ${res.margemContribuicaoPerc.toFixed(1)}% (abaixo de 15%).\n• Preço mínimo permitido no sistema (15%): R$ ${piso15.toFixed(2)}\n\nSe realmente precisar vender abaixo de 15%, faça a alteração diretamente no site do Mercado Livre ou Shopee.`
+        );
+        return;
+      }
       const precoRank = precoVenda > 0 && aliquotasPerc < 1 ? (custosFixos / (1 - aliquotasPerc)).toFixed(2) : '';
       const precoAnuncio = precoVenda > 0 ? (precoVenda / 0.7).toFixed(2) : '';
       finalOps = { ...currentOps, precoVendaManual: safeVal, precoAnuncio, precoRankeamento: precoRank };
@@ -1537,6 +1553,14 @@ export default function Vendas() {
     const aliquotasPerc = (parseNumber(customData.impostosNF) + parseNumber(customData.taxaMLPerc) + parseNumber(customData.custoEnvioPerc)) / 100;
     
     const precoVenda = parseNumber(customData.precoVendaManual);
+    if (precoVenda > 0 && res.margemContribuicaoPerc < 14.95) {
+      const denom15 = 1 - aliquotasPerc - 0.15;
+      const piso15 = denom15 > 0.05 ? custosFixos / denom15 : 0;
+      alert(
+        `🛑 Bloqueado pela Trava Absoluta de 15%!\n\nO valor R$ ${precoVenda.toFixed(2)} deixaria a margem em ${res.margemContribuicaoPerc.toFixed(1)}% (abaixo de 15%).\n• Preço mínimo permitido no sistema (15%): R$ ${piso15.toFixed(2)}\n\nSe realmente precisar vender abaixo de 15%, faça a alteração diretamente no site do Mercado Livre ou Shopee.`
+      );
+      return;
+    }
     const precoRank = precoVenda > 0 && aliquotasPerc < 1 ? (custosFixos / (1 - aliquotasPerc)).toFixed(2) : "";
     const precoAnuncio = precoVenda > 0 ? (precoVenda / 0.7).toFixed(2) : "";
 

@@ -1113,10 +1113,65 @@ async function executeBlackFridayRestore(allListings = []) {
 }
 
 // ============================================================================
+// TRAVA ABSOLUTA DE 15% DE MARGEM MÍNIMA (NUNCA RENOVA PROMO ABAIXO DO PISO)
+// ============================================================================
+
+const HARD_MIN_MARGIN_PERC = 15;
+
+function parseNumSafe(val) {
+  if (val === undefined || val === null || val === '') return 0;
+  const n = Number(String(val).replace(',', '.'));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseTimeHoursSafe(timeStr) {
+  if (!timeStr) return 0;
+  const parts = String(timeStr).split(':');
+  const h = parseInt(parts[0] || '0', 10);
+  const m = parseInt(parts[1] || '0', 10);
+  return Number.isNaN(h) || Number.isNaN(m) ? 0 : h + m / 60;
+}
+
+function computeHardFloorPrice15(ftData, channelDefaults, overrideSettings, channel) {
+  if (!ftData) return 0;
+  const defaults = channelDefaults || {
+    custoEmbalagem: 1.5,
+    custoExtra: 0,
+    custoEnvio: 0,
+    custoEnvioPerc: 0,
+    taxaFixaVenda: channel === 'shopee' ? 4 : 6,
+    impostosNF: 0,
+    taxaMLPerc: channel === 'shopee' ? 20 : 16.5
+  };
+  const merged = { ...ftData, ...defaults, ...(overrideSettings || {}) };
+  const qtd = Math.max(1, parseNumSafe(merged.quantidade));
+  const tHoras = parseTimeHoursSafe(merged.tempoImpressao);
+  const custoMat = (parseNumSafe(merged.pesoGramas) / 1000) * parseNumSafe(merged.precoKgMaterial);
+  const custoEn = tHoras * parseNumSafe(merged.custoKwh);
+  const custoMaq = tHoras * parseNumSafe(merged.custoDepreciacao);
+  const extrasAdic =
+    parseNumSafe(merged.extraValor1) +
+    parseNumSafe(merged.extraValor2) +
+    parseNumSafe(merged.extraValor3);
+  const custoFisicoUnit = (custoMat + custoEn + custoMaq) / qtd + extrasAdic;
+  const custosExtras =
+    parseNumSafe(merged.custoEnvio) +
+    parseNumSafe(merged.custoEmbalagem) +
+    parseNumSafe(merged.custoExtra);
+  const custoFixoUnit = custoFisicoUnit + custosExtras + parseNumSafe(merged.taxaFixaVenda);
+  const aliquotaPerc =
+    parseNumSafe(merged.impostosNF) +
+    parseNumSafe(merged.taxaMLPerc) +
+    parseNumSafe(merged.custoEnvioPerc);
+  const denom = 1 - (aliquotaPerc + HARD_MIN_MARGIN_PERC) / 100;
+  return denom > 0.05 ? Number((custoFixoUnit / denom).toFixed(2)) : 0;
+}
+
+// ============================================================================
 // AUTO-RENOVAÇÃO AUTOMÁTICA DE PROMOÇÕES (SHOPEE + MERCADO LIVRE)
 // ============================================================================
 
-async function autoRenewShopeePromos(tokenObj) {
+async function autoRenewShopeePromos(tokenObj, guardCtx = {}) {
   const token = tokenObj.access_token;
   const shopId = Number(tokenObj.ml_user_id);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -1220,6 +1275,25 @@ async function autoRenewShopeePromos(tokenObj) {
 
   let addedItems = 0;
   let failedItems = 0;
+  const skippedBelowMinMargin = [];
+  const { shopeeListingsById, ftsDataMap, shopeeOverridesByFt, channelDefaultsByCh } = guardCtx;
+  const shopeeDef = channelDefaultsByCh?.get?.('shopee') || null;
+
+  const getFloorForShopeeTarget = (itemId, modelId = null) => {
+    const listing = shopeeListingsById?.get?.(String(itemId));
+    if (!listing) return 0;
+    let ftKey = null;
+    if (modelId && Array.isArray(listing.variations)) {
+      const v = listing.variations.find((vr) => String(vr.model_id || vr.id) === String(modelId));
+      if (v?.ft_id) ftKey = String(v.ft_id).split('__var__')[0];
+    }
+    if (!ftKey && listing.ft_id) ftKey = String(listing.ft_id).split('__var__')[0];
+    if (!ftKey || ftKey === '__IGNORED__') return 0;
+    const ftData = ftsDataMap?.get?.(ftKey);
+    const ov = shopeeOverridesByFt?.get?.(ftKey)?.settings || null;
+    return computeHardFloorPrice15(ftData, shopeeDef, ov, 'shopee');
+  };
+
   for (const it of itemsById.values()) {
     try {
       const hasModels = Array.isArray(it.model_list) && it.model_list.length > 0;
@@ -1228,7 +1302,16 @@ async function autoRenewShopeePromos(tokenObj) {
             item_id: Number(it.item_id),
             purchase_limit: Number(it.purchase_limit || 0),
             model_list: it.model_list
-              .filter((m) => Number(m.model_promotion_price || 0) > 0)
+              .filter((m) => {
+                const p = Number(m.model_promotion_price || 0);
+                if (p <= 0) return false;
+                const floor15 = getFloorForShopeeTarget(it.item_id, m.model_id);
+                if (floor15 > 0 && p < floor15 - 0.05) {
+                  skippedBelowMinMargin.push({ item_id: it.item_id, model_id: m.model_id, promo: p, floor15 });
+                  return false;
+                }
+                return true;
+              })
               .map((m) => ({
                 model_id: Number(m.model_id),
                 model_promotion_price: Number(m.model_promotion_price)
@@ -1241,7 +1324,15 @@ async function autoRenewShopeePromos(tokenObj) {
           };
 
       if (hasModels && (!itemPayload.model_list || itemPayload.model_list.length === 0)) continue;
-      if (!hasModels && !(itemPayload.item_promotion_price > 0)) continue;
+      if (!hasModels) {
+        const p = Number(itemPayload.item_promotion_price || 0);
+        if (!(p > 0)) continue;
+        const floor15 = getFloorForShopeeTarget(it.item_id, null);
+        if (floor15 > 0 && p < floor15 - 0.05) {
+          skippedBelowMinMargin.push({ item_id: it.item_id, promo: p, floor15 });
+          continue;
+        }
+      }
 
       await shopeeSignedFetch('/api/v2/discount/add_discount_item', {
         method: 'POST',
@@ -1264,7 +1355,8 @@ async function autoRenewShopeePromos(tokenObj) {
     newDiscountId,
     startAt: new Date(nextStartSec * 1000).toISOString(),
     addedItems,
-    failedItems
+    failedItems,
+    skippedBelowMinMargin
   };
 }
 
@@ -1453,7 +1545,7 @@ async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = 
   };
 }
 
-async function autoRenewMlPromos(mlToken, allListings = []) {
+async function autoRenewMlPromos(mlToken, allListings = [], guardCtx = {}) {
   // Roda a checagem de expiração do ML apenas 1x por dia (às 03h BRT) para manter o cron horário leve
   const brNow = getBrazilNow();
   if (brNow.getUTCHours() !== 3) {
@@ -1475,10 +1567,22 @@ async function autoRenewMlPromos(mlToken, allListings = []) {
   const startDate = `${brNow.toISOString().slice(0, 10)}T00:00:00`;
   const finishDate = `${brEnd.toISOString().slice(0, 10)}T23:59:59`;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const { ftsDataMap, mlOverridesByFt, channelDefaultsByCh } = guardCtx;
+  const mlDef = channelDefaultsByCh?.get?.('ml') || null;
+  const skippedBelowMinMargin = [];
+
+  const getFloorForMlRow = (row) => {
+    const ftKey = row.ft_id ? String(row.ft_id).split('__var__')[0] : null;
+    if (!ftKey || ftKey === '__IGNORED__') return 0;
+    const ftData = ftsDataMap?.get?.(ftKey);
+    const ov = mlOverridesByFt?.get?.(ftKey)?.settings || null;
+    return computeHardFloorPrice15(ftData, mlDef, ov, 'ml');
+  };
 
   let renewed = 0;
   for (const row of mlRows) {
     try {
+      const floor15 = getFloorForMlRow(row);
       const prResp = await fetch(
         `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?app_version=v2`,
         { headers }
@@ -1491,11 +1595,15 @@ async function autoRenewMlPromos(mlToken, allListings = []) {
       const candPd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
       const hasOtherActive = promos.some((p) => p.status === 'started' && p.type !== 'PRICE_DISCOUNT');
 
-      // Caso A: PRICE_DISCOUNT ativa mas vence em menos de 48h -> renova por +14 dias no mesmo preço
+      // Caso A: PRICE_DISCOUNT ativa mas vence em menos de 48h -> renova por +14 dias no mesmo preço (bloqueado se abaixo de 15%)
       if (activePd && activePd.finish_date) {
         const finMs = new Date(activePd.finish_date).getTime();
         if (finMs > 0 && finMs - nowMs <= TWO_DAYS_MS) {
           const keepPrice = Number(activePd.price || row.price_promo);
+          if (floor15 > 0 && keepPrice < floor15 - 0.05) {
+            skippedBelowMinMargin.push({ ml_item_id: row.ml_item_id, promo: keepPrice, floor15 });
+            continue;
+          }
           await fetch(
             `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(row.ml_item_id)}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
             { method: 'DELETE', headers }
@@ -1517,8 +1625,12 @@ async function autoRenewMlPromos(mlToken, allListings = []) {
           if (rePost.ok) renewed++;
         }
       } else if (!activePd && !hasOtherActive && candPd && Number(row.price_promo) > 0) {
-        // Caso B: Estava em promoção no sistema mas expirou (virou candidate) -> reativa no mesmo preço
+        // Caso B: Estava em promoção no sistema mas expirou (virou candidate) -> reativa no mesmo preço (bloqueado se abaixo de 15%)
         const target = Number(row.price_promo);
+        if (floor15 > 0 && target < floor15 - 0.05) {
+          skippedBelowMinMargin.push({ ml_item_id: row.ml_item_id, promo: target, floor15 });
+          continue;
+        }
         const maxAllowed = Number(candPd.max_discounted_price || 0);
         if (maxAllowed === 0 || target <= maxAllowed + 0.01) {
           const rePost = await fetch(
@@ -1541,7 +1653,7 @@ async function autoRenewMlPromos(mlToken, allListings = []) {
       // ignora erro individual
     }
   }
-  return { checked: true, renewed };
+  return { checked: true, renewed, skippedBelowMinMargin };
 }
 
 // ============================================================================
@@ -1610,11 +1722,16 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
     }
 
-    // 1. Carrega FTs, Listings, Overrides (via RPC seguro) e Pedidos já sincronizados do mês
-    const [snapshot, existingSynced] = await Promise.all([
+    // 1. Carrega FTs, Listings, Overrides (via RPC seguro), Channel Defaults e Pedidos já sincronizados do mês
+    const [snapshot, existingSynced, channelDefaultsRows] = await Promise.all([
       supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
-      supaFetch(`marketplace_orders_synced?month=eq.${encodeURIComponent(monthStr)}&select=*`)
+      supaFetch(`marketplace_orders_synced?month=eq.${encodeURIComponent(monthStr)}&select=*`),
+      supaFetch('ecommerce_channel_defaults?select=channel_id,settings').catch(() => [])
     ]);
+    const channelDefaultsByCh = new Map();
+    (channelDefaultsRows || []).forEach((d) => {
+      if (d?.channel_id && d?.settings) channelDefaultsByCh.set(d.channel_id, d.settings);
+    });
     const ftRows = snapshot?.fts || [];
     const allListings = snapshot?.listings || [];
     const allOverrides = snapshot?.overrides || [];
@@ -1682,7 +1799,11 @@ export default async function handler(req, res) {
           overridesByFt: mlOverridesByFt
         });
         const mlStocksSynced = await syncMlListingsStocks(mlToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
-        const mlPromoRenew = await autoRenewMlPromos(mlToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
+        const mlPromoRenew = await autoRenewMlPromos(mlToken, allListings, {
+          ftsDataMap,
+          mlOverridesByFt,
+          channelDefaultsByCh
+        }).catch((e) => ({ error: e?.message || String(e) }));
         summary.ml = { ...mlRes, listingsStockSynced: mlStocksSynced, promoAutoRenew: mlPromoRenew };
         summary.stockDeductedUnits += mlRes.stockDeductedUnits;
         summary.stockRestoredUnits += mlRes.stockRestoredUnits;
@@ -1711,7 +1832,12 @@ export default async function handler(req, res) {
           overridesByFt: shopeeOverridesByFt
         });
         const shopeeStocksSynced = await syncShopeeListingsStocks(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
-        const shopeePromoRenew = await autoRenewShopeePromos(shopeeToken).catch((e) => ({ error: e?.message || String(e) }));
+        const shopeePromoRenew = await autoRenewShopeePromos(shopeeToken, {
+          shopeeListingsById,
+          ftsDataMap,
+          shopeeOverridesByFt,
+          channelDefaultsByCh
+        }).catch((e) => ({ error: e?.message || String(e) }));
         const shopeeAutoBoost = await autoBoostShopeeItems(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
         summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew, autoBoost: shopeeAutoBoost };
         summary.stockDeductedUnits += shopeeRes.stockDeductedUnits;

@@ -10,6 +10,8 @@ const STORAGE_RULES_KEY = 'am3d_ads_ia_rules_v2';
 const STORAGE_ADS_METRICS_KEY = 'am3d_ads_manual_metrics_v1';
 const STORAGE_RAMP_STATE_KEY = 'am3d_ads_ramp_state_v1';
 
+export const HARD_MIN_MARGIN_PERC = 15;
+
 export const DEFAULT_ADS_IA_RULES = {
   margemMinimaPerc: 30,
   margemSaudavelPerc: 30,
@@ -129,6 +131,14 @@ export function loadAdsIaRules() {
     if (raw) {
       const parsed = JSON.parse(raw) || {};
       const merged = { ...DEFAULT_ADS_IA_RULES, ...parsed };
+      merged.margemMinimaPerc = Math.max(
+        HARD_MIN_MARGIN_PERC,
+        parseNumber(merged.margemMinimaPerc || DEFAULT_ADS_IA_RULES.margemMinimaPerc)
+      );
+      merged.margemSaudavelPerc = Math.max(
+        merged.margemMinimaPerc,
+        parseNumber(merged.margemSaudavelPerc ?? merged.margemMinimaPerc)
+      );
       if (
         typeof merged.regrasPersonalizadas === 'string' &&
         (merged.regrasPersonalizadas.includes('15% (rankeamento)') ||
@@ -213,7 +223,7 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
       ? (gastoAdsMes / faturamentoMes) * 100
       : parseNumber(itemAdsMetrics.acosPerc || 0);
 
-  const margemMinima = Math.max(0, parseNumber(rules.margemMinimaPerc));
+  const margemMinima = Math.max(HARD_MIN_MARGIN_PERC, parseNumber(rules.margemMinimaPerc));
   const margemSaudavel = Math.max(margemMinima, parseNumber(rules.margemSaudavelPerc ?? margemMinima));
   // Se há vendas no mês e gasto em R$, embutimos o custo fixo de Ads por unidade no numerador
   // (assim o Preço Piso fica 100% ESTÁVEL e nunca muda quando alteramos o preço de venda!)
