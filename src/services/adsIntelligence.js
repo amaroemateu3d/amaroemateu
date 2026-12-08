@@ -247,6 +247,10 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
   const denomPiso = 1 - (aliquotaCanalPerc + acosParaPiso + margemMinima) / 100;
   const precoPiso = denomPiso > 0.05 ? custoFixoComAds / denomPiso : precoQueima * 1.25;
 
+  // Preço Piso puro do produto (sem impacto de Ads) para comparação visual clara
+  const denomPisoSemAds = 1 - (aliquotaCanalPerc + margemMinima) / 100;
+  const precoPisoSemAds = denomPisoSemAds > 0.05 ? custoFixoUnit / denomPisoSemAds : precoPiso;
+
   // Denominador para Preço Saudável (garantindo margemSaudavel% líquida após todos os custos + Ads)
   const denomSaudavel = 1 - (aliquotaCanalPerc + acosParaPiso + margemSaudavel) / 100;
   const precoSaudavel = denomSaudavel > 0.05 ? custoFixoComAds / denomSaudavel : precoPiso * 1.15;
@@ -283,6 +287,7 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
     precoPraticado,
     precoQueima,
     precoPiso,
+    precoPisoSemAds,
     precoSaudavel,
     margemSaudavelPerc: margemSaudavel,
     gastoAdsMes,

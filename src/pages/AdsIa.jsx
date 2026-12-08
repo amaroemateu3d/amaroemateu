@@ -3371,6 +3371,14 @@ export default function AdsIa() {
                         >
                           {formatBRL(metrics.precoPiso)} (Mín {row.dynamicMargin?.targetPerc}%)
                         </div>
+                        {metrics.acosRealPerc > 0.1 && metrics.precoPiso - (metrics.precoPisoSemAds || 0) >= 0.1 && (
+                          <div
+                            style={{ fontSize: '0.67rem', fontWeight: 700, color: '#2563EB', marginTop: '2px' }}
+                            title="Preço Piso puro do produto, desconsiderando o gasto histórico de Ads"
+                          >
+                            Sem Ads: {formatBRL(metrics.precoPisoSemAds)}
+                          </div>
+                        )}
                         {metrics.margemSaudavelPerc > row.dynamicMargin?.targetPerc && (
                           <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#059669', marginTop: '2px' }}>
                             🟢 Saudável: {formatBRL(metrics.precoSaudavel)} ({metrics.margemSaudavelPerc}%)
@@ -3573,29 +3581,73 @@ export default function AdsIa() {
                         )}
                       </td>
 
-                      {/* Margem Líquida Pós-Ads */}
+                      {/* Margem Líquida Pós-Ads e Sem Ads */}
                       <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
-                        <div
-                          style={{
-                            fontWeight: 800,
-                            fontSize: '0.9rem',
-                            color:
-                              metrics.margemPosAdsPerc >= parseNumber(rules.margemSaudavelPerc ?? rules.margemMinimaPerc) - 0.2
-                                ? '#059669'
-                                : metrics.margemPosAdsPerc >= parseNumber(rules.margemMinimaPerc) - 0.2
-                                ? '#D97706'
-                                : '#DC2626',
-                          }}
-                        >
-                          {metrics.precoPraticado > 0
-                            ? `${metrics.margemPosAdsPerc.toFixed(1)}%`
-                            : '—'}
-                        </div>
-                        <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
-                          {metrics.precoPraticado > 0
-                            ? formatBRL(metrics.lucroLiquidoPosAds)
-                            : ''}
-                        </div>
+                        {(() => {
+                          const hasAdsImpact =
+                            metrics.precoPraticado > 0 &&
+                            Math.abs((metrics.margemSemAdsPerc || 0) - (metrics.margemPosAdsPerc || 0)) >= 0.1;
+                          const healthyMin = parseNumber(rules.margemSaudavelPerc ?? rules.margemMinimaPerc);
+                          const minFloor = parseNumber(rules.margemMinimaPerc);
+                          const colorFor = (mPerc) =>
+                            mPerc >= healthyMin - 0.2
+                              ? '#059669'
+                              : mPerc >= minFloor - 0.2
+                              ? '#D97706'
+                              : '#DC2626';
+
+                          return (
+                            <>
+                              <div
+                                style={{
+                                  fontWeight: 800,
+                                  fontSize: '0.9rem',
+                                  color: colorFor(metrics.margemPosAdsPerc),
+                                }}
+                                title={
+                                  hasAdsImpact
+                                    ? `Margem líquida descontando o gasto de Ads (${adsPeriod}d): ${metrics.margemPosAdsPerc.toFixed(1)}% (${formatBRL(metrics.lucroLiquidoPosAds)})`
+                                    : `Margem líquida do produto: ${metrics.margemPosAdsPerc.toFixed(1)}%`
+                                }
+                              >
+                                {metrics.precoPraticado > 0
+                                  ? `${hasAdsImpact ? 'c/ Ads: ' : ''}${metrics.margemPosAdsPerc.toFixed(1)}%`
+                                  : '—'}
+                              </div>
+                              <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                                {metrics.precoPraticado > 0
+                                  ? formatBRL(metrics.lucroLiquidoPosAds)
+                                  : ''}
+                              </div>
+                              {hasAdsImpact && (
+                                <div
+                                  style={{
+                                    marginTop: '4px',
+                                    padding: '2px 6px',
+                                    borderRadius: '6px',
+                                    background: 'rgba(15, 23, 42, 0.05)',
+                                    border: '1px solid var(--border-color)',
+                                    display: 'inline-block',
+                                  }}
+                                  title="Margem líquida pura do produto (sem descontar gasto de Ads)"
+                                >
+                                  <div
+                                    style={{
+                                      fontSize: '0.7rem',
+                                      fontWeight: 800,
+                                      color: colorFor(metrics.margemSemAdsPerc),
+                                    }}
+                                  >
+                                    s/ Ads: {metrics.margemSemAdsPerc.toFixed(1)}%
+                                  </div>
+                                  <div style={{ fontSize: '0.66rem', color: 'var(--text-secondary)' }}>
+                                    {formatBRL(metrics.lucroLiquidoSemAds)}
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
 
                       {/* Promoção Vigente & Convites da Central de Promoções ML */}
