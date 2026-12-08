@@ -1087,9 +1087,9 @@ export async function updateMlAdStatusOrCampaign({
   const encAdv = encodeURIComponent(advertiserId);
   const encItem = encodeURIComponent(mlItemId);
   const candidatePaths = [
-    `/advertising/advertisers/${encAdv}/product_ads/ads/${encItem}`,
-    `/advertising/MLB/advertisers/${encAdv}/product_ads/ads/${encItem}`,
     `/advertising/MLB/product_ads/ads/${encItem}`,
+    `/advertising/MLB/advertisers/${encAdv}/product_ads/ads/${encItem}`,
+    `/advertising/advertisers/${encAdv}/product_ads/ads/${encItem}`,
   ];
 
   let lastErr = null;
@@ -1105,14 +1105,14 @@ export async function updateMlAdStatusOrCampaign({
       });
     } catch (err) {
       lastErr = err;
-      // Só tenta o próximo path se for 404 (rota inexistente); se for 401/403/400 para imediatamente
-      if (err?.status !== 404) break;
+      // Tenta o próximo path quando o gateway do ML devolve 404, 405 ou 503
+      if (![404, 405, 503].includes(err?.status)) break;
     }
   }
 
-  if (lastErr?.status === 404 || lastErr?.status === 401 || lastErr?.status === 403) {
+  if ([401, 403, 404, 405, 503].includes(lastErr?.status)) {
     const err = new Error(
-      `O Mercado Livre não libera pausar/mover Product Ads via API para este App (HTTP ${lastErr.status}). Pause o anúncio ${mlItemId} diretamente no painel de Publicidade do Mercado Livre.`
+      `O Mercado Livre não liberou pausar/mover Product Ads via API neste momento (HTTP ${lastErr.status}). Pause o anúncio ${mlItemId} diretamente no painel de Publicidade do Mercado Livre.`
     );
     err.status = lastErr.status;
     err.openMlAdsPanel = true;
