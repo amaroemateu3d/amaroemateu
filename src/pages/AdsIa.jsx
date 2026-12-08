@@ -12,6 +12,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import AutopilotModal, { DEFAULT_AUTOPILOT_CONFIG } from '../components/ads/AutopilotModal';
 import { getResultados, parseNumber } from '../utils/financeCalculators';
 import {
   fetchStoredMlListings,
@@ -169,6 +170,13 @@ export default function AdsIa() {
   const [rampState, setRampState] = useState(() => loadRampState());
   const [showStandardizeModal, setShowStandardizeModal] = useState(false);
   const [showTutorialModal, setShowTutorialModal] = useState(false);
+  const [autopilotModal, setAutopilotModal] = useState({ open: false, tab: 'params' });
+  const [autopilotStore, setAutopilotStore] = useState({
+    config: DEFAULT_AUTOPILOT_CONFIG,
+    history: [],
+    manualTasks: [],
+  });
+  const [runningAutopilot, setRunningAutopilot] = useState(false);
   const [showShopeeBoostModal, setShowShopeeBoostModal] = useState(false);
   const [shopeeBoostConfig, setShopeeBoostConfig] = useState({
     enabled: true,
@@ -270,6 +278,75 @@ export default function AdsIa() {
     return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m restantes` : `${m} min restantes`;
   };
 
+  const persistAutopilotStore = async (nextStore) => {
+    setAutopilotStore(nextStore);
+    await fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?on_conflict=channel_id`, {
+      method: 'POST',
+      headers: {
+        ...getHeaders(),
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        channel_id: 'ads_ia_autopilot',
+        nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
+        settings: nextStore,
+        empresa_id: profile?.empresa_id || 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9',
+      }),
+    });
+  };
+
+  const handleSaveAutopilotConfig = async (nextCfg) => {
+    const nextStore = { ...autopilotStore, config: nextCfg };
+    await persistAutopilotStore(nextStore);
+  };
+
+  const handleToggleAutopilotTaskDone = async (taskId) => {
+    const nextTasks = (autopilotStore.manualTasks || []).map((t) =>
+      t.id === taskId ? { ...t, done: !t.done } : t
+    );
+    await persistAutopilotStore({ ...autopilotStore, manualTasks: nextTasks });
+  };
+
+  const handleRunAutopilotCycle = async (modeStr = 'autopilot_simulate') => {
+    setRunningAutopilot(true);
+    try {
+      const resp = await fetch(`/api/sync-sales?mode=${encodeURIComponent(modeStr)}`, {
+        method: 'POST',
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data?.ok === false) {
+        throw new Error(data?.error || `Erro HTTP ${resp.status}`);
+      }
+      // Recarrega o estado salvo pelo backend
+      const freshResp = await fetch(
+        `${SUPA_URL}/rest/v1/ecommerce_channel_defaults?channel_id=eq.ads_ia_autopilot&select=settings`,
+        { headers: getHeaders() }
+      );
+      if (freshResp.ok) {
+        const rows = await freshResp.json();
+        if (rows?.[0]?.settings) {
+          setAutopilotStore((prev) => ({
+            ...prev,
+            ...rows[0].settings,
+            config: {
+              ...DEFAULT_AUTOPILOT_CONFIG,
+              ...(rows[0].settings.config || {}),
+            },
+          }));
+        }
+      }
+      const isSim = modeStr === 'autopilot_simulate' || data.mode === 'simulation';
+      alert(
+        `${isSim ? '🧪 Simulação concluída!' : '🚀 Ciclo do Piloto Automático concluído!'}\n\n• Ações ${isSim ? 'simuladas' : 'processadas'}: ${data.actionsCount || 0}\n• Ações manuais pendentes (Ads/Campanhas): ${data.manualTasksPending || 0}`
+      );
+      setAutopilotModal({ open: true, tab: (data.actionsCount || 0) > 0 ? 'report' : (data.manualTasksPending || 0) > 0 ? 'manual' : 'report' });
+    } catch (err) {
+      alert('Erro ao executar Piloto Automático: ' + err.message);
+    } finally {
+      setRunningAutopilot(false);
+    }
+  };
+
   const handleToggleRamp = (rowKey) => {
     setRampState((prev) => {
       const next = { ...prev };
@@ -329,6 +406,18 @@ export default function AdsIa() {
       // Hidrata configuração de Auto-Impulsionar Shopee (5 a cada 4h)
       if (nextDefaults.shopee_auto_boost && typeof nextDefaults.shopee_auto_boost === 'object') {
         setShopeeBoostConfig((prev) => ({ ...prev, ...nextDefaults.shopee_auto_boost }));
+      }
+
+      // Hidrata configuração, histórico e pendências manuais do Piloto Automático IA
+      if (nextDefaults.ads_ia_autopilot && typeof nextDefaults.ads_ia_autopilot === 'object') {
+        setAutopilotStore((prev) => ({
+          ...prev,
+          ...nextDefaults.ads_ia_autopilot,
+          config: {
+            ...DEFAULT_AUTOPILOT_CONFIG,
+            ...(nextDefaults.ads_ia_autopilot.config || {}),
+          },
+        }));
       }
 
       // Hidrata as configurações globais da IA de Ads salvas na nuvem (qualquer PC puxa sempre a última salva)
@@ -2095,6 +2184,85 @@ export default function AdsIa() {
               fontWeight: 700,
             }}
           />
+          <button
+            type="button"
+            onClick={() => setAutopilotModal({ open: true, tab: 'params' })}
+            style={{
+              padding: '0.52rem 0.95rem',
+              borderRadius: '8px',
+              border:
+                autopilotStore.config?.mode === 'auto'
+                  ? '1.5px solid #059669'
+                  : autopilotStore.config?.mode === 'simulation'
+                  ? '1.5px solid #2563EB'
+                  : '1.5px solid var(--border-color)',
+              background:
+                autopilotStore.config?.mode === 'auto'
+                  ? 'rgba(16, 185, 129, 0.12)'
+                  : autopilotStore.config?.mode === 'simulation'
+                  ? 'rgba(37, 99, 235, 0.1)'
+                  : 'var(--bg-surface)',
+              color:
+                autopilotStore.config?.mode === 'auto'
+                  ? '#047857'
+                  : autopilotStore.config?.mode === 'simulation'
+                  ? '#1D4ED8'
+                  : 'var(--text-primary)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontWeight: 800,
+              fontSize: '0.84rem',
+              cursor: 'pointer',
+            }}
+            title="Configurar todos os parâmetros do Piloto Automático (ML + Shopee)"
+          >
+            🤖 Piloto Automático
+            <span style={{ fontSize: '0.72rem', opacity: 0.9 }}>
+              ({autopilotStore.config?.mode === 'auto' ? '🚀 Ativo' : autopilotStore.config?.mode === 'simulation' ? '🧪 Simulação' : '⏸ Off'})
+            </span>
+          </button>
+
+          {(() => {
+            const pendingCount = (autopilotStore.manualTasks || []).filter((t) => !t.done).length;
+            return (
+              <button
+                type="button"
+                onClick={() => setAutopilotModal({ open: true, tab: pendingCount > 0 ? 'manual' : 'report' })}
+                style={{
+                  padding: '0.52rem 0.95rem',
+                  borderRadius: '8px',
+                  border: pendingCount > 0 ? '1.5px solid #DC2626' : '1.5px solid #2563EB',
+                  background: pendingCount > 0 ? '#FEF2F2' : 'rgba(37, 99, 235, 0.08)',
+                  color: pendingCount > 0 ? '#B91C1C' : '#1D4ED8',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  fontWeight: 800,
+                  fontSize: '0.84rem',
+                  cursor: 'pointer',
+                }}
+                title="Abrir Relatório Geral (Semanal/Mensal) e Pendências Manuais de Ads/Campanhas"
+              >
+                📊 Relatório IA
+                {pendingCount > 0 && (
+                  <span
+                    style={{
+                      background: '#DC2626',
+                      color: '#fff',
+                      borderRadius: '999px',
+                      padding: '1px 7px',
+                      fontSize: '0.72rem',
+                      fontWeight: 800,
+                    }}
+                  >
+                    {pendingCount}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() => setShowTutorialModal(true)}
@@ -5554,6 +5722,24 @@ export default function AdsIa() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal do Piloto Automático, Parâmetros, Ações Manuais e Relatório Geral */}
+      {autopilotModal.open && (
+        <AutopilotModal
+          key={`${autopilotModal.tab}_${autopilotStore.lastRunAt || 'init'}`}
+          isOpen={autopilotModal.open}
+          initialTab={autopilotModal.tab}
+          onClose={() => setAutopilotModal((p) => ({ ...p, open: false }))}
+          store={autopilotStore}
+          onSaveConfig={handleSaveAutopilotConfig}
+          onRunCycle={handleRunAutopilotCycle}
+          onToggleTaskDone={handleToggleAutopilotTaskDone}
+          runningCycle={runningAutopilot}
+          dailySalesOrders={dailySalesOrders}
+          analyzedRows={analyzedRows}
+          savedFts={savedFts}
+        />
       )}
     </div>
   );

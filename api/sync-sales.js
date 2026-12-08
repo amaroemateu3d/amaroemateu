@@ -1657,6 +1657,493 @@ async function autoRenewMlPromos(mlToken, allListings = [], guardCtx = {}) {
 }
 
 // ============================================================================
+// PILOTO AUTOMÁTICO DE PREÇOS, PROMOÇÕES & ALERTAS MANUAIS (ML + SHOPEE)
+// ============================================================================
+
+const DEFAULT_AUTOPILOT_CONFIG = {
+  mode: 'simulation', // 'off' | 'simulation' | 'auto'
+  channels: { ml: true, shopee: true },
+  protectFloor: true,
+  acceptMlInvites: true,
+  optimizePrices: true,
+  minMarginPerc: 15,
+  targetHealthyMarginPerc: 30,
+  daysStagnantThreshold: 15,
+  lowStockThreshold: 3,
+  stepDownPerc: 3,
+  stepUpPerc: 3,
+  maxChangePerc: 5,
+  cooldownDays: 5,
+  maxItemsPerCycle: 10,
+  adsAlertMinSpend: 15,
+  adsAlertMaxAcos: 20,
+  reportFrequency: 'weekly', // 'weekly' | 'monthly'
+  excludedItems: []
+};
+
+function computeChannelPriceMetrics(ftData, channelDefaults, overrideSettings, channel, currentPrice, minMarginPerc, healthyMarginPerc) {
+  if (!ftData) return null;
+  const safeMin = Math.max(HARD_MIN_MARGIN_PERC, parseNumSafe(minMarginPerc || HARD_MIN_MARGIN_PERC));
+  const safeHealthy = Math.max(safeMin, parseNumSafe(healthyMarginPerc || 30));
+  const defaults = channelDefaults || {
+    custoEmbalagem: 1.5,
+    custoExtra: 0,
+    custoEnvio: 0,
+    custoEnvioPerc: 0,
+    taxaFixaVenda: channel === 'shopee' ? 4 : 6,
+    impostosNF: 0,
+    taxaMLPerc: channel === 'shopee' ? 20 : 16.5
+  };
+  const merged = { ...ftData, ...defaults, ...(overrideSettings || {}) };
+  const qtd = Math.max(1, parseNumSafe(merged.quantidade));
+  const tHoras = parseTimeHoursSafe(merged.tempoImpressao);
+  const custoMat = (parseNumSafe(merged.pesoGramas) / 1000) * parseNumSafe(merged.precoKgMaterial);
+  const custoEn = tHoras * parseNumSafe(merged.custoKwh);
+  const custoMaq = tHoras * parseNumSafe(merged.custoDepreciacao);
+  const extrasAdic =
+    parseNumSafe(merged.extraValor1) +
+    parseNumSafe(merged.extraValor2) +
+    parseNumSafe(merged.extraValor3);
+  const custoFisicoUnit = (custoMat + custoEn + custoMaq) / qtd + extrasAdic;
+  const custosExtras =
+    parseNumSafe(merged.custoEnvio) +
+    parseNumSafe(merged.custoEmbalagem) +
+    parseNumSafe(merged.custoExtra);
+  const custoFixoUnit = custoFisicoUnit + custosExtras + parseNumSafe(merged.taxaFixaVenda);
+  const aliquotaPerc =
+    parseNumSafe(merged.impostosNF) +
+    parseNumSafe(merged.taxaMLPerc) +
+    parseNumSafe(merged.custoEnvioPerc);
+
+  const denomFloor = 1 - (aliquotaPerc + safeMin) / 100;
+  const denomHealthy = 1 - (aliquotaPerc + safeHealthy) / 100;
+  const precoPiso = denomFloor > 0.05 ? Number((custoFixoUnit / denomFloor).toFixed(2)) : 0;
+  const precoSaudavel = denomHealthy > 0.05 ? Number((custoFixoUnit / denomHealthy).toFixed(2)) : precoPiso;
+
+  const p = parseNumSafe(currentPrice);
+  const lucro = p > 0 ? p - custoFixoUnit - p * (aliquotaPerc / 100) : 0;
+  const marginPerc = p > 0 ? Number(((lucro / p) * 100).toFixed(1)) : 0;
+  return { precoPiso, precoSaudavel, marginPerc, lucro, custoFixoUnit, aliquotaPerc };
+}
+
+function getFtStockTotalServer(ftData) {
+  if (!ftData) return 0;
+  const vars = Array.isArray(ftData.variacoesEstoque) ? ftData.variacoesEstoque : [];
+  if (vars.length > 0) {
+    return vars.reduce((acc, v) => acc + Number(v.estoqueCasa || 0) + Number(v.estoqueGalpao || 0), 0);
+  }
+  if (ftData.estoqueCasa !== undefined || ftData.estoqueGalpao !== undefined) {
+    return Number(ftData.estoqueCasa || 0) + Number(ftData.estoqueGalpao || 0);
+  }
+  return Number(ftData.estoque || 0);
+}
+
+async function runAutopilotCycle({
+  forceManual = false,
+  forceSimulate = false,
+  mlToken = null,
+  shopeeToken = null,
+  allListings = [],
+  ftsDataMap = new Map(),
+  mlOverridesByFt = new Map(),
+  shopeeOverridesByFt = new Map(),
+  channelDefaultsByCh = new Map()
+} = {}) {
+  const savedStore = channelDefaultsByCh.get('ads_ia_autopilot') || {};
+  const cfg = {
+    ...DEFAULT_AUTOPILOT_CONFIG,
+    ...(savedStore.config || {}),
+    channels: {
+      ...DEFAULT_AUTOPILOT_CONFIG.channels,
+      ...(savedStore.config?.channels || {})
+    }
+  };
+  cfg.minMarginPerc = Math.max(HARD_MIN_MARGIN_PERC, parseNumSafe(cfg.minMarginPerc || 15));
+  cfg.targetHealthyMarginPerc = Math.max(cfg.minMarginPerc, parseNumSafe(cfg.targetHealthyMarginPerc || 30));
+
+  const effectiveMode = forceSimulate ? 'simulation' : cfg.mode;
+  if (!forceManual && effectiveMode === 'off') {
+    return { ran: false, reason: 'autopilot_off' };
+  }
+  if (!forceManual) {
+    // No cron automático, roda 1x por dia às 04h BRT
+    const brNow = getBrazilNow();
+    if (brNow.getUTCHours() !== 4) {
+      return { ran: false, reason: 'scheduled_daily_04h' };
+    }
+  }
+  if (effectiveMode === 'off') {
+    return { ran: false, reason: 'autopilot_off' };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const cooldownMs = Math.max(1, Number(cfg.cooldownDays || 5)) * 24 * 60 * 60 * 1000;
+  const maxItems = Math.max(1, Math.min(50, Number(cfg.maxItemsPerCycle || 10)));
+  const maxChangeRatio = Math.max(1, Math.min(25, parseNumSafe(cfg.maxChangePerc || 5))) / 100;
+  const stepDownRatio = Math.min(maxChangeRatio, Math.max(0.5, parseNumSafe(cfg.stepDownPerc || 3)) / 100);
+  const stepUpRatio = Math.min(maxChangeRatio, Math.max(0.5, parseNumSafe(cfg.stepUpPerc || 3)) / 100);
+  const excludedSet = new Set((Array.isArray(cfg.excludedItems) ? cfg.excludedItems : []).map((x) => String(x).trim().toUpperCase()));
+
+  // Busca pedidos pagos dos últimos 45 dias para saber giro/dias sem venda por anúncio e FT
+  const recentOrders = await supaFetch('marketplace_orders_synced?status=eq.paid&order=order_date.desc&limit=600').catch(() => []);
+  const lastSaleByKey = new Map();
+  const sales15dByKey = new Map();
+  const cutoff15dMs = nowMs - 15 * 24 * 60 * 60 * 1000;
+  (recentOrders || []).forEach((o) => {
+    const dtMs = new Date(o.order_date || o.synced_at || 0).getTime();
+    if (!dtMs) return;
+    const keys = [];
+    if (o.ml_item_id) keys.push(`${o.platform}__id__${o.ml_item_id}`);
+    const baseFt = String(o.ft_id || '').split('__var__')[0];
+    if (baseFt) keys.push(`${o.platform}__ft__${baseFt}`);
+    keys.forEach((k) => {
+      if (!lastSaleByKey.has(k) || dtMs > lastSaleByKey.get(k)) lastSaleByKey.set(k, dtMs);
+      if (dtMs >= cutoff15dMs) {
+        sales15dByKey.set(k, (sales15dByKey.get(k) || 0) + Number(o.quantity || 1));
+      }
+    });
+  });
+
+  const lastActionByItem = { ...(savedStore.lastActionByItem || {}) };
+  const prevHistory = Array.isArray(savedStore.history) ? savedStore.history : [];
+  const prevManualTasks = Array.isArray(savedStore.manualTasks) ? savedStore.manualTasks : [];
+  const doneTaskIds = new Set(prevManualTasks.filter((t) => t.done).map((t) => t.id));
+
+  const newActions = [];
+  const nextManualTasks = [];
+  const addManualTask = (task) => {
+    const id = task.id;
+    if (nextManualTasks.some((t) => t.id === id)) return;
+    nextManualTasks.push({
+      ...task,
+      createdAt: task.createdAt || nowIso,
+      done: doneTaskIds.has(id)
+    });
+  };
+
+  // 1. Varredura de Product Ads ML (30d) para gerar tarefas manuais de "Pausar Ads"
+  if (cfg.channels.ml && mlToken?.access_token) {
+    try {
+      const mlHeaders = { Authorization: `Bearer ${mlToken.access_token}` };
+      const advResp = await fetch(`${ML_API_BASE}/advertising/advertisers?product_id=PADS`, {
+        headers: { ...mlHeaders, 'api-version': '1' }
+      });
+      const advData = advResp.ok ? await advResp.json().catch(() => ({})) : {};
+      const advertisers = Array.isArray(advData?.advertisers) ? advData.advertisers : [];
+      const adv = advertisers.find((a) => a.site_id === 'MLB') || advertisers[0];
+      if (adv?.advertiser_id) {
+        const today = new Date();
+        const from30 = new Date(today);
+        from30.setDate(today.getDate() - 29);
+        const ymd = (d) => d.toISOString().slice(0, 10);
+        const adsResp = await fetch(
+          `${ML_API_BASE}/advertising/MLB/advertisers/${encodeURIComponent(adv.advertiser_id)}/product_ads/ads/search?date_from=${ymd(from30)}&date_to=${ymd(today)}&metrics=clicks,cost,acos,total_amount,units_quantity&limit=100`,
+          { headers: { ...mlHeaders, 'api-version': '2' } }
+        );
+        if (adsResp.ok) {
+          const adsJson = await adsResp.json().catch(() => ({}));
+          const results = Array.isArray(adsJson?.results) ? adsJson.results : [];
+          const minSpendAlert = parseNumSafe(cfg.adsAlertMinSpend || 15);
+          const maxAcosAlert = parseNumSafe(cfg.adsAlertMaxAcos || 20);
+          results.forEach((ad) => {
+            if (ad.status !== 'active') return;
+            const m = ad.metrics || ad || {};
+            const cost = Number(m.cost || 0);
+            const units = Number(m.units_quantity || 0);
+            const acos = Number(m.acos || 0);
+            const listing = allListings.find((l) => String(l.ml_item_id) === String(ad.item_id));
+            const ftId = listing?.ft_id ? String(listing.ft_id).split('__var__')[0] : '';
+            const title = listing?.title || ad.title || ad.item_id;
+            if (cost >= minSpendAlert && units === 0) {
+              addManualTask({
+                id: `ml_ads_bleed_${ad.item_id}`,
+                channel: 'ml',
+                ftId,
+                mlItemId: ad.item_id,
+                title,
+                type: 'pause_ads',
+                severity: 'high',
+                description: `Ads ATIVO gastou R$ ${cost.toFixed(2)} em 30d (${m.clicks || 0} cliques) com 0 vendas. Pausar no Painel ML Ads.`,
+                actionUrl: 'https://www.mercadolivre.com.br/publicidade/product-ads'
+              });
+            } else if (cost >= minSpendAlert && acos > maxAcosAlert) {
+              addManualTask({
+                id: `ml_ads_acos_${ad.item_id}`,
+                channel: 'ml',
+                ftId,
+                mlItemId: ad.item_id,
+                title,
+                type: 'review_ads',
+                severity: 'medium',
+                description: `Ads ATIVO com ACOS alto de ${acos.toFixed(1)}% (gasto R$ ${cost.toFixed(2)} em 30d). Revisar ou reduzir ACOS alvo no ML Ads.`,
+                actionUrl: 'https://www.mercadolivre.com.br/publicidade/product-ads'
+              });
+            }
+          });
+        }
+      }
+    } catch {
+      // silencioso
+    }
+  }
+
+  // 2. Avalia anúncios ativos (ML + Shopee)
+  let actionsCount = 0;
+  let activeShopeeDiscountId = null;
+
+  if (effectiveMode === 'auto' && cfg.channels.shopee && shopeeToken?.access_token) {
+    try {
+      const dl = await shopeeSignedFetch('/api/v2/discount/get_discount_list', {
+        method: 'GET',
+        token: shopeeToken.access_token,
+        shopId: Number(shopeeToken.ml_user_id),
+        query: { discount_status: 'ongoing', page_no: 1, page_size: 20 }
+      });
+      activeShopeeDiscountId = dl?.response?.discount_list?.[0]?.discount_id || null;
+    } catch {
+      // ignora
+    }
+  }
+
+  const activeListings = (allListings || []).filter(
+    (l) => l && (!l.status || l.status === 'active') && l.ml_item_id
+  );
+
+  for (const listing of activeListings) {
+    if (actionsCount >= maxItems) break;
+    const ch = listing.platform === 'shopee' ? 'shopee' : 'ml';
+    if (!cfg.channels[ch]) continue;
+
+    const ftId = listing.ft_id ? String(listing.ft_id).split('__var__')[0] : null;
+    if (!ftId || ftId === '__IGNORED__') continue;
+    if (excludedSet.has(ftId.toUpperCase()) || excludedSet.has(String(listing.ml_item_id).toUpperCase())) continue;
+
+    const ftData = ftsDataMap.get(ftId);
+    if (!ftData) continue;
+
+    const chDef = channelDefaultsByCh.get(ch) || null;
+    const ov = (ch === 'shopee' ? shopeeOverridesByFt : mlOverridesByFt).get(ftId)?.settings || null;
+    const currentPrice = Number(listing.price_promo || listing.price || 0);
+    if (!(currentPrice > 0)) continue;
+
+    const metrics = computeChannelPriceMetrics(
+      ftData,
+      chDef,
+      ov,
+      ch,
+      currentPrice,
+      cfg.minMarginPerc,
+      cfg.targetHealthyMarginPerc
+    );
+    if (!metrics || !(metrics.precoPiso > 0)) continue;
+
+    const stock = Number(listing.stock_ml ?? getFtStockTotalServer(ftData) ?? 0);
+    const lastSaleMs =
+      lastSaleByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
+      lastSaleByKey.get(`${ch}__ft__${ftId}`) ||
+      null;
+    const daysSinceLastSale = lastSaleMs
+      ? Math.floor((nowMs - lastSaleMs) / (24 * 60 * 60 * 1000))
+      : 999;
+    const sales15d =
+      sales15dByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
+      sales15dByKey.get(`${ch}__ft__${ftId}`) ||
+      0;
+
+    const itemActionKey = `${ch}__${listing.ml_item_id}`;
+    const lastActMs = lastActionByItem[itemActionKey] ? new Date(lastActionByItem[itemActionKey]).getTime() : 0;
+    const inCooldown = lastActMs > 0 && nowMs - lastActMs < cooldownMs;
+
+    let proposedPrice = null;
+    let reason = '';
+    let actionType = '';
+
+    // Regra A: Proteção de Piso (sempre tem prioridade, ignora cooldown)
+    if (cfg.protectFloor && currentPrice < metrics.precoPiso - 0.05) {
+      proposedPrice = metrics.precoPiso;
+      reason = `Escudo de Margem: preço R$ ${currentPrice.toFixed(2)} (${metrics.marginPerc}%) abaixo do Piso ${cfg.minMarginPerc}% (R$ ${metrics.precoPiso.toFixed(2)})`;
+      actionType = 'protect_floor';
+    } else if (cfg.optimizePrices && !inCooldown && stock > 0) {
+      // Regra B: Estoque baixo ou vendendo bem -> sobe gradualmente rumo à Margem Saudável
+      if ((stock <= Number(cfg.lowStockThreshold || 3) || sales15d >= 3) && currentPrice < metrics.precoSaudavel - 0.15) {
+        const nextP = Math.min(metrics.precoSaudavel, Number((currentPrice * (1 + stepUpRatio)).toFixed(2)));
+        if (nextP > currentPrice + 0.05) {
+          proposedPrice = nextP;
+          reason =
+            stock <= Number(cfg.lowStockThreshold || 3)
+              ? `Proteção de estoque baixo (${stock} un): subindo +${(stepUpRatio * 100).toFixed(0)}% rumo à margem saudável (${cfg.targetHealthyMarginPerc}%)`
+              : `Bom giro (${sales15d} vendas em 15d): subindo +${(stepUpRatio * 100).toFixed(0)}% rumo à margem saudável (${cfg.targetHealthyMarginPerc}%)`;
+          actionType = 'optimize_up';
+        }
+      }
+      // Regra C: Item parado há >= daysStagnantThreshold dias com folga acima do Piso -> reduz gradualmente até o Piso
+      else if (daysSinceLastSale >= Number(cfg.daysStagnantThreshold || 15) && currentPrice > metrics.precoPiso + 0.15) {
+        const nextP = Math.max(metrics.precoPiso, Number((currentPrice * (1 - stepDownRatio)).toFixed(2)));
+        if (nextP < currentPrice - 0.05) {
+          proposedPrice = nextP;
+          reason = `Item parado (${daysSinceLastSale >= 999 ? 'sem vendas recentes' : `${daysSinceLastSale}d s/ venda`}): reduzindo -${(stepDownRatio * 100).toFixed(0)}% para destravar vendas (travado no Piso ${cfg.minMarginPerc}%)`;
+          actionType = 'optimize_down';
+        }
+      }
+    }
+
+    if (!proposedPrice || proposedPrice < metrics.precoPiso - 0.02) continue;
+
+    const afterMetrics = computeChannelPriceMetrics(
+      ftData,
+      chDef,
+      ov,
+      ch,
+      proposedPrice,
+      cfg.minMarginPerc,
+      cfg.targetHealthyMarginPerc
+    );
+
+    let status = effectiveMode === 'simulation' ? 'simulated' : 'applied';
+    let errorNote = null;
+
+    if (effectiveMode === 'auto') {
+      try {
+        if (ch === 'ml' && mlToken?.access_token) {
+          const brNow = getBrazilNow();
+          const brEnd = new Date(brNow.getTime() + 14 * 24 * 60 * 60 * 1000);
+          const mlHeaders = {
+            Authorization: `Bearer ${mlToken.access_token}`,
+            'Content-Type': 'application/json'
+          };
+          // Remove PRICE_DISCOUNT anterior se existir e reaplica no novo valor
+          await fetch(
+            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(listing.ml_item_id)}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
+            { method: 'DELETE', headers: mlHeaders }
+          ).catch(() => {});
+          await new Promise((r) => setTimeout(r, 1200));
+          const postResp = await fetch(
+            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(listing.ml_item_id)}?app_version=v2`,
+            {
+              method: 'POST',
+              headers: mlHeaders,
+              body: JSON.stringify({
+                promotion_type: 'PRICE_DISCOUNT',
+                deal_price: proposedPrice,
+                start_date: `${brNow.toISOString().slice(0, 10)}T00:00:00`,
+                finish_date: `${brEnd.toISOString().slice(0, 10)}T23:59:59`
+              })
+            }
+          );
+          if (!postResp.ok) {
+            const errTxt = await postResp.text().catch(() => '');
+            throw new Error(`ML recusou promoção (${postResp.status}): ${errTxt.slice(0, 160)}`);
+          }
+        } else if (ch === 'shopee' && shopeeToken?.access_token) {
+          if (!activeShopeeDiscountId) {
+            throw new Error('Nenhuma campanha de desconto ativa na Shopee para aplicar o novo preço.');
+          }
+          const origPrice = Number(listing.price || 0);
+          if (origPrice <= proposedPrice) {
+            throw new Error(`Preço de cadastro na Shopee (R$ ${origPrice.toFixed(2)}) é menor/igual ao alvo (R$ ${proposedPrice.toFixed(2)}). Ajuste manual necessário.`);
+          }
+          const hasVars = Array.isArray(listing.variations) && listing.variations.length > 0;
+          const itemPayload = hasVars
+            ? {
+                item_id: Number(listing.ml_item_id),
+                purchase_limit: 0,
+                model_list: listing.variations.map((v) => ({
+                  model_id: Number(v.model_id || v.id),
+                  model_promotion_price: proposedPrice
+                }))
+              }
+            : {
+                item_id: Number(listing.ml_item_id),
+                purchase_limit: 0,
+                item_promotion_price: proposedPrice
+              };
+          const shpResp = await shopeeSignedFetch('/api/v2/discount/update_discount_item', {
+            method: 'POST',
+            token: shopeeToken.access_token,
+            shopId: Number(shopeeToken.ml_user_id),
+            body: { discount_id: Number(activeShopeeDiscountId), item_list: [itemPayload] }
+          });
+          const errList = shpResp?.response?.error_list || [];
+          if (Array.isArray(errList) && errList.length > 0) {
+            throw new Error(errList.map((e) => e.fail_message || e.fail_error).join(' | '));
+          }
+        }
+        lastActionByItem[itemActionKey] = nowIso;
+      } catch (applyErr) {
+        status = 'blocked_manual';
+        errorNote = applyErr?.message || String(applyErr);
+        addManualTask({
+          id: `blocked_${ch}_${listing.ml_item_id}`,
+          channel: ch,
+          ftId,
+          mlItemId: listing.ml_item_id,
+          title: listing.title || ftId,
+          type: 'price_blocked',
+          severity: actionType === 'protect_floor' ? 'high' : 'medium',
+          description: `Piloto Automático tentou ajustar de R$ ${currentPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)}, mas a plataforma recusou: ${errorNote}`,
+          actionUrl: ch === 'ml' ? 'https://www.mercadolivre.com.br/anuncios/lista' : 'https://seller.shopee.com.br/portal/product/list/all'
+        });
+      }
+    }
+
+    newActions.push({
+      id: `${nowMs}_${ch}_${listing.ml_item_id}`,
+      date: nowIso,
+      mode: effectiveMode,
+      channel: ch,
+      ftId,
+      mlItemId: listing.ml_item_id,
+      title: listing.title || ftData.nomePeca || ftId,
+      actionType,
+      fromPrice: currentPrice,
+      toPrice: proposedPrice,
+      marginBefore: metrics.marginPerc,
+      marginAfter: afterMetrics?.marginPerc ?? metrics.marginPerc,
+      reason: errorNote ? `${reason} • ⚠️ ${errorNote}` : reason,
+      status
+    });
+    actionsCount++;
+  }
+
+  const mergedHistory = [...newActions, ...prevHistory].slice(0, 120);
+  const nextStore = {
+    ...savedStore,
+    config: cfg,
+    history: mergedHistory,
+    manualTasks: nextManualTasks,
+    lastActionByItem,
+    lastRunAt: nowIso,
+    lastRunSummary: {
+      mode: effectiveMode,
+      actionsCount: newActions.length,
+      manualTasksCount: nextManualTasks.filter((t) => !t.done).length
+    }
+  };
+
+  await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({
+      channel_id: 'ads_ia_autopilot',
+      nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
+      settings: nextStore,
+      empresa_id: DEFAULT_EMPRESA_ID
+    })
+  });
+
+  return {
+    ran: true,
+    mode: effectiveMode,
+    actionsCount: newActions.length,
+    manualTasksPending: nextManualTasks.filter((t) => !t.done).length,
+    newActions,
+    manualTasks: nextManualTasks,
+    lastRunAt: nowIso
+  };
+}
+
+// ============================================================================
 // HANDLER PRINCIPAL
 // ============================================================================
 
@@ -1720,6 +2207,42 @@ export default async function handler(req, res) {
       const isAutoCron = String(req.query?.auto || '') === '1' || runType === 'cron_boost';
       const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: !isAutoCron });
       return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
+    }
+
+    if (mode === 'autopilot' || mode === 'autopilot_simulate') {
+      const [snapshot, channelDefaultsRows, mlToken, shopeeToken] = await Promise.all([
+        supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
+        supaFetch('ecommerce_channel_defaults?select=channel_id,settings').catch(() => []),
+        getValidMlToken().catch(() => null),
+        getValidShopeeToken().catch(() => null)
+      ]);
+      const channelDefaultsByCh = new Map();
+      (channelDefaultsRows || []).forEach((d) => {
+        if (d?.channel_id && d?.settings) channelDefaultsByCh.set(d.channel_id, d.settings);
+      });
+      const ftsDataMap = new Map();
+      (snapshot?.fts || []).forEach((row) => {
+        const indice = row?.data?.indiceFt || row.id;
+        if (indice) ftsDataMap.set(indice, row.data);
+      });
+      const mlOverridesByFt = new Map();
+      const shopeeOverridesByFt = new Map();
+      (snapshot?.overrides || []).forEach((o) => {
+        if (o.channel_id === 'shopee') shopeeOverridesByFt.set(o.ft_id, o);
+        else mlOverridesByFt.set(o.ft_id, o);
+      });
+      const apRes = await runAutopilotCycle({
+        forceManual: true,
+        forceSimulate: mode === 'autopilot_simulate',
+        mlToken,
+        shopeeToken,
+        allListings: snapshot?.listings || [],
+        ftsDataMap,
+        mlOverridesByFt,
+        shopeeOverridesByFt,
+        channelDefaultsByCh
+      });
+      return res.status(200).json({ ok: true, mode, ...apRes });
     }
 
     // 1. Carrega FTs, Listings, Overrides (via RPC seguro), Channel Defaults e Pedidos já sincronizados do mês
@@ -1862,6 +2385,27 @@ export default async function handler(req, res) {
           }))
         })
       });
+    }
+
+    // 4.5. Executa o Piloto Automático 1x/dia às 04h BRT (se ativado ou em modo simulação)
+    try {
+      const [mlTokAp, shpTokAp] = await Promise.all([
+        getValidMlToken().catch(() => null),
+        getValidShopeeToken().catch(() => null)
+      ]);
+      summary.autopilot = await runAutopilotCycle({
+        forceManual: false,
+        forceSimulate: false,
+        mlToken: mlTokAp,
+        shopeeToken: shpTokAp,
+        allListings,
+        ftsDataMap,
+        mlOverridesByFt,
+        shopeeOverridesByFt,
+        channelDefaultsByCh
+      });
+    } catch (apErr) {
+      summary.autopilot = { error: apErr?.message || String(apErr) };
     }
 
     const overallStatus =
