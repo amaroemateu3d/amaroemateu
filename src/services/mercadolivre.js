@@ -507,6 +507,55 @@ export async function upsertMlListingsToDb(listingsArray, empresaId = DEFAULT_EM
 // SINCRONIZAÇÃO COMPLETA DE ANÚNCIOS E ESTOQUE DO MERCADO LIVRE
 // ============================================================================
 
+/**
+ * Busca detalhes de múltiplos anúncios do Mercado Livre usando o endpoint oficial /items/bulk?ids=...
+ * (substituto do antigo /items?ids= depreciado pelo ML), com fallback automático para GET /items/{id}.
+ */
+export async function fetchMlItemsBatch(itemIds = [], accessToken) {
+  const uniqueIds = Array.from(new Set((itemIds || []).filter(Boolean).map(String)));
+  const results = [];
+  const headers = { Authorization: `Bearer ${accessToken}` };
+
+  for (let i = 0; i < uniqueIds.length; i += 20) {
+    const chunk = uniqueIds.slice(i, i + 20);
+    let fetchedChunk = false;
+
+    try {
+      const bulkData = await mlProxyFetch(
+        `/items/bulk?ids=${encodeURIComponent(chunk.join(','))}`,
+        { headers }
+      );
+      if (Array.isArray(bulkData) && bulkData.length > 0) {
+        bulkData.forEach((entry) => {
+          const body = entry?.body || entry;
+          if (body && body.id) {
+            results.push(body);
+          }
+        });
+        fetchedChunk = true;
+      }
+    } catch (bulkErr) {
+      console.warn('[ML Service] /items/bulk indisponível, usando fallback individual /items/{id}:', bulkErr?.message || bulkErr);
+    }
+
+    if (!fetchedChunk) {
+      for (let j = 0; j < chunk.length; j += 6) {
+        const sub = chunk.slice(j, j + 6);
+        const settled = await Promise.all(
+          sub.map((id) =>
+            mlProxyFetch(`/items/${encodeURIComponent(id)}`, { headers }).catch(() => null)
+          )
+        );
+        settled.forEach((item) => {
+          if (item && item.id) results.push(item);
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
 export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
   const safeEmpId = empresaId || DEFAULT_EMPRESA_ID;
   const tokenObj = await getValidMlToken(safeEmpId);
@@ -545,40 +594,8 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
     return { listings: [], unmappedItems: [] };
   }
 
-  // 2. Busca detalhes em lotes de no máximo 20 IDs (limite do multiget /items do ML)
-  const rawItems = [];
-  const attributesList = [
-    'id',
-    'title',
-    'price',
-    'base_price',
-    'original_price',
-    'available_quantity',
-    'thumbnail',
-    'secure_thumbnail',
-    'permalink',
-    'status',
-    'seller_sku',
-    'seller_custom_field',
-    'attributes',
-    'shipping',
-    'variations'
-  ].join(',');
-
-  for (let i = 0; i < allItemIds.length; i += 20) {
-    const chunk20 = allItemIds.slice(i, i + 20).join(',');
-    const multiData = await mlProxyFetch(
-      `/items?ids=${encodeURIComponent(chunk20)}&attributes=${encodeURIComponent(attributesList)}`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    if (Array.isArray(multiData)) {
-      multiData.forEach((entry) => {
-        if (entry?.body && entry.body.id) {
-          rawItems.push(entry.body);
-        }
-      });
-    }
-  }
+  // 2. Busca detalhes em lotes via /items/bulk (com fallback automático para /items/{id})
+  const rawItems = await fetchMlItemsBatch(allItemIds, accessToken);
 
   // 3. Busca registros atuais no Supabase para PRESERVAR vínculos FT (ft_id) e estoque físico (stock_physical)
   const existingListings = await fetchStoredMlListings(safeEmpId);

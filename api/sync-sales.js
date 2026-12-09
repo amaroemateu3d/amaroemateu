@@ -705,22 +705,50 @@ async function syncMlListingsStocks(tokenObj, allListings) {
   const mlRows = (allListings || []).filter((l) => (!l.platform || l.platform === 'ml') && l.ml_item_id);
   if (mlRows.length === 0) return 0;
 
-  const attributesList = ['id', 'price', 'base_price', 'original_price', 'available_quantity', 'status', 'variations'].join(',');
   const updates = [];
   const nowIso = new Date().toISOString();
+  const mlHeaders = { Authorization: `Bearer ${tokenObj.access_token}`, Accept: 'application/json' };
 
   for (let i = 0; i < mlRows.length; i += 20) {
     const chunk = mlRows.slice(i, i + 20);
     const idsStr = chunk.map((r) => r.ml_item_id).join(',');
-    const resp = await fetch(`${ML_API_BASE}/items?ids=${encodeURIComponent(idsStr)}&attributes=${encodeURIComponent(attributesList)}`, {
-      headers: { Authorization: `Bearer ${tokenObj.access_token}`, Accept: 'application/json' }
-    });
-    if (!resp.ok) continue;
-    const multiData = await resp.json();
-    if (!Array.isArray(multiData)) continue;
+    let bodies = [];
+    try {
+      const resp = await fetch(`${ML_API_BASE}/items/bulk?ids=${encodeURIComponent(idsStr)}`, {
+        headers: mlHeaders
+      });
+      if (resp.ok) {
+        const multiData = await resp.json().catch(() => []);
+        if (Array.isArray(multiData)) {
+          bodies = multiData.map((e) => e?.body || e).filter((b) => b && b.id);
+        }
+      }
+    } catch {
+      // usa fallback individual abaixo
+    }
 
-    for (const entry of multiData) {
-      const body = entry?.body;
+    if (bodies.length === 0) {
+      for (let j = 0; j < chunk.length; j += 6) {
+        const sub = chunk.slice(j, j + 6);
+        const settled = await Promise.all(
+          sub.map(async (r) => {
+            try {
+              const rResp = await fetch(`${ML_API_BASE}/items/${encodeURIComponent(r.ml_item_id)}`, {
+                headers: mlHeaders
+              });
+              return rResp.ok ? await rResp.json() : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        settled.forEach((b) => {
+          if (b && b.id) bodies.push(b);
+        });
+      }
+    }
+
+    for (const body of bodies) {
       if (!body || !body.id) continue;
       const prev = chunk.find((r) => String(r.ml_item_id) === String(body.id));
       if (!prev) continue;

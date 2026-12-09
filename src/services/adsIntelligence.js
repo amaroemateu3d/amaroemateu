@@ -1,5 +1,5 @@
 import { getResultados, parseNumber } from '../utils/financeCalculators';
-import { mlProxyFetch, getValidMlToken } from './mercadolivre';
+import { mlProxyFetch, getValidMlToken, fetchMlItemsBatch } from './mercadolivre';
 import {
   shopeeProxyFetch,
   getValidShopeeToken,
@@ -804,36 +804,28 @@ export async function fetchMlPromosAndAdsStats({ mlItemIds = [], empresaId }) {
   const headers = { Authorization: `Bearer ${token.access_token}` };
 
   const promosByItem = {};
-  for (let i = 0; i < uniqueIds.length; i += 20) {
-    const chunk = uniqueIds.slice(i, i + 20);
-    try {
-      const resp = await mlProxyFetch(
-        `/items?ids=${encodeURIComponent(chunk.join(','))}&attributes=id,price,original_price,base_price,status,sold_quantity`,
-        { headers }
-      );
-      const list = Array.isArray(resp) ? resp : [];
-      list.forEach((entry) => {
-        const body = entry?.body || entry;
-        if (!body?.id) return;
-        const price = Number(body.price || 0);
-        const originalPrice = Number(body.original_price || 0);
-        const promoPerc =
-          originalPrice > price && originalPrice > 0
-            ? ((originalPrice - price) / originalPrice) * 100
-            : 0;
-        promosByItem[body.id] = {
-          price,
-          originalPrice,
-          promoPerc,
-          soldQuantity: Number(body.sold_quantity || 0),
-          status: body.status || '',
-          activePromos: [],
-          candidatePromos: [],
-        };
-      });
-    } catch (e) {
-      console.warn('[AdsIA] Aviso ao buscar preços/promoções em lote:', e);
-    }
+  try {
+    const batchItems = await fetchMlItemsBatch(uniqueIds, token.access_token);
+    batchItems.forEach((body) => {
+      if (!body?.id) return;
+      const price = Number(body.price || 0);
+      const originalPrice = Number(body.original_price || 0);
+      const promoPerc =
+        originalPrice > price && originalPrice > 0
+          ? ((originalPrice - price) / originalPrice) * 100
+          : 0;
+      promosByItem[body.id] = {
+        price,
+        originalPrice,
+        promoPerc,
+        soldQuantity: Number(body.sold_quantity || 0),
+        status: body.status || '',
+        activePromos: [],
+        candidatePromos: [],
+      };
+    });
+  } catch (e) {
+    console.warn('[AdsIA] Aviso ao buscar preços/promoções em lote:', e);
   }
 
   // Busca promoções vigentes (started) e convites disponíveis (candidate/pending) na Central de Promoções ML
