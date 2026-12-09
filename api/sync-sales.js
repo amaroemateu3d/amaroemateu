@@ -1769,6 +1769,7 @@ function getFtStockTotalServer(ftData) {
 async function runAutopilotCycle({
   forceManual = false,
   forceSimulate = false,
+  userAuthHeader = null,
   mlToken = null,
   shopeeToken = null,
   allListings = [],
@@ -2149,16 +2150,25 @@ async function runAutopilotCycle({
     }
   };
 
-  await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
-    method: 'POST',
-    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify({
-      channel_id: 'ads_ia_autopilot',
-      nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
-      settings: nextStore,
-      empresa_id: DEFAULT_EMPRESA_ID
-    })
-  });
+  let persistedOnServer = false;
+  try {
+    await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+      method: 'POST',
+      headers: {
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+        ...(userAuthHeader ? { Authorization: userAuthHeader } : {})
+      },
+      body: JSON.stringify({
+        channel_id: 'ads_ia_autopilot',
+        nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
+        settings: nextStore,
+        empresa_id: DEFAULT_EMPRESA_ID
+      })
+    });
+    persistedOnServer = true;
+  } catch (persistErr) {
+    console.warn('[Autopilot] Aviso ao persistir no servidor (RLS):', persistErr?.message || persistErr);
+  }
 
   return {
     ran: true,
@@ -2167,7 +2177,9 @@ async function runAutopilotCycle({
     manualTasksPending: nextManualTasks.filter((t) => !t.done).length,
     newActions,
     manualTasks: nextManualTasks,
-    lastRunAt: nowIso
+    lastRunAt: nowIso,
+    persistedOnServer,
+    store: nextStore
   };
 }
 
@@ -2238,9 +2250,12 @@ export default async function handler(req, res) {
     }
 
     if (mode === 'autopilot' || mode === 'autopilot_simulate') {
+      const userAuthHeader = req.headers['authorization'] || null;
       const [snapshot, channelDefaultsRows, mlToken, shopeeToken] = await Promise.all([
         supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
-        supaFetch('ecommerce_channel_defaults?select=channel_id,settings').catch(() => []),
+        supaFetch('ecommerce_channel_defaults?select=channel_id,settings', {
+          headers: userAuthHeader ? { Authorization: userAuthHeader } : {}
+        }).catch(() => []),
         getValidMlToken().catch(() => null),
         getValidShopeeToken().catch(() => null)
       ]);
@@ -2262,6 +2277,7 @@ export default async function handler(req, res) {
       const apRes = await runAutopilotCycle({
         forceManual: true,
         forceSimulate: mode === 'autopilot_simulate',
+        userAuthHeader,
         mlToken,
         shopeeToken,
         allListings: snapshot?.listings || [],

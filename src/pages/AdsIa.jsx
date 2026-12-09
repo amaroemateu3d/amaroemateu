@@ -312,27 +312,26 @@ export default function AdsIa() {
     try {
       const resp = await fetch(`/api/sync-sales?mode=${encodeURIComponent(modeStr)}`, {
         method: 'POST',
+        headers: session?.access_token
+          ? { Authorization: `Bearer ${session.access_token}` }
+          : undefined,
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || data?.ok === false) {
         throw new Error(data?.error || `Erro HTTP ${resp.status}`);
       }
-      // Recarrega o estado salvo pelo backend
-      const freshResp = await fetch(
-        `${SUPA_URL}/rest/v1/ecommerce_channel_defaults?channel_id=eq.ads_ia_autopilot&select=settings`,
-        { headers: getHeaders() }
-      );
-      if (freshResp.ok) {
-        const rows = await freshResp.json();
-        if (rows?.[0]?.settings) {
-          setAutopilotStore((prev) => ({
-            ...prev,
-            ...rows[0].settings,
-            config: {
-              ...DEFAULT_AUTOPILOT_CONFIG,
-              ...(rows[0].settings.config || {}),
-            },
-          }));
+      if (data?.store && typeof data.store === 'object') {
+        const normalizedStore = {
+          ...data.store,
+          config: {
+            ...DEFAULT_AUTOPILOT_CONFIG,
+            ...(data.store.config || {}),
+          },
+        };
+        if (!data.persistedOnServer) {
+          await persistAutopilotStore(normalizedStore);
+        } else {
+          setAutopilotStore(normalizedStore);
         }
       }
       const isSim = modeStr === 'autopilot_simulate' || data.mode === 'simulation';
