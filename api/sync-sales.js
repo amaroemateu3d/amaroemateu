@@ -1808,7 +1808,10 @@ async function runAutopilotCycle({
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const cooldownMs = Math.max(1, Number(cfg.cooldownDays || 5)) * 24 * 60 * 60 * 1000;
-  const maxItems = Math.max(1, Math.min(50, Number(cfg.maxItemsPerCycle || 10)));
+  const rawMaxItems = Number(cfg.maxItemsPerCycle ?? 0);
+  // 0 = sem limite (avalia todos os itens necessários); em modo simulação também libera todos
+  const maxItems = effectiveMode === 'simulation' || rawMaxItems <= 0 ? 9999 : Math.min(200, rawMaxItems);
+  const loopDeadlineMs = nowMs + 45 * 1000; // proteção contra timeout da Vercel no modo automático real
   const maxChangeRatio = Math.max(1, Math.min(25, parseNumSafe(cfg.maxChangePerc || 5))) / 100;
   const stepDownRatio = Math.min(maxChangeRatio, Math.max(0.5, parseNumSafe(cfg.stepDownPerc || 3)) / 100);
   const stepUpRatio = Math.min(maxChangeRatio, Math.max(0.5, parseNumSafe(cfg.stepUpPerc || 3)) / 100);
@@ -1940,6 +1943,7 @@ async function runAutopilotCycle({
   );
 
   for (const listing of activeListings) {
+    if (effectiveMode === 'auto' && Date.now() >= loopDeadlineMs) break;
     const ch = listing.platform === 'shopee' ? 'shopee' : 'ml';
     if (!cfg.channels[ch]) continue;
     if (actionsByChannel[ch] >= maxItems) continue;

@@ -141,7 +141,7 @@ export default function AutopilotModal({
         stepUpPerc: Math.max(0.5, Math.min(15, Number(draft.stepUpPerc || 3))),
         maxChangePerc: Math.max(1, Math.min(25, Number(draft.maxChangePerc || 5))),
         cooldownDays: Math.max(1, Number(draft.cooldownDays || 5)),
-        maxItemsPerCycle: Math.max(1, Math.min(50, Number(draft.maxItemsPerCycle || 10))),
+        maxItemsPerCycle: Math.max(0, Math.min(200, Number(draft.maxItemsPerCycle ?? 0))),
         adsAlertMinSpend: Math.max(1, Number(draft.adsAlertMinSpend || 15)),
         adsAlertMaxAcos: Math.max(5, Number(draft.adsAlertMaxAcos || 20)),
         excludedItems: parsedExcluded,
@@ -466,9 +466,9 @@ export default function AutopilotModal({
                 </div>
                 <div>
                   <label style={{ fontSize: '0.74rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
-                    🔢 Máx. itens por ciclo
+                    🔢 Máx. itens/canal (0 = Todos)
                   </label>
-                  <input type="number" min={1} max={50} value={draft.maxItemsPerCycle} onChange={(e) => updateField('maxItemsPerCycle', e.target.value)} style={inputStyle} />
+                  <input type="number" min={0} max={200} value={draft.maxItemsPerCycle} onChange={(e) => updateField('maxItemsPerCycle', e.target.value)} style={inputStyle} />
                 </div>
                 <div>
                   <label style={{ fontSize: '0.74rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
