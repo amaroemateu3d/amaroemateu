@@ -1917,8 +1917,8 @@ async function runAutopilotCycle({
     }
   }
 
-  // 2. Avalia anúncios ativos (ML + Shopee)
-  let actionsCount = 0;
+  // 2. Avalia anúncios ativos (ML + Shopee) com cota independente por canal (até maxItems por canal)
+  const actionsByChannel = { ml: 0, shopee: 0 };
   let activeShopeeDiscountId = null;
 
   if (effectiveMode === 'auto' && cfg.channels.shopee && shopeeToken?.access_token) {
@@ -1940,9 +1940,9 @@ async function runAutopilotCycle({
   );
 
   for (const listing of activeListings) {
-    if (actionsCount >= maxItems) break;
     const ch = listing.platform === 'shopee' ? 'shopee' : 'ml';
     if (!cfg.channels[ch]) continue;
+    if (actionsByChannel[ch] >= maxItems) continue;
 
     const ftId = listing.ft_id ? String(listing.ft_id).split('__var__')[0] : null;
     if (!ftId || ftId === '__IGNORED__') continue;
@@ -2132,7 +2132,7 @@ async function runAutopilotCycle({
       reason: errorNote ? `${reason} • ⚠️ ${errorNote}` : reason,
       status
     });
-    actionsCount++;
+    actionsByChannel[ch]++;
   }
 
   const mergedHistory = [...newActions, ...prevHistory].slice(0, 120);
