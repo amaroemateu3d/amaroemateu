@@ -2041,32 +2041,88 @@ async function runAutopilotCycle({
         if (ch === 'ml' && mlToken?.access_token) {
           const brNow = getBrazilNow();
           const brEnd = new Date(brNow.getTime() + 14 * 24 * 60 * 60 * 1000);
+          const startDate = `${brNow.toISOString().slice(0, 10)}T00:00:00`;
+          const finishDate = `${brEnd.toISOString().slice(0, 10)}T23:59:59`;
           const mlHeaders = {
             Authorization: `Bearer ${mlToken.access_token}`,
             'Content-Type': 'application/json'
           };
-          // Remove PRICE_DISCOUNT anterior se existir e reaplica no novo valor
-          await fetch(
-            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(listing.ml_item_id)}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
-            { method: 'DELETE', headers: mlHeaders }
-          ).catch(() => {});
-          await new Promise((r) => setTimeout(r, 1200));
-          const postResp = await fetch(
-            `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(listing.ml_item_id)}?app_version=v2`,
-            {
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const itemUrlEnc = encodeURIComponent(listing.ml_item_id);
+
+          // 1. Consulta estado atual das promoções ANTES de qualquer DELETE
+          const prResp = await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?app_version=v2`, { headers: mlHeaders });
+          const prData = prResp.ok ? await prResp.json().catch(() => []) : [];
+          const promos = Array.isArray(prData) ? prData : (prData?.results || []);
+          const activePd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started');
+          const candPd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
+          const origPrice = Number(activePd?.original_price || listing.price || 0);
+          const discOffOrigPerc = origPrice > 0 ? ((origPrice - proposedPrice) / origPrice) * 100 : 0;
+
+          const postPriceDiscount = async (dealPrice) =>
+            fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?app_version=v2`, {
               method: 'POST',
               headers: mlHeaders,
               body: JSON.stringify({
                 promotion_type: 'PRICE_DISCOUNT',
-                deal_price: proposedPrice,
-                start_date: `${brNow.toISOString().slice(0, 10)}T00:00:00`,
-                finish_date: `${brEnd.toISOString().slice(0, 10)}T23:59:59`
+                deal_price: dealPrice,
+                start_date: startDate,
+                finish_date: finishDate
               })
+            });
+
+          if (!activePd) {
+            // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 5.5% (ou subindo preço), altera preço normal direto via PUT /items/{id}
+            if (!candPd || discOffOrigPerc < 5.5 || (candPd.max_discounted_price && proposedPrice > Number(candPd.max_discounted_price) + 0.01)) {
+              const putResp = await fetch(`${ML_API_BASE}/items/${itemUrlEnc}`, {
+                method: 'PUT',
+                headers: mlHeaders,
+                body: JSON.stringify({ price: proposedPrice })
+              });
+              if (!putResp.ok) {
+                const errTxt = await putResp.text().catch(() => '');
+                throw new Error(`ML recusou preço direto (${putResp.status}): ${errTxt.slice(0, 160)}`);
+              }
+            } else {
+              const postResp = await postPriceDiscount(proposedPrice);
+              if (!postResp.ok) {
+                const errTxt = await postResp.text().catch(() => '');
+                throw new Error(`ML recusou promoção (${postResp.status}): ${errTxt.slice(0, 160)}`);
+              }
             }
-          );
-          if (!postResp.ok) {
-            const errTxt = await postResp.text().catch(() => '');
-            throw new Error(`ML recusou promoção (${postResp.status}): ${errTxt.slice(0, 160)}`);
+          } else {
+            // Já existe PRICE_DISCOUNT ativa: só substitui se desconto >= 5.5% e com ROLLBACK automático se falhar
+            const prevPromoPrice = Number(activePd.price || listing.price_promo || 0);
+            if (discOffOrigPerc < 5.5) {
+              throw new Error(
+                `Desconto resultante (${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML para manter o preço riscado.`
+              );
+            }
+
+            await fetch(
+              `${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
+              { method: 'DELETE', headers: mlHeaders }
+            );
+            await sleep(2500);
+
+            let postResp = await postPriceDiscount(proposedPrice);
+            let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+
+            // Retry 1x se o ML ainda não liberou o candidate após o DELETE
+            if (!postResp.ok && /no candidates found/i.test(errTxt)) {
+              await sleep(2500);
+              postResp = await postPriceDiscount(proposedPrice);
+              errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+            }
+
+            if (!postResp.ok) {
+              // ROLLBACK DE SEGURANÇA: restaura o preço promocional anterior para NUNCA deixar o anúncio sem promoção!
+              if (prevPromoPrice > 0) {
+                await sleep(1500);
+                await postPriceDiscount(prevPromoPrice).catch(() => {});
+              }
+              throw new Error(`ML recusou promoção (${postResp.status}, promo anterior restaurada): ${errTxt.slice(0, 160)}`);
+            }
           }
         } else if (ch === 'shopee' && shopeeToken?.access_token) {
           if (!activeShopeeDiscountId) {
