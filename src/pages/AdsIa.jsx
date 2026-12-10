@@ -702,7 +702,7 @@ export default function AdsIa() {
       }
     });
 
-    const buildAdsMetricsPayload = (manualAds, apiAdsForPeriod, mlId, ftIndice, vendasMesFt) => {
+    const buildAdsMetricsPayload = (manualAds, apiAdsForPeriod, mlId, ftIndice, vendasMesFt, adStatus = null) => {
       const hasManualSpend = manualAds.gastoAds !== undefined && manualAds.gastoAds !== '';
       const periodSales =
         (mlId && periodSalesByMlId[String(mlId)]) ||
@@ -719,6 +719,7 @@ export default function AdsIa() {
               apiAdsTotalAmount: apiAdsForPeriod.salesAmount || apiAdsForPeriod.totalAmount || 0,
             }
           : {}),
+        isAdPaused: adStatus === 'paused',
         periodTotalRev: periodSales.rev || 0,
         periodTotalUnits: periodSales.units || 0,
         vendasMes: vendasMesFt,
@@ -851,7 +852,8 @@ export default function AdsIa() {
             apiAdsForPeriod,
             mlId,
             ft.indiceFt,
-            vendasMesFt
+            vendasMesFt,
+            adsPeriodStats?.adStatus
           );
 
           const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;
@@ -963,7 +965,8 @@ export default function AdsIa() {
             apiAdsForPeriod,
             mlId,
             ft.indiceFt,
-            vendasMesFt
+            vendasMesFt,
+            adsPeriodStats?.adStatus
           );
 
           const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;
@@ -1104,7 +1107,8 @@ export default function AdsIa() {
         apiAdsForPeriod,
         mlId,
         ft.indiceFt,
-        vendasMesFt
+        vendasMesFt,
+        adsPeriodStats?.adStatus
       );
 
       const lastSaleIso = mlId ? promosAdsCache?.lastSaleByItem?.[mlId] : null;

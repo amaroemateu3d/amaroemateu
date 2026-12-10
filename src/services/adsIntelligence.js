@@ -237,7 +237,8 @@ export function calculateAdShieldMetrics(effectiveFt, rules, itemAdsMetrics = {}
   const margemMinima = Math.max(HARD_MIN_MARGIN_PERC, parseNumber(rules.margemMinimaPerc));
   const margemSaudavel = Math.max(margemMinima, parseNumber(rules.margemSaudavelPerc ?? margemMinima));
   const custoFixoComAds = custoFixoUnit;
-  const acosParaPiso = acosRealPerc;
+  // Se o Ads já está PAUSADO, o gasto histórico de 30d não deve inflar o Preço Piso nem bloquear promoções saudáveis
+  const acosParaPiso = itemAdsMetrics.isAdPaused ? 0 : Math.min(25, acosRealPerc);
 
   // Denominador para Preço de Queima (Margem 0%)
   const denomQueima = 1 - (aliquotaCanalPerc + acosParaPiso) / 100;
