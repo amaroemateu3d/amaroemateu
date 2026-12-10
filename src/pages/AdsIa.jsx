@@ -719,7 +719,7 @@ export default function AdsIa() {
               apiAdsTotalAmount: apiAdsForPeriod.salesAmount || apiAdsForPeriod.totalAmount || 0,
             }
           : {}),
-        isAdPaused: adStatus === 'paused',
+        isAdPaused: adStatus !== 'active',
         periodTotalRev: periodSales.rev || 0,
         periodTotalUnits: periodSales.units || 0,
         vendasMes: vendasMesFt,
