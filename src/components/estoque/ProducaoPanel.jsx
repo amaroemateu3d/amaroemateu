@@ -29,6 +29,14 @@ function getUnitPrintMetrics(parentFt) {
   };
 }
 
+function normMatchStr(s) {
+  return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 export default function ProducaoPanel({
   allRows = [],
   recentOrders30d = [],
@@ -53,10 +61,18 @@ export default function ProducaoPanel({
     return map;
   }, [allRows]);
 
-  // Agrega vendas reais dos últimos 30 dias (ML + Shopee) por rowKey e por ftId
+  // Agrega vendas reais dos últimos 30 dias (ML + Shopee) EXATAMENTE por variação (usando o.var_id + fallback por nome/SKU/título)
   const sales30dMaps = useMemo(() => {
     const byKey = new Map();
-    const byFt = new Map();
+    const byFtSimple = new Map();
+    const varsByFt = new Map();
+    (allRows || []).forEach((r) => {
+      if (r.hasVariacoes && r.varId) {
+        if (!varsByFt.has(r.ftId)) varsByFt.set(r.ftId, []);
+        varsByFt.get(r.ftId).push(r);
+      }
+    });
+
     const cutoffMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
     (recentOrders30d || []).forEach((o) => {
       const dtMs = new Date(o.order_date || o.synced_at || 0).getTime();
@@ -65,12 +81,43 @@ export default function ProducaoPanel({
       if (q <= 0) return;
       const rawFt = String(o.ft_id || '').trim();
       if (!rawFt || rawFt === '__IGNORED__') return;
-      byKey.set(rawFt, (byKey.get(rawFt) || 0) + q);
       const baseFt = rawFt.split('__var__')[0];
-      byFt.set(baseFt, (byFt.get(baseFt) || 0) + q);
+
+      // 1. Chave explícita de variação (o.var_id ou ft_id já contendo __var__)
+      if (o.var_id) {
+        const k = `${baseFt}__var__${o.var_id}`;
+        byKey.set(k, (byKey.get(k) || 0) + q);
+        return;
+      }
+      if (rawFt.includes('__var__')) {
+        byKey.set(rawFt, (byKey.get(rawFt) || 0) + q);
+        return;
+      }
+
+      // 2. Se a FT tem variações mas o pedido não trouxe var_id, identifica a cor/variação pelo variation_name / sku / title
+      const ftVars = varsByFt.get(baseFt);
+      if (ftVars && ftVars.length > 0) {
+        const haystack = normMatchStr(`${o.variation_name || ''} ${o.sku || ''} ${o.title || ''}`);
+        const matchedVar = ftVars.find((vr) => {
+          const vNorm = normMatchStr(vr.varNome || '');
+          if (!vNorm) return false;
+          if (haystack.includes(vNorm)) return true;
+          const vSku = normMatchStr(vr.sku || '');
+          return vSku.length >= 3 && haystack.includes(vSku);
+        });
+        if (matchedVar) {
+          byKey.set(matchedVar.rowKey, (byKey.get(matchedVar.rowKey) || 0) + q);
+          return;
+        }
+        // Não duplica vendas sem cor identificada em todas as cores
+        return;
+      }
+
+      // 3. Produto simples (sem variações)
+      byFtSimple.set(baseFt, (byFtSimple.get(baseFt) || 0) + q);
     });
-    return { byKey, byFt };
-  }, [recentOrders30d]);
+    return { byKey, byFtSimple };
+  }, [recentOrders30d, allRows]);
 
   // Quantidade já na fila por rowKey
   const queuedQtyByKey = useMemo(() => {
@@ -83,23 +130,11 @@ export default function ProducaoPanel({
 
   // Previsão de demanda para cada item (FT / Variação)
   const forecastRows = useMemo(() => {
-    // Conta quantas variações cada FT possui para distribuir vendas do pai caso o pedido só tenha ft_id pai
-    const varCountByFt = new Map();
-    (allRows || []).forEach((r) => {
-      varCountByFt.set(r.ftId, (varCountByFt.get(r.ftId) || 0) + 1);
-    });
-
     return (allRows || [])
       .map((r) => {
-        const directSales = sales30dMaps.byKey.get(r.rowKey) || 0;
-        const parentSales = sales30dMaps.byFt.get(r.ftId) || 0;
-        const nVars = varCountByFt.get(r.ftId) || 1;
-        const vendas30d =
-          directSales > 0
-            ? directSales
-            : r.isVariation
-            ? Math.round((parentSales / nVars) * 10) / 10
-            : parentSales;
+        const vendas30d = r.hasVariacoes
+          ? sales30dMaps.byKey.get(r.rowKey) || 0
+          : sales30dMaps.byKey.get(r.rowKey) || sales30dMaps.byFtSimple.get(r.ftId) || 0;
 
         const dailyRate = vendas30d / 30;
         const estoque = Number(r.estoque || 0);
@@ -206,7 +241,7 @@ export default function ProducaoPanel({
           ftId: row.ftId,
           displayId: row.displayId,
           nome: row.nome,
-          variacaoNome: row.variacaoNome || '',
+          variacaoNome: row.varNome || row.variacaoNome || '',
           qty,
           note: String(note || '').trim(),
           status: 'aguardando', // 'aguardando' | 'imprimindo'
@@ -277,7 +312,7 @@ export default function ProducaoPanel({
       return (
         String(r.displayId || '').toLowerCase().includes(qNorm) ||
         String(r.nome || '').toLowerCase().includes(qNorm) ||
-        String(r.variacaoNome || '').toLowerCase().includes(qNorm) ||
+        String(r.varNome || r.variacaoNome || '').toLowerCase().includes(qNorm) ||
         String(r.sku || '').toLowerCase().includes(qNorm)
       );
     });
@@ -515,7 +550,7 @@ export default function ProducaoPanel({
               {allRows.map((r) => (
                 <option key={r.rowKey} value={r.rowKey}>
                   {r.displayId} — {r.nome}
-                  {r.variacaoNome ? ` (${r.variacaoNome})` : ''} [Est: {r.estoque} un]
+                  {r.varNome ? ` (${r.varNome})` : ''} [Est: {r.estoque} un]
                 </option>
               ))}
             </select>
@@ -797,9 +832,9 @@ export default function ProducaoPanel({
                         <span style={{ color: '#7C3AED', marginRight: '6px' }}>{r.displayId}</span>
                         {r.nome}
                       </div>
-                      {r.variacaoNome && (
+                      {(r.varNome || r.variacaoNome) && (
                         <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                          Variação: <strong>{r.variacaoNome}</strong>
+                          Variação: <strong>{r.varNome || r.variacaoNome}</strong>
                         </div>
                       )}
                     </td>
