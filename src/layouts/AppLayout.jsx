@@ -103,7 +103,7 @@ export default function AppLayout() {
 
           <NavLink to="/estoque" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
             <Package size={20} />
-            <span>Estoque</span>
+            <span>Estoque &amp; Produção</span>
           </NavLink>
 
           <NavLink to="/vendas" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>

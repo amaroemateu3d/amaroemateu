@@ -40,6 +40,7 @@ import {
   extractShopeeCodeAndShopId
 } from '../services/shopee';
 import ShopeeEstoquePanel from '../components/estoque/ShopeeEstoquePanel';
+import ProducaoPanel from '../components/estoque/ProducaoPanel';
 import { ShopeePasteUrlModal, ShopeeAppConfigModal } from '../components/estoque/ShopeeConfigModals';
 import './Estoque.css';
 
@@ -52,10 +53,12 @@ const CHANNELS = [
 ];
 
 export default function Estoque() {
-  const { profile } = useAuth();
+  const { profile, session } = useAuth();
   const empresaId = profile?.empresa_id || 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 
-  const [activeViewTab, setActiveViewTab] = useState('fisico'); // 'fisico' | 'ml' | 'shopee'
+  const [activeViewTab, setActiveViewTab] = useState('fisico'); // 'fisico' | 'producao' | 'ml' | 'shopee'
+  const [productionQueue, setProductionQueue] = useState([]);
+  const [recentOrders30d, setRecentOrders30d] = useState([]);
   const [shopeeToken, setShopeeToken] = useState(null);
   const [shopeeListings, setShopeeListings] = useState([]);
   const [shopeeSyncing, setShopeeSyncing] = useState(false);
@@ -173,6 +176,77 @@ export default function Estoque() {
       }
     }
   }, []);
+
+  // Carrega fila de produção salva na nuvem + vendas pagas dos últimos 30 dias (ML + Shopee)
+  const loadProductionData = async () => {
+    try {
+      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const headers = {
+        apikey: SUPA_KEY,
+        Authorization: `Bearer ${session?.access_token || SUPA_KEY}`,
+      };
+      const [queueResp, ordersResp] = await Promise.all([
+        fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?channel_id=eq.estoque_fila_producao&select=settings`, { headers }),
+        fetch(`${SUPA_URL}/rest/v1/marketplace_orders_synced?status=eq.paid&order=order_date.desc&limit=600`, { headers }),
+      ]);
+      if (queueResp.ok) {
+        const qRows = await queueResp.json();
+        const savedQ = qRows?.[0]?.settings?.queue;
+        if (Array.isArray(savedQ)) setProductionQueue(savedQ);
+      }
+      if (ordersResp.ok) {
+        const oRows = await ordersResp.json();
+        if (Array.isArray(oRows)) setRecentOrders30d(oRows);
+      }
+    } catch (e) {
+      console.warn('Erro ao carregar dados de produção:', e);
+    }
+  };
+
+  useEffect(() => {
+    loadProductionData();
+  }, [session?.access_token]);
+
+  const handleSaveProductionQueue = async (nextQueue) => {
+    setProductionQueue(nextQueue);
+    try {
+      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      await fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?on_conflict=channel_id`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPA_KEY,
+          Authorization: `Bearer ${session?.access_token || SUPA_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          channel_id: 'estoque_fila_producao',
+          nome: 'Fila de Produção 3D (Estoque & Produção)',
+          settings: { queue: nextQueue, updatedAt: new Date().toISOString() },
+          empresa_id: empresaId,
+        }),
+      });
+    } catch (e) {
+      console.warn('Erro ao salvar fila de produção na nuvem:', e);
+    }
+  };
+
+  const handleCompleteProductionToStock = async (rowKey, qty, location = 'galpao') => {
+    const rowItem = allRows.find((r) => r.rowKey === rowKey);
+    if (!rowItem || !(Number(qty) > 0)) return;
+    setSaving(true);
+    try {
+      await updateRowInSupabase(rowItem, location, `+${Number(qty)}`);
+      await fetchEstoque();
+    } catch (e) {
+      console.error('Erro ao somar produção no estoque:', e);
+      alert('Erro ao somar peças produzidas no estoque.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const loadMlInitialState = async () => {
     try {
@@ -1327,11 +1401,11 @@ export default function Estoque() {
     <div className="page-wrapper estoque-page">
       <div className="estoque-header">
         <div>
-          <h1 className="page-title"><Package size={28} style={{ display: 'inline', verticalAlign: 'middle', marginRight: '10px' }} />Controle de Estoque</h1>
-          <p className="page-description">Gerencie seu <strong>estoque físico unificado</strong> e sincronize em tempo real com <strong>Mercado Livre</strong> e <strong>Shopee</strong>.</p>
+          <h1 className="page-title"><Package size={28} style={{ display: 'inline', verticalAlign: 'middle', marginRight: '10px' }} />Estoque &amp; Produção</h1>
+          <p className="page-description">Gerencie seu <strong>estoque físico</strong>, planeje sua <strong>fila de produção 3D (7/15/30d)</strong> e sincronize com <strong>Mercado Livre</strong> e <strong>Shopee</strong>.</p>
         </div>
 
-        {/* Seletor de Abas: Estoque Físico vs. Mercado Livre vs. Shopee */}
+        {/* Seletor de Abas: Estoque Físico vs. Produção vs. Mercado Livre vs. Shopee */}
         <div className="estoque-tabs-bar" style={{ marginBottom: 0 }}>
           <button
             type="button"
@@ -1339,6 +1413,28 @@ export default function Estoque() {
             onClick={() => setActiveViewTab('fisico')}
           >
             📦 Estoque Físico ({allRows.length})
+          </button>
+          <button
+            type="button"
+            className={`estoque-tab-btn ${activeViewTab === 'producao' ? 'active' : ''}`}
+            style={activeViewTab === 'producao' ? { background: '#7C3AED', color: '#FFFFFF', borderColor: '#7C3AED' } : {}}
+            onClick={() => setActiveViewTab('producao')}
+          >
+            🖨️ Produção
+            {productionQueue.length > 0 && (
+              <span
+                style={{
+                  background: activeViewTab === 'producao' ? '#FFFFFF' : '#7C3AED',
+                  color: activeViewTab === 'producao' ? '#7C3AED' : '#FFFFFF',
+                  borderRadius: '10px',
+                  padding: '1px 7px',
+                  fontSize: '0.72rem',
+                  fontWeight: 800
+                }}
+              >
+                {productionQueue.reduce((acc, q) => acc + Number(q.qty || 0), 0)} un
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -1733,6 +1829,15 @@ export default function Estoque() {
             )}
           </div>
         </>
+      ) : activeViewTab === 'producao' ? (
+        <ProducaoPanel
+          allRows={allRows}
+          recentOrders30d={recentOrders30d}
+          queue={productionQueue}
+          onSaveQueue={handleSaveProductionQueue}
+          onCompleteItemToStock={handleCompleteProductionToStock}
+          savingStock={saving}
+        />
       ) : activeViewTab === 'shopee' ? (
         <ShopeeEstoquePanel
           token={shopeeToken}
