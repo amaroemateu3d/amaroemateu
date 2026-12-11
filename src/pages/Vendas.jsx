@@ -704,15 +704,17 @@ export default function Vendas() {
       }
 
       // Outras tabelas via fetch direto para máxima performance e evitar deadlocks
-      const [defResp, overResp, salesResp] = await Promise.allSettled([
+      const [defResp, overResp, salesResp, sitePedidosResp] = await Promise.allSettled([
         fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?select=*`, { headers }),
         fetch(`${SUPA_URL}/rest/v1/ecommerce_overrides?select=*`, { headers }),
         fetch(`${SUPA_URL}/rest/v1/ecommerce_monthly_sales?select=*`, { headers }),
+        fetch(`${SUPA_URL}/rest/v1/loja_pedidos?select=id,status,created_at,itens`, { headers }),
       ]);
 
       const defData = defResp.status === 'fulfilled' && defResp.value.ok ? await defResp.value.json() : [];
       const overData = overResp.status === 'fulfilled' && overResp.value.ok ? await overResp.value.json() : [];
       const salesData = salesResp.status === 'fulfilled' && salesResp.value.ok ? await salesResp.value.json() : [];
+      const sitePedidosData = sitePedidosResp.status === 'fulfilled' && sitePedidosResp.value.ok ? await sitePedidosResp.value.json() : [];
 
       const cleanFts = ftsData.map(r => ({ ...r.data, estoque: r.estoque })).filter(f => f && f.indiceFt);
       cleanFts.sort((a, b) => (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true }));
@@ -735,6 +737,37 @@ export default function Vendas() {
         if (!newVendas[s.month][s.channel_id]) newVendas[s.month][s.channel_id] = {};
         newVendas[s.month][s.channel_id][s.ft_id] = s.quantity;
       });
+
+      // Mescla automaticamente pedidos pagos do Site Próprio (loja_pedidos) na aba Site
+      const sitePaidStatuses = new Set(['pago', 'em_producao', 'enviado']);
+      const siteAggByMonth = {};
+      (sitePedidosData || []).forEach((ped) => {
+        const st = String(ped.status || '').toLowerCase();
+        if (!sitePaidStatuses.has(st)) return;
+        const dt = ped.created_at ? new Date(new Date(ped.created_at).getTime() - 3 * 60 * 60 * 1000) : null;
+        if (!dt || Number.isNaN(dt.getTime())) return;
+        const mKey = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+        if (!siteAggByMonth[mKey]) siteAggByMonth[mKey] = {};
+        const itens = Array.isArray(ped.itens) ? ped.itens : [];
+        itens.forEach((it) => {
+          const ftId = it?.ft_id ? String(it.ft_id).split('__var__')[0] : null;
+          const q = Number(it?.qty || it?.quantity || 0);
+          if (!ftId || q <= 0) return;
+          siteAggByMonth[mKey][ftId] = (siteAggByMonth[mKey][ftId] || 0) + q;
+          if (it.variacaoId) {
+            const vKey = `${ftId}__var__${it.variacaoId}`;
+            siteAggByMonth[mKey][vKey] = (siteAggByMonth[mKey][vKey] || 0) + q;
+          }
+        });
+      });
+      Object.entries(siteAggByMonth).forEach(([mKey, ftMap]) => {
+        if (!newVendas[mKey]) newVendas[mKey] = {};
+        if (!newVendas[mKey].site) newVendas[mKey].site = {};
+        Object.entries(ftMap).forEach(([k, q]) => {
+          newVendas[mKey].site[k] = Math.max(Number(newVendas[mKey].site[k] || 0), q);
+        });
+      });
+
       setVendasMensal(newVendas);
     } catch (e) {
       console.error('[Vendas] Erro geral no fetchData:', e);
@@ -3188,7 +3221,10 @@ export default function Vendas() {
 
       <SitePedidosModal
         isOpen={showSitePedidosModal}
-        onClose={() => setShowSitePedidosModal(false)}
+        onClose={() => {
+          setShowSitePedidosModal(false);
+          fetchData();
+        }}
         empresaId={profile?.empresa_id}
       />
     </div>
