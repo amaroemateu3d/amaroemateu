@@ -452,6 +452,65 @@ const openPrintBalanceWindow = (aggregatedItems, cliente, stats, tenant = {}) =>
   win.document.close();
 };
 
+const openPrintBalanceCheckWindow = (aggregatedItems, cliente, tenant = {}) => {
+  const openItems = Object.values(aggregatedItems).filter(it => (it.totalQtd - it.totalPago - it.totalRetirado) > 0);
+  openItems.sort((a, b) => String(a.indiceFt || '').localeCompare(String(b.indiceFt || ''), undefined, { numeric: true }));
+
+  const totalPecasAberto = openItems.reduce((acc, it) => acc + (it.totalQtd - it.totalPago - it.totalRetirado), 0);
+  const accentColor = '#2563EB';
+  const accentBg = '#DBEAFE';
+  const dateStr = new Date().toLocaleDateString('pt-BR');
+
+  const itemsHtml = openItems.length === 0 ? `
+    <tr><td colspan="8" class="cell-center text-muted" style="padding: 2rem;">Não há peças em aberto no momento. 🎉</td></tr>
+  ` : openItems.map((it, i) => {
+    const emAberto = it.totalQtd - it.totalPago - it.totalRetirado;
+    return `
+      <tr class="${i % 2 === 0 ? 'row-even' : ''}">
+        <td class="cell-center text-muted">${i + 1}</td>
+        <td class="cell-id">${it.indiceFt}</td>
+        <td class="cell-name">${it.nomePeca}</td>
+        <td class="cell-center cell-bold">${it.totalQtd}</td>
+        <td class="cell-center" style="color: #3b82f6; font-weight: bold;">${it.totalRetirado}</td>
+        <td class="cell-center" style="color: #059669; font-weight: bold;">${it.totalPago}</td>
+        <td class="cell-center text-danger">${emAberto}</td>
+        <td class="cell-center" style="color: #94a3b8;">☐ ________</td>
+      </tr>
+    `;
+  }).join('');
+
+  const headersHtml = `
+    <tr>
+      <th style="width:30px">#</th>
+      <th style="width:60px">ID</th>
+      <th>Descrição</th>
+      <th style="width:70px;text-align:center">Enviados</th>
+      <th style="width:70px;text-align:center">Retirados</th>
+      <th style="width:65px;text-align:center">Pagos</th>
+      <th style="width:75px;text-align:center">Em Aberto</th>
+      <th style="width:95px;text-align:center">Conferência</th>
+    </tr>
+  `;
+
+  const totalsHtml = `
+    <div style="display:flex;gap:12px;">
+      <div class="total-box" style="background:#f1f5f9;">
+        <div class="total-label" style="color:#64748b">Produtos em Aberto</div>
+        <div class="total-value" style="color:#334155">${openItems.length}</div>
+      </div>
+      <div class="total-box">
+        <div class="total-label">Total de Peças em Aberto</div>
+        <div class="total-value">${totalPecasAberto} un.</div>
+      </div>
+    </div>
+  `;
+
+  const html = getPrintTemplate('CONFERÊNCIA DE SALDO (SEM VALORES)', 'CONSIGNADO', dateStr, accentColor, accentBg, cliente, itemsHtml, totalsHtml, '', '', headersHtml, tenant);
+  const win = window.open('', '_blank', 'width=960,height=780');
+  win.document.write(html);
+  win.document.close();
+};
+
 export default function Consignados() {
   const { profile, session } = useAuth();
   const [accounts, setAccounts] = useState([]);
@@ -1560,8 +1619,11 @@ export default function Consignados() {
                       <button className="btn-outline btn-sm" onClick={() => openPrintExtractWindow(aggregatedItems, selectedAccount.cliente, stats, profile?.tenants)} title="Imprimir Extrato Completo (Todos os itens)">
                         <Printer size={15} /> Extrato Total
                       </button>
-                      <button className="btn-outline btn-sm" onClick={() => openPrintBalanceWindow(aggregatedItems, selectedAccount.cliente, stats, profile?.tenants)} title="Imprimir Apenas Saldo em Aberto">
+                      <button className="btn-outline btn-sm" onClick={() => openPrintBalanceWindow(aggregatedItems, selectedAccount.cliente, stats, profile?.tenants)} title="Imprimir Apenas Saldo em Aberto (com valores)">
                         <Printer size={15} /> Saldo Aberto
+                      </button>
+                      <button className="btn-outline btn-sm" onClick={() => openPrintBalanceCheckWindow(aggregatedItems, selectedAccount.cliente, profile?.tenants)} title="Imprimir Lista de Saldo em Aberto sem Valores (Somente para Conferência)">
+                        <Printer size={15} /> Conferência (s/ Valor)
                       </button>
                       <button className="btn-primary btn-sm" onClick={openBatchModal}>+ Nova Remessa</button>
                     </div>
