@@ -331,6 +331,112 @@ export default function Estoque() {
     }
   };
 
+  const handlePrintStockChecklist = () => {
+    if (!filteredRows || filteredRows.length === 0) {
+      alert('Nenhum item na lista filtrada para imprimir.');
+      return;
+    }
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const filterLabelParts = [];
+    if (filterAnunciados) filterLabelParts.push('Apenas Anunciados no Marketplace');
+    else filterLabelParts.push('Todos os itens do catálogo');
+    if (searchTerm.trim()) filterLabelParts.push(`Busca: "${searchTerm.trim()}"`);
+
+    const nowStr = new Date().toLocaleString('pt-BR');
+    const totalSystemUnits = filteredRows.reduce((acc, r) => acc + Number(r.estoque || 0), 0);
+
+    const rowsHtml = filteredRows
+      .map((item, idx) => {
+        const channelsStr = (item.activeChannels || []).map((c) => c.short).join(' / ') || '—';
+        return `
+          <tr>
+            <td style="text-align:center;color:#64748b;">${idx + 1}</td>
+            <td style="font-weight:700;white-space:nowrap;">${esc(item.displayId)}</td>
+            <td>
+              <div style="font-weight:600;">${esc(item.nome)}</div>
+              ${item.sku ? `<div style="font-size:10px;color:#64748b;">SKU: ${esc(item.sku)}</div>` : ''}
+            </td>
+            <td style="text-align:center;font-size:10px;font-weight:700;color:#475569;">${esc(channelsStr)}</td>
+            <td style="text-align:center;font-weight:700;">${Number(item.estoque || 0)} un</td>
+            <td style="text-align:center;"><div style="border-bottom:1px solid #334155;height:16px;width:62px;margin:0 auto;"></div></td>
+            <td style="text-align:center;"><div style="border:1.5px solid #334155;width:14px;height:14px;border-radius:3px;margin:0 auto;"></div></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Conferência de Estoque — A&M 3D</title>
+  <style>
+    @page { size: A4 portrait; margin: 12mm; }
+    body { font-family: Arial, Helvetica, sans-serif; color: #0f172a; margin: 0; font-size: 12px; }
+    .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 12px; }
+    .header h1 { margin: 0; font-size: 18px; }
+    .meta { font-size: 11px; color: #475569; margin-top: 3px; }
+    .summary { text-align: right; font-size: 11px; color: #334155; }
+    table { width: 100%; border-collapse: collapse; }
+    thead { display: table-header-group; }
+    th { background: #f1f5f9; border: 1px solid #cbd5e1; padding: 6px 7px; font-size: 11px; text-align: left; }
+    td { border: 1px solid #e2e8f0; padding: 6px 7px; vertical-align: middle; }
+    tr:nth-child(even) td { background: #f8fafc; }
+    .no-print { margin-bottom: 12px; display: flex; gap: 8px; }
+    .btn { padding: 8px 14px; border-radius: 6px; border: none; background: #7c3aed; color: #fff; font-weight: 700; cursor: pointer; }
+    @media print { .no-print { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="no-print">
+    <button class="btn" onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+  </div>
+  <div class="header">
+    <div>
+      <h1>A&amp;M 3D — Conferência de Estoque Físico</h1>
+      <div class="meta">Filtro: ${esc(filterLabelParts.join(' • '))}</div>
+    </div>
+    <div class="summary">
+      <div><strong>Emitido em:</strong> ${esc(nowStr)}</div>
+      <div><strong>${filteredRows.length} itens</strong> • ${totalSystemUnits} un no sistema</div>
+    </div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:28px;text-align:center;">#</th>
+        <th style="width:125px;">FT / Variação</th>
+        <th>Produto / SKU</th>
+        <th style="width:88px;text-align:center;">Canais</th>
+        <th style="width:72px;text-align:center;">Sistema</th>
+        <th style="width:82px;text-align:center;">Qtd Real</th>
+        <th style="width:36px;text-align:center;">OK</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+  <script>window.onload = function(){ setTimeout(function(){ window.print(); }, 250); };</script>
+</body>
+</html>`;
+
+    const win = window.open('', '_blank');
+    if (!win) {
+      alert('Permita pop-ups no navegador para abrir a lista de impressão.');
+      return;
+    }
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+  };
+
   const loadMlInitialState = async () => {
     try {
       const [storedTok, storedList] = await Promise.all([
@@ -1614,6 +1720,27 @@ export default function Estoque() {
               >
                 <RefreshCw size={14} className={siteSyncing ? 'spin' : ''} />
                 {siteSyncing ? 'Sincronizando Site...' : '🌐 Sincronizar p/ Site'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePrintStockChecklist}
+                style={{
+                  background: '#F8FAFC',
+                  color: '#0F172A',
+                  border: '1px solid #CBD5E1',
+                  borderRadius: '10px',
+                  padding: '0.55rem 0.95rem',
+                  fontWeight: 700,
+                  fontSize: '0.84rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+                title="Gerar folha A4 para conferência física exatamente com os itens filtrados na tela"
+              >
+                🖨️ Imprimir Conferência ({filteredRows.length})
               </button>
 
               {mlToken && (
