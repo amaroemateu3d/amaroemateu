@@ -59,6 +59,7 @@ export default function Estoque() {
   const [activeViewTab, setActiveViewTab] = useState('fisico'); // 'fisico' | 'producao' | 'ml' | 'shopee'
   const [productionQueue, setProductionQueue] = useState([]);
   const [recentOrders30d, setRecentOrders30d] = useState([]);
+  const [siteSyncing, setSiteSyncing] = useState(false);
   const [shopeeToken, setShopeeToken] = useState(null);
   const [shopeeListings, setShopeeListings] = useState([]);
   const [shopeeSyncing, setShopeeSyncing] = useState(false);
@@ -245,6 +246,88 @@ export default function Estoque() {
       alert('Erro ao somar peças produzidas no estoque.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Espelha o estoque físico real (FT + variações) nas variações do Site (ecommerce_overrides channel_id='site')
+  const normVarSiteStr = (s) =>
+    String(s || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+  const syncFtStockToSiteOverride = async (ftId, ftData, totalEstoque) => {
+    const siteOv = overrides?.site?.[ftId];
+    if (!siteOv || !Array.isArray(siteOv.variacoesLoja) || siteOv.variacoesLoja.length === 0) {
+      return false;
+    }
+    const ftVars = Array.isArray(ftData?.variacoesEstoque) ? ftData.variacoesEstoque : [];
+    const safeTotal = Math.max(0, Number(totalEstoque || 0));
+    const nextVarsLoja = siteOv.variacoesLoja.map((vl) => {
+      if (ftVars.length > 0) {
+        const matched =
+          (vl.variacaoEstoqueId && ftVars.find((fv) => String(fv.id) === String(vl.variacaoEstoqueId))) ||
+          ftVars.find((fv) => normVarSiteStr(fv.nome) && normVarSiteStr(fv.nome) === normVarSiteStr(vl.nome)) ||
+          ftVars.find((fv) => {
+            const a = normVarSiteStr(fv.nome);
+            const b = normVarSiteStr(vl.nome);
+            return a && b && (a.includes(b) || b.includes(a));
+          });
+        const matchedStock = matched
+          ? Math.max(0, Number(matched.estoqueGalpao || 0) + Number(matched.estoqueCasa || 0))
+          : 0;
+        return { ...vl, estoque: matchedStock };
+      }
+      return { ...vl, estoque: safeTotal };
+    });
+
+    const nextSettings = { ...siteOv, variacoesLoja: nextVarsLoja };
+    const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+    const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+    const resp = await fetch(`${SUPA_URL}/rest/v1/ecommerce_overrides?on_conflict=channel_id,ft_id`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPA_KEY,
+        Authorization: `Bearer ${session?.access_token || SUPA_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        channel_id: 'site',
+        ft_id: ftId,
+        settings: nextSettings,
+      }),
+    });
+    if (resp.ok) {
+      setOverrides((prev) => ({
+        ...prev,
+        site: { ...(prev.site || {}), [ftId]: nextSettings },
+      }));
+      return true;
+    }
+    return false;
+  };
+
+  const handleSyncAllStockToSite = async () => {
+    setSiteSyncing(true);
+    let updatedCount = 0;
+    try {
+      const siteMap = overrides?.site || {};
+      const siteFtIds = Object.keys(siteMap);
+      for (const ftId of siteFtIds) {
+        const ftObj = fts.find((f) => f.id === ftId);
+        if (!ftObj) continue;
+        const changed = await syncFtStockToSiteOverride(ftId, ftObj.rawData || {}, ftObj.estoque);
+        if (changed) updatedCount++;
+      }
+      alert(
+        `✅ Estoque sincronizado com o Site (www.aem3d.com.br)!\n\n• ${updatedCount} produto(s) com variações no site atualizados para o Estoque Físico real.\n• Produtos simples já leem o Estoque Físico em tempo real automaticamente.`
+      );
+    } catch (err) {
+      alert('Erro ao sincronizar estoque para o site: ' + err.message);
+    } finally {
+      setSiteSyncing(false);
     }
   };
 
@@ -1141,6 +1224,7 @@ export default function Estoque() {
       });
 
       if (!resp.ok) throw new Error('Falha ao atualizar estoque da variação');
+      await syncFtStockToSiteOverride(rowItem.ftId, newData, totalEstoque).catch(() => {});
       return;
     }
 
@@ -1176,6 +1260,7 @@ export default function Estoque() {
     });
 
     if (!resp.ok) throw new Error('Falha ao atualizar estoque');
+    await syncFtStockToSiteOverride(rowItem.ftId, newData, totalEstoque).catch(() => {});
   };
 
   const confirmAndSaveLocation = async (location) => {
@@ -1506,6 +1591,29 @@ export default function Estoque() {
                 title="Filtrar apenas produtos marcados como No Ar nos Marketplaces"
               >
                 {filterAnunciados ? '✅' : '☐'} Anunciados no Marketplace ({totalAnunciadosCount})
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSyncAllStockToSite}
+                disabled={siteSyncing}
+                style={{
+                  background: '#EFF6FF',
+                  color: '#1D4ED8',
+                  border: '1px solid #93C5FD',
+                  borderRadius: '10px',
+                  padding: '0.55rem 0.95rem',
+                  fontWeight: 700,
+                  fontSize: '0.84rem',
+                  cursor: siteSyncing ? 'wait' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+                title="Espelhar agora todo o Estoque Físico real para os produtos e variações do Site (aem3d.com.br)"
+              >
+                <RefreshCw size={14} className={siteSyncing ? 'spin' : ''} />
+                {siteSyncing ? 'Sincronizando Site...' : '🌐 Sincronizar p/ Site'}
               </button>
 
               {mlToken && (
