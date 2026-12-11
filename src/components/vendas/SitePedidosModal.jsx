@@ -209,25 +209,47 @@ export default function SitePedidosModal({ isOpen, onClose, empresaId }) {
                         </select>
 
                         {p.melhor_envio_order_id ? (
-                          <a
-                            href={p.melhor_envio_etiqueta_url || 'https://melhorenvio.com.br/carrinho'}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '5px',
-                              padding: '5px 10px',
-                              borderRadius: '7px',
-                              background: 'rgba(16,185,129,0.14)',
-                              color: '#059669',
-                              fontSize: '0.76rem',
-                              fontWeight: 700,
-                              textDecoration: 'none',
-                            }}
-                          >
-                            <ExternalLink size={13} /> Abrir Etiqueta no Melhor Envio
-                          </a>
+                          <>
+                            <a
+                              href={p.melhor_envio_etiqueta_url || 'https://melhorenvio.com.br/carrinho'}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '5px 10px',
+                                borderRadius: '7px',
+                                background: 'rgba(16,185,129,0.14)',
+                                color: '#059669',
+                                fontSize: '0.76rem',
+                                fontWeight: 700,
+                                textDecoration: 'none',
+                              }}
+                            >
+                              <ExternalLink size={13} /> 🖨️ Imprimir Etiqueta
+                            </a>
+                            <a
+                              href="https://melhorenvio.com.br/meus-envios"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '5px 10px',
+                                borderRadius: '7px',
+                                background: 'rgba(124,58,237,0.12)',
+                                color: '#6D28D9',
+                                fontSize: '0.76rem',
+                                fontWeight: 700,
+                                textDecoration: 'none',
+                              }}
+                              title="Acompanhar status de postagem e rastreio no Melhor Envio"
+                            >
+                              <Truck size={13} /> 📦 Acompanhar Envio
+                            </a>
+                          </>
                         ) : (
                           <button
                             type="button"
@@ -252,6 +274,30 @@ export default function SitePedidosModal({ isOpen, onClose, empresaId }) {
                               ? 'Gerando etiqueta...'
                               : '🏷️ Gerar Etiqueta Melhor Envio'}
                           </button>
+                        )}
+                        {p.cliente_whatsapp && (
+                          <a
+                            href={`https://wa.me/55${String(p.cliente_whatsapp).replace(/\D/g, '').replace(/^55/, '')}?text=${encodeURIComponent(
+                              `Olá ${p.cliente_nome || ''}! Seu pedido #${p.numero_pedido} na A&M 3D está com status "${p.status}". Qualquer dúvida estamos à disposição!`
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '5px 9px',
+                              borderRadius: '7px',
+                              background: '#DCFCE7',
+                              color: '#15803D',
+                              fontSize: '0.75rem',
+                              fontWeight: 700,
+                              textDecoration: 'none',
+                            }}
+                            title="Abrir WhatsApp do cliente com mensagem do pedido"
+                          >
+                            📲 WhatsApp
+                          </a>
                         )}
                       </div>
                     </div>

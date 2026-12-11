@@ -2140,9 +2140,8 @@ export default function Vendas() {
               </thead>
               <tbody>
                 {[...filteredFts].sort((a, b) => {
-                  const cadA = overrides[activeChannel]?.[a.indiceFt]?.cadastrado ? 1 : 0;
-                  const cadB = overrides[activeChannel]?.[b.indiceFt]?.cadastrado ? 1 : 0;
-                  if (cadA !== cadB) return cadB - cadA;
+                  const qtyA = getChannelQty(a.indiceFt);
+                  const qtyB = getChannelQty(b.indiceFt);
 
                   if (mainSort.key) {
                     const mult = mainSort.dir === 'desc' ? -1 : 1;
@@ -2175,13 +2174,16 @@ export default function Vendas() {
                     }
                     if (mainSort.key === 'margem') return mult * (resA.margemContribuicaoPerc - resB.margemContribuicaoPerc);
                     if (mainSort.key === 'lucro') return mult * (resA.lucroLiquido - resB.lucroLiquido);
-                    if (mainSort.key === 'qty') return mult * (getChannelQty(a.indiceFt) - getChannelQty(b.indiceFt));
+                    if (mainSort.key === 'qty') return mult * (qtyA - qtyB);
                   }
 
-                  const qtyA = getChannelQty(a.indiceFt);
-                  const qtyB = getChannelQty(b.indiceFt);
-                  if (qtyA > 0 && qtyB === 0) return -1;
-                  if (qtyA === 0 && qtyB > 0) return 1;
+                  // Padrão em todos os canais: itens com vendas SEMPRE no topo (do mais vendido para o menor)
+                  if (qtyA > 0 || qtyB > 0) {
+                    if (qtyA !== qtyB) return qtyB - qtyA;
+                  }
+                  const cadA = overrides[activeChannel]?.[a.indiceFt]?.cadastrado ? 1 : 0;
+                  const cadB = overrides[activeChannel]?.[b.indiceFt]?.cadastrado ? 1 : 0;
+                  if (cadA !== cadB) return cadB - cadA;
                   return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
                 }).map(baseFt => {
                   const channelFt = getFtWithOverrides(baseFt);
