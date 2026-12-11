@@ -69,9 +69,15 @@ export default function SitePedidosModal({ isOpen, onClose, empresaId }) {
         throw new Error(data.error || 'Falha ao enviar para o Melhor Envio.');
       }
 
-      alert(
-        `✅ Etiqueta enviada para o seu carrinho do Melhor Envio (Protocolo: ${data.protocol || data.melhorEnvioOrderId})! Abrindo o Melhor Envio para impressão...`
-      );
+      if (data.paid) {
+        alert(
+          `✅ Etiqueta PAGA e gerada automaticamente no Melhor Envio (Protocolo: ${data.protocol || data.melhorEnvioOrderId})!\n\nAbrindo a etiqueta pronta para impressão...`
+        );
+      } else {
+        alert(
+          `⚠️ Etiqueta enviada para o carrinho do Melhor Envio (Protocolo: ${data.protocol || data.melhorEnvioOrderId}), mas não foi paga automaticamente: ${data.fallbackReason || 'verifique o saldo da sua carteira Melhor Envio'}.\n\nAbrindo o carrinho para concluir...`
+        );
+      }
       window.open(data.etiquetaUrl || 'https://melhorenvio.com.br/carrinho', '_blank');
       loadPedidos();
     } catch (err) {
