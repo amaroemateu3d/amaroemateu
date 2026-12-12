@@ -597,10 +597,10 @@ export default function Estoque() {
           if (!map[targetKey]) map[targetKey] = [];
           map[targetKey].push({
             listing,
-            variationId: v.id,
-            variationName: v.name || '',
+            variationId: v.id || v.model_id,
+            variationName: v.name || v.label || '',
             ml_item_id: listing.ml_item_id,
-            stock_shopee: Number(v.stock ?? 0),
+            stock_shopee: Number(v.stock_ml ?? v.stock ?? 0),
             status: listing.status,
             sku: v.sku || listing.sku || ''
           });
@@ -758,9 +758,11 @@ export default function Estoque() {
           if (String(l.ml_item_id) !== String(itemId)) return l;
           if (modelId && Number(modelId) !== 0 && Array.isArray(l.variations) && l.variations.length > 0) {
             const nextVars = l.variations.map((v) =>
-              String(v.id) === String(modelId) ? { ...v, stock: Number(availableQuantity) } : v
+              String(v.id || v.model_id) === String(modelId)
+                ? { ...v, stock: Number(availableQuantity), stock_ml: Number(availableQuantity) }
+                : v
             );
-            const sumStock = nextVars.reduce((acc, v) => acc + Number(v.stock || 0), 0);
+            const sumStock = nextVars.reduce((acc, v) => acc + Number(v.stock_ml ?? v.stock ?? 0), 0);
             return { ...l, variations: nextVars, stock_ml: sumStock };
           }
           return { ...l, stock_ml: Number(availableQuantity) };

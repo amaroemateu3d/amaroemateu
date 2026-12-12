@@ -86,9 +86,40 @@ export default async function handler(req, res) {
     };
 
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.body !== undefined && req.body !== null) {
-      fetchOptions.body = typeof req.body === 'object' && !(req.body instanceof Buffer)
-        ? JSON.stringify(req.body)
-        : req.body;
+      let bodyToSend = req.body;
+      if (typeof bodyToSend === 'string') {
+        try {
+          bodyToSend = JSON.parse(bodyToSend);
+        } catch {
+          // mantém string original se não for JSON
+        }
+      }
+
+      // Shopee API v2 exige seller_stock em vez do legado normal_stock (garante compatibilidade mesmo com cache antigo no navegador)
+      if (
+        targetUrl.pathname === '/api/v2/product/update_stock' &&
+        bodyToSend &&
+        typeof bodyToSend === 'object' &&
+        Array.isArray(bodyToSend.stock_list)
+      ) {
+        bodyToSend = {
+          ...bodyToSend,
+          stock_list: bodyToSend.stock_list.map((entry) => {
+            if (!entry || typeof entry !== 'object') return entry;
+            if (Array.isArray(entry.seller_stock) && entry.seller_stock.length > 0) {
+              return entry;
+            }
+            const qty = Math.max(0, parseInt(entry.normal_stock ?? entry.stock ?? 0, 10) || 0);
+            const nextEntry = { ...entry, seller_stock: [{ stock: qty }] };
+            delete nextEntry.normal_stock;
+            return nextEntry;
+          })
+        };
+      }
+
+      fetchOptions.body = typeof bodyToSend === 'object' && !(bodyToSend instanceof Buffer)
+        ? JSON.stringify(bodyToSend)
+        : bodyToSend;
     }
 
     const shopeeResponse = await fetch(targetUrl.toString(), fetchOptions);
