@@ -723,13 +723,52 @@ export async function updateShopeeStock({ itemId, modelId = 0, availableQuantity
   const shopId = tokenObj.ml_user_id;
 
   const numericQty = Math.max(0, parseInt(availableQuantity, 10) || 0);
+  const numericItemId = Number(itemId);
+  const numericModelId = Number(modelId || 0);
+
+  // Descobre location_id (se a conta/item usar estoque por armazém na Shopee API v2)
+  let locationId = '';
+  try {
+    if (numericModelId > 0) {
+      const modelData = await shopeeProxyFetch('/api/v2/product/get_model_list', {
+        method: 'GET',
+        token,
+        shopId,
+        query: { item_id: numericItemId }
+      });
+      const models = Array.isArray(modelData?.response?.model) ? modelData.response.model : [];
+      const matched = models.find((m) => String(m.model_id) === String(numericModelId));
+      const sellerStocks = matched?.stock_info_v2?.seller_stock;
+      if (Array.isArray(sellerStocks) && sellerStocks[0]?.location_id) {
+        locationId = String(sellerStocks[0].location_id).trim();
+      }
+    } else {
+      const baseData = await shopeeProxyFetch('/api/v2/product/get_item_base_info', {
+        method: 'GET',
+        token,
+        shopId,
+        query: { item_id_list: String(numericItemId) }
+      });
+      const itemInfo = Array.isArray(baseData?.response?.item_list) ? baseData.response.item_list[0] : null;
+      const sellerStocks = itemInfo?.stock_info_v2?.seller_stock;
+      if (Array.isArray(sellerStocks) && sellerStocks[0]?.location_id) {
+        locationId = String(sellerStocks[0].location_id).trim();
+      }
+    }
+  } catch (locErr) {
+    console.warn('[Shopee Service] Não foi possível consultar location_id antes de update_stock:', locErr);
+  }
+
+  const sellerStockEntry = locationId
+    ? { location_id: locationId, stock: numericQty }
+    : { stock: numericQty };
 
   const bodyPayload = {
-    item_id: Number(itemId),
+    item_id: numericItemId,
     stock_list: [
       {
-        model_id: Number(modelId || 0),
-        normal_stock: numericQty
+        model_id: numericModelId,
+        seller_stock: [sellerStockEntry]
       }
     ]
   };
@@ -741,13 +780,19 @@ export async function updateShopeeStock({ itemId, modelId = 0, availableQuantity
     body: bodyPayload
   });
 
+  const failures = Array.isArray(updateResult?.response?.failure_list) ? updateResult.response.failure_list : [];
+  if (failures.length > 0) {
+    const reason = failures.map((f) => f.failed_reason || f.error || 'Falha desconhecida').join(' | ');
+    throw new Error(reason);
+  }
+
   const currentListings = await fetchStoredShopeeListings(safeEmpId);
   const updatedListings = currentListings.map((item) => {
     if (String(item.ml_item_id) === String(itemId)) {
-      if (modelId && Array.isArray(item.variations)) {
+      if (numericModelId > 0 && Array.isArray(item.variations)) {
         const nextVars = item.variations.map((v) => {
-          if (String(v.id || v.model_id) === String(modelId)) {
-            return { ...v, stock_ml: numericQty };
+          if (String(v.id || v.model_id) === String(numericModelId)) {
+            return { ...v, stock_ml: numericQty, stock: numericQty };
           }
           return v;
         });
