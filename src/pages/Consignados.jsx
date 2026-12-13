@@ -410,17 +410,20 @@ const openPrintBalanceWindow = (aggregatedItems, cliente, stats, tenant = {}) =>
     <tr><td colspan="9" class="cell-center text-muted" style="padding: 2rem;">Não há peças em aberto no momento. 🎉</td></tr>
   ` : openItems.map((it, i) => {
     const emAberto = it.totalQtd - it.totalPago - it.totalRetirado;
+    const unitVal = it.openUnitPrice !== undefined ? parseN(it.openUnitPrice) : parseN(it.precoUnit);
+    const openSub = it.openTotalValue !== undefined ? parseN(it.openTotalValue) : (unitVal * emAberto);
+    const descBadge = parseN(it.openDiscountPct) > 0 ? ` <small style="color:#059669">(-${parseN(it.openDiscountPct)}%)</small>` : '';
     return `
       <tr class="${i % 2 === 0 ? 'row-even' : ''}">
         <td class="cell-center text-muted">${i + 1}</td>
         <td class="cell-id">${it.indiceFt}</td>
-        <td class="cell-name">${it.nomePeca}</td>
-        <td class="cell-right text-muted">R$ ${fmt(parseN(it.precoUnit))}</td>
+        <td class="cell-name">${it.nomePeca}${descBadge}</td>
+        <td class="cell-right text-muted">R$ ${fmt(unitVal)}</td>
         <td class="cell-center cell-bold">${it.totalQtd}</td>
         <td class="cell-center" style="color: #3b82f6; font-weight: bold;">${it.totalRetirado}</td>
         <td class="cell-center" style="color: #059669; font-weight: bold;">${it.totalPago}</td>
         <td class="cell-center text-danger">${emAberto}</td>
-        <td class="cell-right cell-bold">R$ ${fmt(parseN(it.precoUnit) * emAberto)}</td>
+        <td class="cell-right cell-bold">R$ ${fmt(openSub)}</td>
       </tr>
     `;
   }).join('');
@@ -553,6 +556,9 @@ export default function Consignados() {
   const [expandedBatches, setExpandedBatches] = useState({});
   const [showExtractDetails, setShowExtractDetails] = useState(false);
   const [showPaymentsDetails, setShowPaymentsDetails] = useState(false);
+  const [extractDiscountEdits, setExtractDiscountEdits] = useState({});
+  const [applyingDiscountFt, setApplyingDiscountFt] = useState(null);
+  const [extractSearchTerm, setExtractSearchTerm] = useState('');
 
   const toggleBatchExpand = (batchId) => {
     setExpandedBatches(prev => ({
@@ -1627,6 +1633,115 @@ export default function Consignados() {
     }
   };
 
+  const handleApplyItemDiscount = async (indiceFt, nomePeca) => {
+    if (!selectedAccount) return;
+    const rawVal = extractDiscountEdits[indiceFt];
+    if (rawVal === undefined || String(rawVal).trim() === '') {
+      return alert('Digite o percentual de desconto (ex: 10 para 10%, ou 0 para remover o desconto).');
+    }
+    const pct = parseN(rawVal);
+    if (isNaN(pct) || pct < 0 || pct > 100) {
+      return alert('Informe um desconto válido entre 0% e 100%.');
+    }
+
+    setApplyingDiscountFt(indiceFt);
+    try {
+      const updatedBatches = JSON.parse(JSON.stringify(selectedAccount.batches || []));
+      let affectedOpenQty = 0;
+
+      for (const batch of updatedBatches) {
+        const nextItems = [];
+        for (const it of (batch.items || [])) {
+          if (it.indiceFt !== indiceFt) {
+            nextItems.push(it);
+            continue;
+          }
+          const qTotal = parseN(it.qtd);
+          const qPago = parseN(it.qtdPago);
+          const qRetirado = parseN(it.qtdRetirado);
+          const open = qTotal - qPago - qRetirado;
+
+          if (open <= 0) {
+            // Item já totalmente pago ou retirado — preserva valor histórico intocado
+            nextItems.push(it);
+            continue;
+          }
+
+          affectedOpenQty += open;
+          const baseOriginal = it.precoOriginal !== undefined && parseN(it.precoOriginal) > 0
+            ? parseN(it.precoOriginal)
+            : parseN(it.precoUnit);
+          const discountedUnit = pct > 0
+            ? Number((baseOriginal * (1 - pct / 100)).toFixed(2))
+            : Number(baseOriginal.toFixed(2));
+
+          if (qPago > 0) {
+            // Divide em parte já paga (histórico intacto) + parte em aberto (com novo desconto)
+            nextItems.push({
+              ...it,
+              qtd: qPago,
+              qtdPago: qPago,
+              qtdRetirado: 0
+            });
+            nextItems.push({
+              ...it,
+              qtd: open + qRetirado,
+              qtdPago: 0,
+              qtdRetirado: qRetirado,
+              precoOriginal: baseOriginal,
+              descontoPct: pct,
+              precoUnit: discountedUnit
+            });
+          } else {
+            nextItems.push({
+              ...it,
+              precoOriginal: baseOriginal,
+              descontoPct: pct,
+              precoUnit: discountedUnit
+            });
+          }
+        }
+        batch.items = nextItems;
+      }
+
+      if (affectedOpenQty <= 0) {
+        alert('Este item não possui unidades em aberto para aplicar desconto.');
+        return;
+      }
+
+      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const resp = await fetch(`${SUPA_URL}/rest/v1/consignados?id=eq.${selectedAccount.id}`, {
+        method: 'PATCH',
+        headers: {
+          'apikey': SUPA_KEY,
+          'Authorization': `Bearer ${SUPA_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ batches: updatedBatches })
+      });
+
+      if (!resp.ok) throw new Error('Erro ao salvar desconto no consignado.');
+
+      setSelectedAccount(prev => ({ ...prev, batches: updatedBatches }));
+      setAccounts(prev => prev.map(a => a.id === selectedAccount.id ? { ...a, batches: updatedBatches } : a));
+      setExtractDiscountEdits(prev => {
+        const copy = { ...prev };
+        delete copy[indiceFt];
+        return copy;
+      });
+      alert(
+        pct > 0
+          ? `✅ Desconto de ${pct}% aplicado em ${affectedOpenQty} un. em aberto de "${nomePeca || indiceFt}"!`
+          : `✅ Desconto removido! Valor original restaurado em ${affectedOpenQty} un. em aberto de "${nomePeca || indiceFt}".`
+      );
+    } catch (e) {
+      alert(e.message || 'Erro ao aplicar desconto.');
+    } finally {
+      setApplyingDiscountFt(null);
+    }
+  };
+
   // Views rendering
   if (selectedAccount) {
     const stats = calculateAccountStats(selectedAccount);
@@ -1635,13 +1750,45 @@ export default function Consignados() {
     const aggregatedItems = {};
     (selectedAccount.batches || []).forEach(batch => {
       (batch.items || []).forEach(it => {
+        const qTotal = parseN(it.qtd);
+        const qPago = parseN(it.qtdPago);
+        const qRetirado = parseN(it.qtdRetirado);
+        const openInBatch = Math.max(0, qTotal - qPago - qRetirado);
+        const unitPrice = parseN(it.precoUnit);
+        const origPrice = it.precoOriginal !== undefined && parseN(it.precoOriginal) > 0
+          ? parseN(it.precoOriginal)
+          : unitPrice;
+        const descPct = parseN(it.descontoPct);
+
         if (!aggregatedItems[it.indiceFt]) {
-          aggregatedItems[it.indiceFt] = { ...it, totalQtd: 0, totalPago: 0, totalRetirado: 0, totalValue: 0 };
+          aggregatedItems[it.indiceFt] = {
+            ...it,
+            totalQtd: 0,
+            totalPago: 0,
+            totalRetirado: 0,
+            totalValue: 0,
+            openQty: 0,
+            openTotalValue: 0,
+            openOriginalTotalValue: 0,
+            openUnitPrice: unitPrice,
+            openOriginalPrice: origPrice,
+            openDiscountPct: descPct
+          };
         }
-        aggregatedItems[it.indiceFt].totalQtd += parseN(it.qtd);
-        aggregatedItems[it.indiceFt].totalPago += parseN(it.qtdPago);
-        aggregatedItems[it.indiceFt].totalRetirado += parseN(it.qtdRetirado);
-        aggregatedItems[it.indiceFt].totalValue += (parseN(it.qtd) - parseN(it.qtdRetirado)) * parseN(it.precoUnit);
+        const agg = aggregatedItems[it.indiceFt];
+        agg.totalQtd += qTotal;
+        agg.totalPago += qPago;
+        agg.totalRetirado += qRetirado;
+        agg.totalValue += (qTotal - qRetirado) * unitPrice;
+        if (openInBatch > 0) {
+          agg.openQty += openInBatch;
+          agg.openTotalValue += openInBatch * unitPrice;
+          agg.openOriginalTotalValue += openInBatch * origPrice;
+          agg.openUnitPrice = agg.openQty > 0 ? agg.openTotalValue / agg.openQty : unitPrice;
+          agg.openOriginalPrice = agg.openQty > 0 ? agg.openOriginalTotalValue / agg.openQty : origPrice;
+          agg.openDiscountPct = descPct;
+          agg.precoUnit = agg.openUnitPrice;
+        }
       });
     });
 
@@ -1716,7 +1863,8 @@ export default function Consignados() {
                 className="card"
                 style={{
                   border: showExtractDetails ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-color)',
-                  transition: 'all 0.2s ease'
+                  transition: 'all 0.2s ease',
+                  gridColumn: showExtractDetails ? '1 / -1' : undefined
                 }}
               >
                 <div
@@ -1807,34 +1955,176 @@ export default function Consignados() {
                     {aggList.length === 0 ? (
                       <p style={{ color: 'var(--text-muted)' }}>Nenhum item enviado ainda.</p>
                     ) : (
-                      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                        <thead>
-                          <tr style={{ borderBottom: '1px solid var(--border-color)', textAlign: 'left', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                            <th style={{ padding: '0.5rem' }}>Item</th>
-                            <th style={{ padding: '0.5rem', textAlign: 'center' }}>Enviados</th>
-                            <th style={{ padding: '0.5rem', textAlign: 'center', color: '#3b82f6' }}>Retirados</th>
-                            <th style={{ padding: '0.5rem', textAlign: 'center', color: 'var(--success)' }}>Pagos</th>
-                            <th style={{ padding: '0.5rem', textAlign: 'center', color: 'var(--danger)' }}>Aberto</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {aggList.map(it => {
-                            const emAberto = it.totalQtd - it.totalPago - it.totalRetirado;
-                            return (
-                              <tr key={it.indiceFt} style={{ borderBottom: '1px solid var(--border-color)' }}>
-                                <td style={{ padding: '0.65rem 0.5rem' }}>
-                                  <span className="badge-sm" style={{ marginRight: '8px' }}>{it.indiceFt}</span>
-                                  {it.nomePeca}
-                                </td>
-                                <td style={{ padding: '0.65rem 0.5rem', textAlign: 'center', fontWeight: 'bold' }}>{it.totalQtd}</td>
-                                <td style={{ padding: '0.65rem 0.5rem', textAlign: 'center', color: '#3b82f6', fontWeight: 'bold' }}>{it.totalRetirado}</td>
-                                <td style={{ padding: '0.65rem 0.5rem', textAlign: 'center', color: 'var(--success)', fontWeight: 'bold' }}>{it.totalPago}</td>
-                                <td style={{ padding: '0.65rem 0.5rem', textAlign: 'center', color: emAberto > 0 ? 'var(--danger)' : 'var(--text-muted)', fontWeight: 'bold' }}>{emAberto}</td>
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '0.75rem', flexWrap: 'wrap' }}>
+                          <input
+                            type="text"
+                            placeholder="🔍 Filtrar item por ID ou nome..."
+                            value={extractSearchTerm}
+                            onChange={(e) => setExtractSearchTerm(e.target.value)}
+                            style={{
+                              width: '100%',
+                              maxWidth: '340px',
+                              padding: '0.45rem 0.75rem',
+                              borderRadius: '8px',
+                              border: '1px solid var(--border-color)',
+                              background: 'var(--bg-primary)',
+                              color: 'var(--text-primary)',
+                              fontSize: '0.84rem'
+                            }}
+                          />
+                          <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                            💡 Informe uma <strong>% de desconto</strong> em itens com saldo aberto para recalcular o valor unitário e o saldo do cliente (digite 0 para restaurar o valor original).
+                          </span>
+                        </div>
+                        <div style={{ overflowX: 'auto' }}>
+                          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '760px' }}>
+                            <thead>
+                              <tr style={{ borderBottom: '1px solid var(--border-color)', textAlign: 'left', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                                <th style={{ padding: '0.5rem' }}>Item</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'center' }}>Env.</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'center', color: '#3b82f6' }}>Ret.</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'center', color: 'var(--success)' }}>Pag.</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'center', color: 'var(--danger)' }}>Aberto</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'right' }}>Valor Unit.</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'right' }}>Total (Aberto)</th>
+                                <th style={{ padding: '0.5rem', textAlign: 'center', width: '190px' }}>Desconto (%)</th>
                               </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                            </thead>
+                            <tbody>
+                              {aggList
+                                .filter((it) => {
+                                  const q = extractSearchTerm.trim().toLowerCase();
+                                  if (!q) return true;
+                                  return (
+                                    String(it.indiceFt || '').toLowerCase().includes(q) ||
+                                    String(it.nomePeca || '').toLowerCase().includes(q)
+                                  );
+                                })
+                                .sort((a, b) => String(a.indiceFt || '').localeCompare(String(b.indiceFt || ''), undefined, { numeric: true }))
+                                .map(it => {
+                                  const emAberto = Math.max(0, it.totalQtd - it.totalPago - it.totalRetirado);
+                                  const currentUnit = emAberto > 0 ? parseN(it.openUnitPrice) : parseN(it.precoUnit);
+                                  const origUnit = emAberto > 0 ? parseN(it.openOriginalPrice) : parseN(it.precoUnit);
+                                  const activeDesc = emAberto > 0 ? parseN(it.openDiscountPct) : 0;
+                                  const currentTotal = emAberto > 0 ? parseN(it.openTotalValue) : 0;
+
+                                  const inputVal = extractDiscountEdits[it.indiceFt] !== undefined
+                                    ? extractDiscountEdits[it.indiceFt]
+                                    : (activeDesc > 0 ? String(activeDesc) : '');
+                                  const typedPct = inputVal !== '' ? parseN(inputVal) : null;
+                                  const hasValidPreview =
+                                    emAberto > 0 &&
+                                    extractDiscountEdits[it.indiceFt] !== undefined &&
+                                    inputVal !== '' &&
+                                    !isNaN(typedPct) &&
+                                    typedPct >= 0 &&
+                                    typedPct <= 100 &&
+                                    typedPct !== activeDesc;
+                                  const previewUnit = hasValidPreview ? Number((origUnit * (1 - typedPct / 100)).toFixed(2)) : currentUnit;
+                                  const previewTotal = hasValidPreview ? previewUnit * emAberto : currentTotal;
+                                  const isSavingThis = applyingDiscountFt === it.indiceFt;
+
+                                  return (
+                                    <tr key={it.indiceFt} style={{ borderBottom: '1px solid var(--border-color)' }}>
+                                      <td style={{ padding: '0.6rem 0.5rem' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                          <span className="badge-sm">{it.indiceFt}</span>
+                                          <span>{it.nomePeca}</span>
+                                          {activeDesc > 0 && (
+                                            <span
+                                              style={{
+                                                fontSize: '0.68rem',
+                                                fontWeight: 800,
+                                                padding: '1px 6px',
+                                                borderRadius: '999px',
+                                                background: 'rgba(16, 185, 129, 0.14)',
+                                                color: '#059669'
+                                              }}
+                                            >
+                                              -{activeDesc}% DESC
+                                            </span>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td style={{ padding: '0.6rem 0.4rem', textAlign: 'center', fontWeight: 'bold' }}>{it.totalQtd}</td>
+                                      <td style={{ padding: '0.6rem 0.4rem', textAlign: 'center', color: '#3b82f6', fontWeight: 'bold' }}>{it.totalRetirado}</td>
+                                      <td style={{ padding: '0.6rem 0.4rem', textAlign: 'center', color: 'var(--success)', fontWeight: 'bold' }}>{it.totalPago}</td>
+                                      <td style={{ padding: '0.6rem 0.4rem', textAlign: 'center', color: emAberto > 0 ? 'var(--danger)' : 'var(--text-muted)', fontWeight: 'bold' }}>{emAberto}</td>
+                                      <td style={{ padding: '0.6rem 0.5rem', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                        <div style={{ fontWeight: 700, color: hasValidPreview ? '#059669' : 'var(--text-primary)' }}>
+                                          R$ {fmt(previewUnit)}
+                                        </div>
+                                        {(activeDesc > 0 || (hasValidPreview && typedPct > 0)) && origUnit > previewUnit && (
+                                          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textDecoration: 'line-through' }}>
+                                            R$ {fmt(origUnit)}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td style={{ padding: '0.6rem 0.5rem', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800, color: emAberto > 0 ? (hasValidPreview ? '#059669' : 'var(--text-primary)') : 'var(--text-muted)' }}>
+                                        {emAberto > 0 ? `R$ ${fmt(previewTotal)}` : 'R$ 0,00'}
+                                      </td>
+                                      <td style={{ padding: '0.6rem 0.5rem', textAlign: 'center' }}>
+                                        {emAberto > 0 ? (
+                                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              max="100"
+                                              step="0.5"
+                                              placeholder="0%"
+                                              value={inputVal}
+                                              onChange={(e) =>
+                                                setExtractDiscountEdits(prev => ({
+                                                  ...prev,
+                                                  [it.indiceFt]: e.target.value
+                                                }))
+                                              }
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  handleApplyItemDiscount(it.indiceFt, it.nomePeca);
+                                                }
+                                              }}
+                                              style={{
+                                                width: '64px',
+                                                padding: '4px 6px',
+                                                borderRadius: '6px',
+                                                border: '1px solid var(--border-color)',
+                                                background: 'var(--bg-primary)',
+                                                color: 'var(--text-primary)',
+                                                textAlign: 'center',
+                                                fontSize: '0.8rem',
+                                                fontWeight: 700
+                                              }}
+                                              title="Digite a % de desconto sobre o valor original (0 remove o desconto)"
+                                            />
+                                            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 700 }}>%</span>
+                                            <button
+                                              type="button"
+                                              className="btn-primary btn-sm"
+                                              disabled={isSavingThis || extractDiscountEdits[it.indiceFt] === undefined || String(extractDiscountEdits[it.indiceFt]).trim() === ''}
+                                              onClick={() => handleApplyItemDiscount(it.indiceFt, it.nomePeca)}
+                                              style={{
+                                                padding: '4px 9px',
+                                                fontSize: '0.74rem',
+                                                opacity: (isSavingThis || extractDiscountEdits[it.indiceFt] === undefined || String(extractDiscountEdits[it.indiceFt]).trim() === '') ? 0.55 : 1
+                                              }}
+                                            >
+                                              {isSavingThis ? '...' : 'Aplicar'}
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Quitado</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
                     )}
                   </div>
                 )}
@@ -2534,7 +2824,7 @@ export default function Consignados() {
                                             background: it.estoqueAtual > 0 ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
                                             color: it.estoqueAtual > 0 ? '#059669' : '#dc2626'
                                           }}
-                                          title="Estoque físico atual (Galpão + Casa)"
+                                          title="Estoque físico atual"
                                         >
                                           Est: {it.estoqueAtual} un
                                         </span>

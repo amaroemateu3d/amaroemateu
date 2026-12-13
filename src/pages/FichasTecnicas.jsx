@@ -67,10 +67,18 @@ export default function FichasTecnicas() {
   const [selectInsumoIndex, setSelectInsumoIndex] = useState(null);
   const [newInsumo, setNewInsumo] = useState({ nome: '', valor: '' });
 
+  // Estados de CFTs Cadastradas (para listar e transformar em FT)
+  const [cfts, setCfts] = useState([]);
+  const [loadingCfts, setLoadingCfts] = useState(false);
+  const [showCftsModal, setShowCftsModal] = useState(false);
+  const [cftSearchTerm, setCftSearchTerm] = useState('');
+  const [convertingCftId, setConvertingCftId] = useState(null);
+
   useEffect(() => {
     fetchFichas();
     fetchInsumos();
     fetchFilamentos();
+    fetchCfts();
 
     const channelFts = supabase
       .channel('realtime-fichas')
@@ -131,6 +139,130 @@ export default function FichasTecnicas() {
       supabase.removeChannel(channelFilamentos);
     };
   }, []);
+
+  const fetchCfts = async () => {
+    setLoadingCfts(true);
+    try {
+      const { data, error } = await supabase
+        .from('orcamentos_rapidos')
+        .select('*')
+        .ilike('id', 'CFT-%')
+        .order('created_at', { ascending: false });
+      if (!error && Array.isArray(data)) {
+        const sorted = [...data].sort((a, b) =>
+          String(a.id || '').localeCompare(String(b.id || ''), undefined, { numeric: true })
+        );
+        setCfts(sorted);
+      }
+    } catch (e) {
+      console.error('[FichasTecnicas] Erro ao buscar CFTs:', e);
+    } finally {
+      setLoadingCfts(false);
+    }
+  };
+
+  const handleOpenCftsModal = () => {
+    setCftSearchTerm('');
+    setShowCftsModal(true);
+    fetchCfts();
+  };
+
+  const handleConvertCftToFt = (cft) => {
+    const empresaId = profile?.empresa_id;
+    if (!empresaId) {
+      return alert('Erro crítico: empresa do usuário não identificada. Faça login novamente.');
+    }
+
+    const limit = profile?.tenants?.limit_fts ?? 50;
+    if (savedFts.length >= limit) {
+      return alert(`⚠️ Limite Atingido: A sua empresa atingiu o limite de ${limit} Fichas Técnicas cadastradas para o seu plano.`);
+    }
+
+    const nextFtId = getNextFtId(savedFts);
+    const rawCftData = cft.data && typeof cft.data === 'object' ? { ...cft.data } : {};
+    delete rawCftData.convertedToFt;
+    delete rawCftData.convertedAt;
+
+    const cleanCftFields = Object.fromEntries(
+      Object.entries(rawCftData).filter(([_, v]) => v !== '' && v !== null && v !== undefined)
+    );
+
+    const draftFt = {
+      ...INITIAL_STATE,
+      ...cleanCftFields,
+      indiceFt: nextFtId,
+      nomePeca: rawCftData.nomePeca || cft.name || nextFtId,
+      origemCft: cft.id,
+      estoqueGalpao: 0,
+      estoqueCasa: 0
+    };
+    const res = getResultados(draftFt);
+    const ftData = {
+      ...draftFt,
+      _custoFinal: res?.custoFisicoUnit || 0
+    };
+
+    openConfirm(
+      'save',
+      `Transformar ${cft.id} em ${nextFtId}`,
+      [
+        { label: 'CFT de Origem', value: `${cft.id} — ${cft.name || rawCftData.nomePeca || '—'}` },
+        { label: 'Nova FT a Criar', value: nextFtId },
+        { label: 'Peso / Qtd', value: `${ftData.pesoGramas || 0}g (${ftData.quantidade || 1} un)` },
+        { label: 'Tempo de Impressão', value: ftData.tempoImpressao || '—' },
+        { label: 'Custo Unitário', value: `R$ ${(ftData._custoFinal || 0).toFixed(2)}` }
+      ],
+      async () => {
+        closeConfirm();
+        setConvertingCftId(cft.id);
+        try {
+          const { error: saveError } = await supabase
+            .from('fichas_tecnicas')
+            .upsert(
+              {
+                id: ftData.indiceFt,
+                name: ftData.nomePeca,
+                cost: ftData._custoFinal,
+                estoque: 0,
+                data: ftData,
+                empresa_id: empresaId
+              },
+              { onConflict: 'id,empresa_id' }
+            );
+
+          if (saveError) throw saveError;
+
+          // Marca a CFT original como convertida (mantendo o registro intacto para não quebrar históricos antigos)
+          const updatedCftData = {
+            ...(cft.data || {}),
+            convertedToFt: nextFtId,
+            convertedAt: new Date().toISOString()
+          };
+          await supabase
+            .from('orcamentos_rapidos')
+            .update({ data: updatedCftData })
+            .eq('id', cft.id);
+
+          const novaLista = [...savedFts, ftData];
+          setSavedFts(novaLista);
+          setCfts(prev =>
+            prev.map(item => (item.id === cft.id ? { ...item, data: updatedCftData } : item))
+          );
+
+          // Carrega a nova FT no formulário para revisão rápida (SKU, medidas, etc.)
+          setInputs({ ...INITIAL_STATE, ...ftData });
+          setActiveTab('single');
+          setShowCftsModal(false);
+          alert(`✅ ${cft.id} ("${ftData.nomePeca}") transformada em ${nextFtId} com sucesso!\n\nA nova FT já foi salva e aberta no formulário caso queira complementar SKU ou embalagem.`);
+        } catch (err) {
+          console.error('[FichasTecnicas] Erro ao converter CFT em FT:', err);
+          alert('Erro ao transformar CFT em FT: ' + (err?.message || String(err)));
+        } finally {
+          setConvertingCftId(null);
+        }
+      }
+    );
+  };
 
   const fetchFilamentos = async () => {
     try {
@@ -675,7 +807,21 @@ export default function FichasTecnicas() {
           <h1 className="page-title">Mestre de Fichas Técnicas (Produção Física)</h1>
           <p className="page-description">Gerencie as propriedades físicas das peças. Precificação e vendas são definidas no painel Multi-Canal.</p>
         </div>
-        <div className="header-actions" style={{ display: 'flex', gap: '10px' }}>
+        <div className="header-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleOpenCftsModal}
+            style={{
+              border: '1px solid #f59e0b',
+              color: '#d97706',
+              background: 'rgba(245, 158, 11, 0.1)',
+              fontWeight: 700
+            }}
+            title="Listar CFTs cadastradas e transformar em Ficha Técnica oficial (FT)"
+          >
+            📋 CFTs Cadastradas ({cfts.length})
+          </button>
           {activeTab === 'single' && (
             <>
               <button className="btn-secondary" onClick={handleClearForm} style={{ border: '1px solid var(--border-color)', color: 'var(--text-secondary)' }}>Limpar Formulário</button>
@@ -957,6 +1103,196 @@ export default function FichasTecnicas() {
               </table>
             </div>
             {isUpdatingFts && <p style={{ color: 'var(--accent-primary)', textAlign: 'center', marginTop: '1rem', fontWeight: 'bold' }}>Atualizando Fichas Técnicas em lote...</p>}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL CFTs CADASTRADAS (TRANSFORMAR CFT EM FT) */}
+      {showCftsModal && (
+        <div
+          className="modal-fullscreen"
+          style={{
+            backgroundColor: 'rgba(15, 23, 42, 0.45)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9990
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              width: '860px',
+              maxWidth: '95%',
+              maxHeight: '88vh',
+              display: 'flex',
+              flexDirection: 'column',
+              padding: '1.5rem',
+              background: 'var(--bg-surface)'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0 }}>📋 CFTs Cadastradas ({cfts.length})</h3>
+                <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                  Transforme qualquer CFT em uma Ficha Técnica oficial (próximo ID disponível: <strong>{getNextFtId(savedFts)}</strong>).
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setShowCftsModal(false)}
+                style={{ fontSize: '1.2rem', color: 'var(--text-secondary)' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ marginBottom: '1rem' }}>
+              <input
+                type="text"
+                placeholder="🔍 Buscar CFT por código (ex: CFT-06) ou nome da peça..."
+                value={cftSearchTerm}
+                onChange={(e) => setCftSearchTerm(e.target.value)}
+                style={{
+                  width: '100%',
+                  padding: '0.6rem 0.9rem',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--bg-primary)',
+                  color: 'var(--text-primary)',
+                  fontSize: '0.9rem'
+                }}
+              />
+            </div>
+
+            <div style={{ flex: 1, overflowY: 'auto', border: '1px solid var(--border-color)', borderRadius: '10px', background: 'var(--bg-primary)' }}>
+              {loadingCfts ? (
+                <p style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)', margin: 0 }}>
+                  Carregando CFTs cadastradas...
+                </p>
+              ) : cfts.length === 0 ? (
+                <p style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)', margin: 0 }}>
+                  Nenhuma CFT cadastrada encontrada.
+                </p>
+              ) : (
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--border-color)', background: 'var(--bg-secondary)', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      <th style={{ padding: '0.7rem 0.9rem', width: '95px' }}>Código</th>
+                      <th style={{ padding: '0.7rem 0.9rem' }}>Peça</th>
+                      <th style={{ padding: '0.7rem 0.7rem', textAlign: 'center' }}>Peso / Tempo</th>
+                      <th style={{ padding: '0.7rem 0.7rem', textAlign: 'right' }}>Custo Unit.</th>
+                      <th style={{ padding: '0.7rem 0.9rem', textAlign: 'right', width: '210px' }}>Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cfts
+                      .filter((cft) => {
+                        const q = cftSearchTerm.trim().toLowerCase();
+                        if (!q) return true;
+                        const nome = String(cft.data?.nomePeca || cft.name || '').toLowerCase();
+                        const idStr = String(cft.id || '').toLowerCase();
+                        return nome.includes(q) || idStr.includes(q);
+                      })
+                      .map((cft) => {
+                        const d = cft.data || {};
+                        const res = getResultados(d);
+                        const custoUnit = res?.custoFisicoUnit || 0;
+                        const convertedId = d.convertedToFt || null;
+                        const existingConvertedFt = convertedId ? savedFts.find(f => f.indiceFt === convertedId) : null;
+                        const isConverting = convertingCftId === cft.id;
+
+                        return (
+                          <tr key={cft.id} style={{ borderBottom: '1px solid var(--border-color)', background: 'var(--bg-surface)' }}>
+                            <td style={{ padding: '0.7rem 0.9rem', fontWeight: 800 }}>
+                              <span
+                                style={{
+                                  background: 'rgba(245, 158, 11, 0.14)',
+                                  color: '#d97706',
+                                  padding: '2px 7px',
+                                  borderRadius: '6px',
+                                  fontSize: '0.78rem'
+                                }}
+                              >
+                                {cft.id}
+                              </span>
+                            </td>
+                            <td style={{ padding: '0.7rem 0.9rem' }}>
+                              <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                {d.nomePeca || cft.name || 'Sem nome'}
+                              </div>
+                              {convertedId && (
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    marginTop: '3px',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 700,
+                                    color: '#059669',
+                                    background: 'rgba(16, 185, 129, 0.12)',
+                                    padding: '1px 7px',
+                                    borderRadius: '999px'
+                                  }}
+                                >
+                                  ✅ Já virou {convertedId}
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ padding: '0.7rem 0.7rem', textAlign: 'center', fontSize: '0.8rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                              {d.pesoGramas || 0}g • {d.tempoImpressao || '0:00'}
+                              {Number(d.quantidade || 1) > 1 ? ` (÷${d.quantidade})` : ''}
+                            </td>
+                            <td style={{ padding: '0.7rem 0.7rem', textAlign: 'right', fontWeight: 700, color: 'var(--success)', whiteSpace: 'nowrap' }}>
+                              R$ {custoUnit.toFixed(2)}
+                            </td>
+                            <td style={{ padding: '0.7rem 0.9rem', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                                {existingConvertedFt && (
+                                  <button
+                                    type="button"
+                                    className="btn-secondary"
+                                    onClick={() => {
+                                      const cleanFt = Object.fromEntries(
+                                        Object.entries(existingConvertedFt).filter(([_, v]) => v !== '' && v !== null && v !== undefined)
+                                      );
+                                      setInputs({ ...INITIAL_STATE, ...cleanFt });
+                                      setActiveTab('single');
+                                      setShowCftsModal(false);
+                                    }}
+                                    style={{
+                                      padding: '5px 9px',
+                                      fontSize: '0.76rem',
+                                      border: '1px solid var(--border-color)'
+                                    }}
+                                    title={`Abrir ${convertedId} no formulário`}
+                                  >
+                                    Abrir {convertedId}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn-primary"
+                                  disabled={isConverting}
+                                  onClick={() => handleConvertCftToFt(cft)}
+                                  style={{
+                                    padding: '5px 11px',
+                                    fontSize: '0.78rem',
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  {isConverting ? 'Convertendo...' : convertedId ? '🔄 Nova FT' : '🔄 Transformar em FT'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}
