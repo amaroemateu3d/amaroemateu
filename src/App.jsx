@@ -7,6 +7,7 @@ import FichasTecnicas from './pages/FichasTecnicas';
 import Orcamentos from './pages/Orcamentos';
 import Vendas from './pages/Vendas';
 import AdsIa from './pages/AdsIa';
+import MarketingIa from './pages/MarketingIa';
 import Saidas from './pages/Saidas';
 import Pedidos from './pages/Pedidos';
 import Consignados from './pages/Consignados';
@@ -66,6 +67,7 @@ function AppContent() {
           <Route path="estoque" element={<Estoque />} />
           <Route path="vendas" element={<Vendas />} />
           <Route path="ads-ia" element={<AdsIa />} />
+          <Route path="marketing-ia" element={<MarketingIa />} />
           <Route path="pedidos" element={<Pedidos />} />
           <Route path="consignados" element={<Consignados />} />
           <Route path="saidas" element={<Saidas />} />

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { publishToInstagram } from './instagram-publish.js';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 const ML_API_BASE = 'https://api.mercadolibre.com';
@@ -2244,6 +2245,76 @@ async function runAutopilotCycle({
 }
 
 // ============================================================================
+// PUBLICAÇÃO AUTOMÁTICA DE POSTS AGENDADOS DO INSTAGRAM (24/7 VIA CRON)
+// ============================================================================
+
+async function autoPublishScheduledInstagramPosts() {
+  const payload = await supaFetch('rpc/sync_get_due_marketing_posts', {
+    method: 'POST',
+    body: JSON.stringify({ p_empresa_id: DEFAULT_EMPRESA_ID })
+  });
+
+  const igAccountId = String(payload?.igAccountId || '').trim();
+  const igAccessToken = String(payload?.igAccessToken || '').trim();
+  const igAutoPublish = payload?.igAutoPublish !== false;
+  const duePosts = Array.isArray(payload?.posts) ? payload.posts : [];
+
+  if (!igAutoPublish) {
+    return { checked: true, published: 0, reason: 'auto_publish_disabled' };
+  }
+  if (!igAccountId || !igAccessToken) {
+    return { checked: true, published: 0, dueCount: duePosts.length, reason: 'instagram_not_connected' };
+  }
+  if (duePosts.length === 0) {
+    return { checked: true, published: 0, reason: 'no_due_posts' };
+  }
+
+  const results = [];
+  let publishedCount = 0;
+
+  for (const post of duePosts) {
+    try {
+      const fullCaption = [post.caption, post.hashtags].filter(Boolean).join('\n\n').trim();
+      const mediaUrls = Array.isArray(post.media_urls) ? post.media_urls : [];
+      const resPub = await publishToInstagram({
+        igAccountId,
+        igAccessToken,
+        postType: post.post_type || 'feed',
+        caption: fullCaption,
+        mediaUrls
+      });
+      await supaFetch('rpc/sync_mark_marketing_post_status', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_post_id: post.id,
+          p_status: 'published',
+          p_ig_media_id: resPub.igMediaId,
+          p_ig_permalink: resPub.igPermalink,
+          p_error: null
+        })
+      });
+      publishedCount += 1;
+      results.push({ id: post.id, ok: true, igMediaId: resPub.igMediaId });
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      await supaFetch('rpc/sync_mark_marketing_post_status', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_post_id: post.id,
+          p_status: 'failed',
+          p_ig_media_id: null,
+          p_ig_permalink: null,
+          p_error: errMsg
+        })
+      }).catch(() => {});
+      results.push({ id: post.id, ok: false, error: errMsg });
+    }
+  }
+
+  return { checked: true, dueCount: duePosts.length, published: publishedCount, results };
+}
+
+// ============================================================================
 // HANDLER PRINCIPAL
 // ============================================================================
 
@@ -2347,6 +2418,11 @@ export default async function handler(req, res) {
         channelDefaultsByCh
       });
       return res.status(200).json({ ok: true, mode, ...apRes });
+    }
+
+    if (mode === 'publish_instagram') {
+      const igRes = await autoPublishScheduledInstagramPosts();
+      return res.status(200).json({ ok: true, mode: 'publish_instagram', ...igRes });
     }
 
     // 1. Carrega FTs, Listings, Overrides (via RPC seguro), Channel Defaults e Pedidos já sincronizados do mês
@@ -2510,6 +2586,13 @@ export default async function handler(req, res) {
       });
     } catch (apErr) {
       summary.autopilot = { error: apErr?.message || String(apErr) };
+    }
+
+    // 4.6. Publica posts agendados do Instagram vencidos (se conta conectada e autoPublish ativo)
+    try {
+      summary.instagram = await autoPublishScheduledInstagramPosts();
+    } catch (igErr) {
+      summary.instagram = { error: igErr?.message || String(igErr) };
     }
 
     const overallStatus =

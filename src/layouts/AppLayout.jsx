@@ -3,7 +3,7 @@ import { Outlet, NavLink, Link } from 'react-router-dom';
 import {
   LayoutDashboard, Calculator,
   ShoppingCart, TrendingDown, ClipboardList, BarChart3,
-  Download, LogOut, Users, Package, Search, Wallet, Type, Bot
+  Download, LogOut, Users, Package, Search, Wallet, Type, Bot, Megaphone
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import './AppLayout.css';
@@ -114,6 +114,11 @@ export default function AppLayout() {
           <NavLink to="/ads-ia" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
             <Bot size={20} />
             <span>IA Ads &amp; Promoções</span>
+          </NavLink>
+
+          <NavLink to="/marketing-ia" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
+            <Megaphone size={20} style={{ color: '#ec4899' }} />
+            <span>Marketing &amp; Insta IA</span>
           </NavLink>
 
           <NavLink to="/pedidos" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
