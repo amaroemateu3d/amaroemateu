@@ -584,13 +584,23 @@ export default function Consignados() {
 
       const ftsData = ftsResp.status === 'fulfilled' && ftsResp.value.ok ? await ftsResp.value.json() : [];
       const cleanFts = ftsData
-        .map(r => r.data || r)
-        .filter(f => f && f.indiceFt)
-        .map(f => {
-          const ftRes = getResultados(f);
-          const realCost = parseN(f._custoFinal) > 0 ? parseN(f._custoFinal) : (ftRes?.custoFisicoUnit || 0);
-          return { ...f, _custoFinal: realCost };
-        });
+        .map(r => {
+          const d = r.data || r;
+          if (!d || !d.indiceFt) return null;
+          const vars = Array.isArray(d.variacoesEstoque) && d.variacoesEstoque.length > 0 ? d.variacoesEstoque : null;
+          let estAtual = 0;
+          if (vars) {
+            estAtual = vars.reduce((acc, v) => acc + Number(v.estoqueGalpao || 0) + Number(v.estoqueCasa || 0), 0);
+          } else if (d.estoqueGalpao !== undefined || d.estoqueCasa !== undefined) {
+            estAtual = Number(d.estoqueGalpao || 0) + Number(d.estoqueCasa || 0);
+          } else {
+            estAtual = Number(r.estoque ?? 0);
+          }
+          const ftRes = getResultados(d);
+          const realCost = parseN(d._custoFinal) > 0 ? parseN(d._custoFinal) : (ftRes?.custoFisicoUnit || 0);
+          return { ...d, _custoFinal: realCost, _estoqueAtual: Math.max(0, estAtual), _variacoesEstoque: vars };
+        })
+        .filter(Boolean);
       cleanFts.sort((a, b) => String(a.indiceFt).localeCompare(String(b.indiceFt), undefined, { numeric: true }));
       
       const orcsData = orcsResp.status === 'fulfilled' && orcsResp.value.ok ? await orcsResp.value.json() : [];
@@ -617,56 +627,136 @@ export default function Consignados() {
     }
   };
 
-  const updateFtStock = async (ftId, delta) => {
-    if (delta === 0) return;
-    if (String(ftId).startsWith('ORC-') || String(ftId).startsWith('CFT-')) return;
+  const updateFtStock = async (ftId, delta, variationId = null) => {
+    const numericDelta = Number(delta || 0);
+    if (numericDelta === 0) return { ok: true, skipped: true };
+    if (String(ftId).startsWith('ORC-') || String(ftId).startsWith('CFT-')) return { ok: true, skipped: true };
     try {
       const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
       const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-      const token = session?.access_token;
-      if (!token) { console.warn('updateFtStock [Consignados]: sem JWT, abortando'); return; }
-      
-      const getResp = await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${ftId}&select=estoque,data`, {
-        headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${token}` }
+      // Usa o JWT da sessão ou fallback para SUPA_KEY (o interceptor em supabaseClient.js injeta o JWT válido automaticamente)
+      const authToken = session?.access_token || SUPA_KEY;
+
+      const getResp = await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}&select=estoque,data`, {
+        headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}` }
       });
-      if (!getResp.ok) return;
+      if (!getResp.ok) {
+        console.warn(`updateFtStock [Consignados]: falha GET ${ftId} (${getResp.status})`);
+        return { ok: false, error: `HTTP ${getResp.status}` };
+      }
       const data = await getResp.json();
       const row = data[0];
-      if (!row) return;
-      const rawData = row.data || {};
-      const hasDual = rawData.estoqueGalpao !== undefined || rawData.estoqueCasa !== undefined;
-      let galpao = hasDual ? Number(rawData.estoqueGalpao || 0) : Number(row.estoque ?? 0);
-      let casa = hasDual ? Number(rawData.estoqueCasa || 0) : 0;
+      if (!row) return { ok: false, error: 'FT não encontrada' };
 
-      if (delta > 0) {
-        if (galpao >= delta) {
-          galpao -= delta;
-        } else if (galpao > 0) {
-          const rem = delta - galpao;
-          galpao = 0;
-          casa = Math.max(0, casa - rem);
+      const rawData = row.data || {};
+      const hasVars = Array.isArray(rawData.variacoesEstoque) && rawData.variacoesEstoque.length > 0;
+
+      let newStock = 0;
+      let newData = { ...rawData };
+
+      if (hasVars) {
+        // FT com variações de cor/modelo: abate/devolve diretamente em variacoesEstoque e recalcula os totais
+        const nextVars = rawData.variacoesEstoque.map(v => ({
+          ...v,
+          estoqueGalpao: Math.max(0, Number(v.estoqueGalpao || 0)),
+          estoqueCasa: Math.max(0, Number(v.estoqueCasa || 0))
+        }));
+
+        if (numericDelta > 0) {
+          let remaining = numericDelta;
+          // 1) Se uma variação específica foi selecionada, abate dela primeiro (Galpão -> Casa)
+          if (variationId) {
+            const targetVar = nextVars.find(v => String(v.id) === String(variationId));
+            if (targetVar) {
+              const fromG = Math.min(targetVar.estoqueGalpao, remaining);
+              targetVar.estoqueGalpao -= fromG;
+              remaining -= fromG;
+              if (remaining > 0) {
+                const fromC = Math.min(targetVar.estoqueCasa, remaining);
+                targetVar.estoqueCasa -= fromC;
+                remaining -= fromC;
+              }
+            }
+          }
+          // 2) Se ainda restar saldo a abater (sem variação escolhida ou variação zerou), abate das demais com saldo
+          if (remaining > 0) {
+            for (const v of nextVars) {
+              if (remaining <= 0) break;
+              const fromG = Math.min(v.estoqueGalpao, remaining);
+              v.estoqueGalpao -= fromG;
+              remaining -= fromG;
+            }
+          }
+          if (remaining > 0) {
+            for (const v of nextVars) {
+              if (remaining <= 0) break;
+              const fromC = Math.min(v.estoqueCasa, remaining);
+              v.estoqueCasa -= fromC;
+              remaining -= fromC;
+            }
+          }
         } else {
-          casa = Math.max(0, casa - delta);
+          // Devolução / retirada: soma de volta no Galpão da variação de origem (ou 1ª variação)
+          const returnQty = Math.abs(numericDelta);
+          const targetVar = (variationId && nextVars.find(v => String(v.id) === String(variationId))) || nextVars[0];
+          if (targetVar) {
+            targetVar.estoqueGalpao += returnQty;
+          }
         }
+
+        const sumGalpao = nextVars.reduce((acc, v) => acc + Number(v.estoqueGalpao || 0), 0);
+        const sumCasa = nextVars.reduce((acc, v) => acc + Number(v.estoqueCasa || 0), 0);
+        newStock = Math.max(0, sumGalpao + sumCasa);
+        newData = {
+          ...rawData,
+          variacoesEstoque: nextVars,
+          estoqueGalpao: sumGalpao,
+          estoqueCasa: sumCasa
+        };
       } else {
-        galpao -= delta; // delta negativo devolve pro galpão
+        const hasDual = rawData.estoqueGalpao !== undefined || rawData.estoqueCasa !== undefined;
+        let galpao = hasDual ? Number(rawData.estoqueGalpao || 0) : Number(row.estoque ?? 0);
+        let casa = hasDual ? Number(rawData.estoqueCasa || 0) : 0;
+
+        if (numericDelta > 0) {
+          if (galpao >= numericDelta) {
+            galpao -= numericDelta;
+          } else if (galpao > 0) {
+            const rem = numericDelta - galpao;
+            galpao = 0;
+            casa = Math.max(0, casa - rem);
+          } else {
+            casa = Math.max(0, casa - numericDelta);
+          }
+        } else {
+          galpao += Math.abs(numericDelta); // delta negativo devolve pro galpão
+        }
+
+        newStock = Math.max(0, galpao + casa);
+        newData = { ...rawData, estoqueGalpao: galpao, estoqueCasa: casa };
       }
 
-      const newStock = Math.max(0, galpao + casa);
-      const newData = { ...rawData, estoqueGalpao: galpao, estoqueCasa: casa };
-
-      await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${ftId}`, {
+      const patchResp = await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}`, {
         method: 'PATCH',
-        headers: { 
-          'apikey': SUPA_KEY, 
-          'Authorization': `Bearer ${token}`,
+        headers: {
+          'apikey': SUPA_KEY,
+          'Authorization': `Bearer ${authToken}`,
           'Content-Type': 'application/json',
           'Prefer': 'return=minimal'
         },
         body: JSON.stringify({ estoque: newStock, data: newData })
       });
+
+      if (!patchResp.ok) {
+        const errTxt = await patchResp.text().catch(() => '');
+        console.error(`updateFtStock [Consignados]: falha PATCH ${ftId} (${patchResp.status}):`, errTxt);
+        return { ok: false, error: `HTTP ${patchResp.status}` };
+      }
+
+      return { ok: true, newStock };
     } catch (e) {
-      console.error('Erro ao abater estoque:', e);
+      console.error('Erro ao atualizar estoque físico:', e);
+      return { ok: false, error: e?.message || String(e) };
     }
   };
 
@@ -722,7 +812,7 @@ export default function Consignados() {
           for (const it of (batch.items || [])) {
             const openQty = parseN(it.qtd) - parseN(it.qtdPago) - parseN(it.qtdRetirado);
             if (openQty > 0) {
-              await updateFtStock(it.indiceFt, -openQty); // Negativo devolve pro estoque
+              await updateFtStock(it.indiceFt, -openQty, it.variationId || null); // Negativo devolve pro estoque
             }
           }
         }
@@ -790,6 +880,18 @@ export default function Consignados() {
         precoUnit = (custo * globalM).toFixed(2);
         itemMarkup = globalM.toFixed(2);
       }
+      const varsList = Array.isArray(ft._variacoesEstoque) && ft._variacoesEstoque.length > 0 ? ft._variacoesEstoque : null;
+      let defaultVarId = null;
+      let defaultVarName = null;
+      if (varsList) {
+        const bestVar = [...varsList].sort(
+          (a, b) => (Number(b.estoqueGalpao || 0) + Number(b.estoqueCasa || 0)) - (Number(a.estoqueGalpao || 0) + Number(a.estoqueCasa || 0))
+        )[0];
+        if (bestVar) {
+          defaultVarId = bestVar.id;
+          defaultVarName = bestVar.nome;
+        }
+      }
       return {
         indiceFt: ft.indiceFt,
         nomePeca: ft.nomePeca,
@@ -799,7 +901,11 @@ export default function Consignados() {
         qtd: '',
         tempQtd: '',
         qtdPago: 0,
-        isOrcamento: ft.isOrcamento
+        isOrcamento: ft.isOrcamento,
+        estoqueAtual: ft._estoqueAtual ?? null,
+        variacoesEstoque: varsList,
+        variationId: defaultVarId,
+        variationName: defaultVarName
       };
     }));
     setSearchTerm('');
@@ -829,6 +935,10 @@ export default function Consignados() {
         if (m > 0 && custo > 0 && !next[idx].isOrcamento) {
           next[idx].precoUnit = (custo * m).toFixed(2);
         }
+      } else if (field === 'variationId') {
+        next[idx].variationId = value || null;
+        const matchedVar = (next[idx].variacoesEstoque || []).find(v => String(v.id) === String(value));
+        next[idx].variationName = matchedVar ? matchedVar.nome : null;
       } else {
         next[idx][field] = value;
       }
@@ -876,11 +986,24 @@ export default function Consignados() {
 
     setLoading(true);
     try {
-      const formattedItems = selectedItems.map(it => ({
-        ...it,
-        qtd: parseN(it.qtd),
-        precoUnit: parseN(it.precoUnit)
-      }));
+      const formattedItems = selectedItems.map(it => {
+        const cleanItem = {
+          indiceFt: it.indiceFt,
+          nomePeca: it.nomePeca,
+          custoBase: it.custoBase,
+          precoUnit: parseN(it.precoUnit),
+          itemMarkup: it.itemMarkup,
+          qtd: parseN(it.qtd),
+          qtdPago: 0,
+          qtdRetirado: 0,
+          isOrcamento: Boolean(it.isOrcamento)
+        };
+        if (it.variationId) {
+          cleanItem.variationId = it.variationId;
+          cleanItem.variationName = it.variationName || '';
+        }
+        return cleanItem;
+      });
 
       // Forçamos um T12:00:00 para manter a data escolhida corretamente no display sem pular de dia
       const batchDateStr = `${newBatchDate}T12:00:00Z`;
@@ -908,13 +1031,25 @@ export default function Consignados() {
 
       if (!resp.ok) throw new Error("Erro ao salvar remessa.");
 
+      let totalDeducted = 0;
+      const failedStockFts = [];
       for (const it of formattedItems) {
-        await updateFtStock(it.indiceFt, it.qtd); // Positivo abate do estoque
+        const stockRes = await updateFtStock(it.indiceFt, it.qtd, it.variationId || null); // Positivo abate do estoque
+        if (stockRes?.ok && !stockRes?.skipped) {
+          totalDeducted += parseN(it.qtd);
+        } else if (stockRes && !stockRes.ok) {
+          failedStockFts.push(it.indiceFt);
+        }
       }
 
       setShowNewBatchModal(false);
       fetchData();
       setSelectedAccount(prev => ({ ...prev, batches: updatedBatches }));
+      if (failedStockFts.length > 0) {
+        alert(`Remessa salva, mas houve erro ao abater estoque de: ${failedStockFts.join(', ')}. Verifique o Estoque manualmente.`);
+      } else if (totalDeducted > 0) {
+        alert(`Remessa salva com sucesso! ${totalDeducted} peça(s) abatida(s) automaticamente do estoque físico.`);
+      }
     } catch (e) {
       alert(e.message);
       setLoading(false);
@@ -955,9 +1090,12 @@ export default function Consignados() {
 
       if (!resp.ok) throw new Error("Erro ao excluir remessa.");
 
-      // Voltar pro estoque (negativo incrementa)
+      // Voltar pro estoque apenas o saldo ainda em aberto (não duplica itens já pagos ou retirados)
       for (const it of targetBatch.items) {
-        await updateFtStock(it.indiceFt, -parseN(it.qtd)); 
+        const openQty = Math.max(0, parseN(it.qtd) - parseN(it.qtdPago) - parseN(it.qtdRetirado));
+        if (openQty > 0) {
+          await updateFtStock(it.indiceFt, -openQty, it.variationId || null);
+        }
       }
 
       fetchData();
@@ -1225,7 +1363,7 @@ export default function Consignados() {
         const targetItem = targetBatch.items.find(i => i.indiceFt === withdrawIt.indiceFt);
         if (targetItem) {
           targetItem.qtdRetirado = parseN(targetItem.qtdRetirado) + qty;
-          await updateFtStock(withdrawIt.indiceFt, -qty);
+          await updateFtStock(withdrawIt.indiceFt, -qty, targetItem.variationId || null);
         }
       }
 
@@ -1333,12 +1471,11 @@ export default function Consignados() {
               const deduct = Math.min(remainingToWithdraw, openInBatch);
               targetItem.qtdRetirado = qRetirado + deduct;
               remainingToWithdraw -= deduct;
+              // Devolve ao estoque físico respeitando a variação original da remessa
+              await updateFtStock(ftId, -deduct, targetItem.variationId || null);
             }
           }
         }
-
-        // Devolver a quantidade total retirada ao estoque físico (negativo devolve)
-        await updateFtStock(ftId, -parseN(withdrawIt.withdrawQtd));
       }
 
       const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -1447,7 +1584,7 @@ export default function Consignados() {
         const delta = newQtd - it.originalQtd; // + → deduct stock, - → return to stock
         const targetItem = targetBatch.items.find(i => i.indiceFt === it.indiceFt);
         if (targetItem) targetItem.qtd = newQtd;
-        if (delta !== 0) await updateFtStock(it.indiceFt, delta);
+        if (delta !== 0) await updateFtStock(it.indiceFt, delta, targetItem?.variationId || it.variationId || null);
       }
 
       // ── Add new items + deduct stock ──
@@ -2152,7 +2289,34 @@ export default function Consignados() {
                               return (
                                 <tr key={it.indiceFt} style={{ borderBottom: '1px solid var(--border-color)', background: 'rgba(124, 58, 237, 0.03)' }}>
                                   <td style={{ padding: '0.5rem' }}><span className="badge-sm">{it.indiceFt}</span></td>
-                                  <td style={{ padding: '0.5rem', fontWeight: 'bold' }}>{it.nomePeca}</td>
+                                  <td style={{ padding: '0.5rem', fontWeight: 'bold' }}>
+                                    <div>{it.nomePeca}</div>
+                                    {Array.isArray(it.variacoesEstoque) && it.variacoesEstoque.length > 0 && (
+                                      <select
+                                        value={it.variationId || ''}
+                                        onChange={e => updateBatchItem(originalIdx, 'variationId', e.target.value)}
+                                        style={{
+                                          marginTop: '4px',
+                                          padding: '2px 6px',
+                                          fontSize: '0.75rem',
+                                          borderRadius: '5px',
+                                          border: '1px solid var(--border-color)',
+                                          background: 'var(--bg-primary)',
+                                          color: 'var(--text-primary)'
+                                        }}
+                                        title="Selecione a variação/cor que sairá do estoque físico"
+                                      >
+                                        {it.variacoesEstoque.map(v => {
+                                          const vEst = Number(v.estoqueGalpao || 0) + Number(v.estoqueCasa || 0);
+                                          return (
+                                            <option key={v.id} value={v.id}>
+                                              🎨 {v.nome} (Est: {vEst} un)
+                                            </option>
+                                          );
+                                        })}
+                                      </select>
+                                    )}
+                                  </td>
                                   <td style={{ padding: '0.5rem', color: 'var(--text-muted)' }}>R$ {fmt(it.custoBase)}</td>
                                   <td style={{ padding: '0.5rem', textAlign: 'center' }}>
                                     {!it.isOrcamento ? (
@@ -2357,7 +2521,51 @@ export default function Consignados() {
                               return (
                                 <tr key={it.indiceFt} style={{ borderBottom: '1px solid var(--border-color)' }}>
                                   <td style={{ padding: '0.5rem' }}><span className="badge-sm">{it.indiceFt}</span></td>
-                                  <td style={{ padding: '0.5rem' }}>{it.nomePeca}</td>
+                                  <td style={{ padding: '0.5rem' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                      <span>{it.nomePeca}</span>
+                                      {it.estoqueAtual !== null && it.estoqueAtual !== undefined && (
+                                        <span
+                                          style={{
+                                            fontSize: '0.7rem',
+                                            fontWeight: 700,
+                                            padding: '1px 6px',
+                                            borderRadius: '999px',
+                                            background: it.estoqueAtual > 0 ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                                            color: it.estoqueAtual > 0 ? '#059669' : '#dc2626'
+                                          }}
+                                          title="Estoque físico atual (Galpão + Casa)"
+                                        >
+                                          Est: {it.estoqueAtual} un
+                                        </span>
+                                      )}
+                                    </div>
+                                    {Array.isArray(it.variacoesEstoque) && it.variacoesEstoque.length > 0 && (
+                                      <select
+                                        value={it.variationId || ''}
+                                        onChange={e => updateBatchItem(originalIdx, 'variationId', e.target.value)}
+                                        style={{
+                                          marginTop: '4px',
+                                          padding: '2px 6px',
+                                          fontSize: '0.75rem',
+                                          borderRadius: '5px',
+                                          border: '1px solid var(--border-color)',
+                                          background: 'var(--bg-primary)',
+                                          color: 'var(--text-primary)'
+                                        }}
+                                        title="Selecione a variação/cor que sairá do estoque físico"
+                                      >
+                                        {it.variacoesEstoque.map(v => {
+                                          const vEst = Number(v.estoqueGalpao || 0) + Number(v.estoqueCasa || 0);
+                                          return (
+                                            <option key={v.id} value={v.id}>
+                                              🎨 {v.nome} (Est: {vEst} un)
+                                            </option>
+                                          );
+                                        })}
+                                      </select>
+                                    )}
+                                  </td>
                                   <td style={{ padding: '0.5rem', color: 'var(--text-muted)' }}>R$ {fmt(it.custoBase)}</td>
                                   <td style={{ padding: '0.5rem', textAlign: 'center' }}>
                                     {!it.isOrcamento ? (
