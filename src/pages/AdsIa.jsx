@@ -370,7 +370,7 @@ export default function AdsIa() {
     setLoading(true);
     try {
       const headers = getHeaders();
-      const [ftsResp, defResp, overResp, salesResp, mlStored, shopeeStored, ordersResp, syncLogResp] = await Promise.all([
+      const [ftsResp, defResp, overResp, salesResp, mlStored, shopeeStored, ordersResp, siteOrdersResp, syncLogResp] = await Promise.all([
         fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?select=*`, { headers }),
         fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?select=*`, { headers }),
         fetch(`${SUPA_URL}/rest/v1/ecommerce_overrides?select=*`, { headers }),
@@ -378,6 +378,7 @@ export default function AdsIa() {
         fetchStoredMlListings(profile?.empresa_id),
         fetchStoredShopeeListings(profile?.empresa_id),
         fetch(`${SUPA_URL}/rest/v1/marketplace_orders_synced?status=eq.paid&order=order_date.desc&limit=500`, { headers }),
+        fetch(`${SUPA_URL}/rest/v1/loja_pedidos?order=created_at.desc&limit=200`, { headers }),
         fetch(`${SUPA_URL}/rest/v1/marketplace_sync_logs?order=created_at.desc&limit=1`, { headers }),
       ]);
 
@@ -386,8 +387,53 @@ export default function AdsIa() {
       const overData = overResp.ok ? await overResp.json() : [];
       const salesData = salesResp.ok ? await salesResp.json() : [];
       const ordersData = ordersResp?.ok ? await ordersResp.json() : [];
+      const siteOrdersRaw = siteOrdersResp?.ok ? await siteOrdersResp.json() : [];
       const syncLogData = syncLogResp?.ok ? await syncLogResp.json() : [];
-      setDailySalesOrders(Array.isArray(ordersData) ? ordersData : []);
+
+      // Converte pedidos pagos do Site (loja_pedidos) para o mesmo formato de itens vendidos do painel unificado
+      const paidSiteStatuses = new Set(['pago', 'aprovado', 'preparando', 'enviado', 'entregue']);
+      const normalizedSiteItems = [];
+      (Array.isArray(siteOrdersRaw) ? siteOrdersRaw : []).forEach((ped) => {
+        const st = String(ped.status || '').toLowerCase();
+        const mpSt = String(ped.mp_status || '').toLowerCase();
+        if (!paidSiteStatuses.has(st) && mpSt !== 'approved') return;
+        const itens = Array.isArray(ped.itens) ? ped.itens : [];
+        const subtotal = Number(ped.subtotal || 0);
+        const descontoPix = Number(ped.desconto_pix || 0);
+        const discountFactor = subtotal > 0 && descontoPix > 0 ? Math.max(0.5, (subtotal - descontoPix) / subtotal) : 1;
+        const isoDate = ped.created_at || ped.updated_at || new Date().toISOString();
+        const brDate = new Date(new Date(isoDate).getTime() - 3 * 3600 * 1000);
+        const monthBr = !Number.isNaN(brDate.getTime()) ? brDate.toISOString().slice(0, 7) : currentMonth;
+        itens.forEach((it, idx) => {
+          const qty = Math.max(1, Number(it.qty || it.quantity || 1));
+          const rawUnit = Number(it.preco || it.unit_price || 0);
+          const effectiveUnit = Number((rawUnit * discountFactor).toFixed(2));
+          normalizedSiteItems.push({
+            id: `site_${ped.id}_${idx}`,
+            platform: 'site',
+            order_id: `SITE-${ped.numero_pedido || String(ped.id || '').slice(0, 8)}`,
+            order_item_key: `${it.ft_id || 'item'}__${idx}`,
+            ft_id: it.ft_id || '',
+            sku: it.sku || it.ft_id || '',
+            title: it.titulo || it.ft_id || 'Produto Site',
+            variation_name: it.variacaoNome || '',
+            quantity: qty,
+            unit_price: effectiveUnit,
+            status: 'paid',
+            order_date: isoDate,
+            synced_at: isoDate,
+            month: monthBr,
+            payment_method: ped.metodo_pagamento || '',
+          });
+        });
+      });
+
+      const mergedDailyOrders = [
+        ...(Array.isArray(ordersData) ? ordersData : []),
+        ...normalizedSiteItems,
+      ].sort((a, b) => new Date(b.order_date || b.synced_at || 0).getTime() - new Date(a.order_date || a.synced_at || 0).getTime());
+
+      setDailySalesOrders(mergedDailyOrders);
       if (Array.isArray(syncLogData) && syncLogData.length > 0) setLastHourlySyncLog(syncLogData[0]);
 
       const cleanFts = ftsData
@@ -2032,10 +2078,19 @@ export default function AdsIa() {
       if (q <= 0 || p <= 0) {
         return { profit: 0, prodCost: 0, packShipCost: 0, mktFeeCost: 0, taxCost: 0 };
       }
-      const chId = r.platform === 'shopee' ? 'shopee' : 'ml';
+      const chId =
+        r.platform === 'shopee'
+          ? 'shopee'
+          : r.platform === 'site'
+          ? 'site'
+          : r.platform === 'tiktok'
+          ? 'tiktok'
+          : 'ml';
       const baseFt = ftMap.get(r.ft_id);
       if (!baseFt) {
-        const mktFee = rev * (chId === 'shopee' ? 0.20 : 0.165) + q * (chId === 'shopee' ? 4 : 6);
+        const feePerc = chId === 'site' ? 0.0594 : chId === 'tiktok' ? 0.12 : chId === 'shopee' ? 0.20 : 0.165;
+        const feeFix = chId === 'site' ? 0 : chId === 'tiktok' ? 4 : chId === 'shopee' ? 4 : 6;
+        const mktFee = rev * feePerc + q * feeFix;
         const prod = rev * 0.25;
         const pack = q * 1.5;
         const profit = Math.max(0, rev - mktFee - prod - pack);
@@ -2060,7 +2115,7 @@ export default function AdsIa() {
     });
 
     const calcBucket = (rows) => {
-      let units = 0, rev = 0, profit = 0, mlUnits = 0, shpUnits = 0;
+      let units = 0, rev = 0, profit = 0, mlUnits = 0, shpUnits = 0, siteUnits = 0, tiktokUnits = 0;
       let prodCost = 0, packShipCost = 0, mktFeeCost = 0, taxCost = 0;
       rows.forEach((r) => {
         const q = Number(r.quantity || 0);
@@ -2075,9 +2130,11 @@ export default function AdsIa() {
         taxCost += bd.taxCost;
         if (r.platform === 'ml') mlUnits += q;
         if (r.platform === 'shopee') shpUnits += q;
+        if (r.platform === 'site') siteUnits += q;
+        if (r.platform === 'tiktok') tiktokUnits += q;
       });
       const marginPerc = rev > 0 ? (profit / rev) * 100 : 0;
-      return { units, rev, profit, marginPerc, mlUnits, shpUnits, prodCost, packShipCost, mktFeeCost, taxCost };
+      return { units, rev, profit, marginPerc, mlUnits, shpUnits, siteUnits, tiktokUnits, prodCost, packShipCost, mktFeeCost, taxCost };
     };
 
     const withDate = filtered.map((o) => {
@@ -2115,13 +2172,15 @@ export default function AdsIa() {
       .filter((o) => (o.month || o.dateKey.slice(0, 7)) === currentMonth)
       .forEach((o) => {
         const k = o.ft_id || o.title || 'SEM_FT';
-        const prev = byProd.get(k) || { ftId: o.ft_id || '—', nome: o.ftNome, units: 0, mlUnits: 0, shpUnits: 0, rev: 0, profit: 0 };
+        const prev = byProd.get(k) || { ftId: o.ft_id || '—', nome: o.ftNome, units: 0, mlUnits: 0, shpUnits: 0, siteUnits: 0, tiktokUnits: 0, rev: 0, profit: 0 };
         const q = Number(o.quantity || 0);
         prev.units += q;
         prev.rev += q * Number(o.unit_price || 0);
         prev.profit += Number(o.orderProfit || 0);
         if (o.platform === 'ml') prev.mlUnits += q;
         if (o.platform === 'shopee') prev.shpUnits += q;
+        if (o.platform === 'site') prev.siteUnits += q;
+        if (o.platform === 'tiktok') prev.tiktokUnits += q;
         byProd.set(k, prev);
       });
     const topProducts = Array.from(byProd.values()).sort((a, b) => b.units - a.units || b.rev - a.rev).slice(0, 8);
@@ -2478,11 +2537,13 @@ export default function AdsIa() {
               </button>
             </div>
 
-            <div style={{ display: 'flex', gap: '6px' }}>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               {[
-                { id: 'all', label: '🌐 Todos (ML + Shopee)' },
-                { id: 'ml', label: '📦 Só Mercado Livre' },
-                { id: 'shopee', label: '🛍️ Só Shopee' },
+                { id: 'all', label: '🌐 Todos' },
+                { id: 'ml', label: '📦 ML' },
+                { id: 'shopee', label: '🛍️ Shopee' },
+                { id: 'site', label: '🌐 Site' },
+                { id: 'tiktok', label: '🎵 TikTok' },
               ].map((ch) => (
                 <button
                   key={ch.id}
@@ -2540,8 +2601,11 @@ export default function AdsIa() {
                     {card.stats.marginPerc.toFixed(1)}%
                   </span>
                 </div>
-                <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                  📦 ML: <strong>{card.stats.mlUnits}</strong> un • 🛍️ Shopee: <strong>{card.stats.shpUnits}</strong> un
+                <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '4px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                  <span>📦 ML: <strong>{card.stats.mlUnits}</strong></span>
+                  <span>• 🛍️ SHP: <strong>{card.stats.shpUnits}</strong></span>
+                  <span>• 🌐 Site: <strong>{card.stats.siteUnits}</strong></span>
+                  {card.stats.tiktokUnits > 0 && <span>• 🎵 TikTok: <strong>{card.stats.tiktokUnits}</strong></span>}
                 </div>
               </div>
             ))}
@@ -2556,14 +2620,22 @@ export default function AdsIa() {
                   <strong style={{ fontSize: '0.84rem', display: 'block' }}>📊 Evolução Diária (Últimos 14 Dias)</strong>
                   <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>Unidades vendidas por canal e dia</span>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.72rem', fontWeight: 700 }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#6366F1' }}>
-                    <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'linear-gradient(135deg, #60A5FA, #6366F1)', display: 'inline-block' }} />
-                    Mercado Livre
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.72rem', fontWeight: 700, flexWrap: 'wrap' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#3B82F6' }}>
+                    <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'linear-gradient(135deg, #60A5FA, #3B82F6)', display: 'inline-block' }} />
+                    ML
                   </span>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#7C3AED' }}>
                     <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'linear-gradient(135deg, #A78BFA, #7C3AED)', display: 'inline-block' }} />
                     Shopee
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#059669' }}>
+                    <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'linear-gradient(135deg, #34D399, #059669)', display: 'inline-block' }} />
+                    Site
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: '#DB2777' }}>
+                    <span style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'linear-gradient(135deg, #F472B6, #DB2777)', display: 'inline-block' }} />
+                    TikTok
                   </span>
                 </div>
               </div>
@@ -2588,12 +2660,14 @@ export default function AdsIa() {
                   {dailySalesIntel.chartDays.map((d) => {
                     const totalH = Math.round((d.units / dailySalesIntel.maxChartUnits) * 92);
                     const mlH = d.units > 0 ? Math.round((d.mlUnits / d.units) * totalH) : 0;
-                    const shpH = Math.max(0, totalH - mlH);
+                    const shpH = d.units > 0 ? Math.round((d.shpUnits / d.units) * totalH) : 0;
+                    const siteH = d.units > 0 ? Math.round((d.siteUnits / d.units) * totalH) : 0;
+                    const tiktokH = d.units > 0 ? Math.round((d.tiktokUnits / d.units) * totalH) : 0;
                     return (
                       <div
                         key={d.dateKey}
                         style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '5px' }}
-                        title={`${d.label}: ${d.units} un (${formatBRL(d.rev)} | Lucro: ${formatBRL(d.profit)}) — ML: ${d.mlUnits} | Shopee: ${d.shpUnits}`}
+                        title={`${d.label}: ${d.units} un (${formatBRL(d.rev)} | Lucro: ${formatBRL(d.profit)}) — ML: ${d.mlUnits} | Shopee: ${d.shpUnits} | Site: ${d.siteUnits} | TikTok: ${d.tiktokUnits}`}
                       >
                         <span
                           style={{
@@ -2624,6 +2698,28 @@ export default function AdsIa() {
                             gap: '2px',
                           }}
                         >
+                          {tiktokH > 0 && (
+                            <div
+                              style={{
+                                height: `${Math.max(6, tiktokH)}px`,
+                                borderRadius: '999px',
+                                background: 'linear-gradient(180deg, #F472B6 0%, #DB2777 100%)',
+                                boxShadow: '0 2px 6px rgba(219, 39, 119, 0.25)',
+                                transition: 'height 0.3s ease',
+                              }}
+                            />
+                          )}
+                          {siteH > 0 && (
+                            <div
+                              style={{
+                                height: `${Math.max(6, siteH)}px`,
+                                borderRadius: '999px',
+                                background: 'linear-gradient(180deg, #34D399 0%, #059669 100%)',
+                                boxShadow: '0 2px 6px rgba(5, 150, 105, 0.25)',
+                                transition: 'height 0.3s ease',
+                              }}
+                            />
+                          )}
                           {shpH > 0 && (
                             <div
                               style={{
@@ -2678,7 +2774,7 @@ export default function AdsIa() {
               const c3 = c2 + pctPack;
 
               const slices = [
-                { label: 'Taxas & Comissões (ML/Shopee)', val: mktFee, pct: pctMkt, color: '#8B5CF6' },
+                { label: 'Taxas & Comissões (Canais)', val: mktFee, pct: pctMkt, color: '#8B5CF6' },
                 { label: 'Custo Produção 3D (Filamento/Luz)', val: prod, pct: pctProd, color: '#3B82F6' },
                 { label: 'Embalagem, Envio & Extras', val: pack, pct: pctPack, color: '#38BDF8' },
                 { label: 'Lucro Líquido Real', val: profit, pct: pctProfit, color: '#10B981' },
@@ -2809,8 +2905,16 @@ export default function AdsIa() {
                         </span>
                       </div>
                       <div style={{ whiteSpace: 'nowrap', fontWeight: 700 }}>
-                        {tp.units} un <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>({tp.mlUnits} ML / {tp.shpUnits} SHP)</span> •{' '}
-                        <span style={{ color: 'var(--text-primary)' }}>{formatBRL(tp.rev)}</span> •{' '}
+                        {tp.units} un{' '}
+                        <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
+                          ({[
+                            tp.mlUnits > 0 ? `${tp.mlUnits} ML` : null,
+                            tp.shpUnits > 0 ? `${tp.shpUnits} SHP` : null,
+                            tp.siteUnits > 0 ? `${tp.siteUnits} Site` : null,
+                            tp.tiktokUnits > 0 ? `${tp.tiktokUnits} TikTok` : null,
+                          ].filter(Boolean).join(' / ') || '0'})
+                        </span>{' '}
+                        • <span style={{ color: 'var(--text-primary)' }}>{formatBRL(tp.rev)}</span> •{' '}
                         <span style={{ color: '#059669' }}>Lucro: {formatBRL(tp.profit)}</span>
                       </div>
                     </div>
@@ -2846,7 +2950,11 @@ export default function AdsIa() {
               </div>
             </div>
             {dailySalesIntel.dailyGroups.length === 0 ? (
-              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Nenhuma venda sincronizada ainda.</div>
+              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                {salesChannelFilter === 'tiktok'
+                  ? '🎵 Nenhuma venda do TikTok Shop sincronizada ainda (aguardando conexão da API do TikTok Shop).'
+                  : 'Nenhuma venda sincronizada ainda.'}
+              </div>
             ) : (
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
@@ -2882,7 +2990,12 @@ export default function AdsIa() {
                                 💰 Lucro do Dia: <strong>{formatBRL(dg.profit)}</strong> ({dg.marginPerc.toFixed(1)}%)
                               </span>{' '}
                               <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
-                                (📦 {dg.mlUnits} ML | 🛍️ {dg.shpUnits} Shopee)
+                                ({[
+                                  dg.mlUnits > 0 ? `📦 ${dg.mlUnits} ML` : null,
+                                  dg.shpUnits > 0 ? `🛍️ ${dg.shpUnits} Shopee` : null,
+                                  dg.siteUnits > 0 ? `🌐 ${dg.siteUnits} Site` : null,
+                                  dg.tiktokUnits > 0 ? `🎵 ${dg.tiktokUnits} TikTok` : null,
+                                ].filter(Boolean).join(' | ')})
                               </span>
                             </span>
                           </div>
@@ -2914,11 +3027,31 @@ export default function AdsIa() {
                                   borderRadius: '6px',
                                   fontSize: '0.72rem',
                                   fontWeight: 800,
-                                  background: it.platform === 'shopee' ? 'rgba(139, 92, 246, 0.14)' : 'rgba(59, 130, 246, 0.14)',
-                                  color: it.platform === 'shopee' ? '#6D28D9' : '#1D4ED8',
+                                  background:
+                                    it.platform === 'shopee'
+                                      ? 'rgba(139, 92, 246, 0.14)'
+                                      : it.platform === 'site'
+                                      ? 'rgba(16, 185, 129, 0.15)'
+                                      : it.platform === 'tiktok'
+                                      ? 'rgba(219, 39, 119, 0.14)'
+                                      : 'rgba(59, 130, 246, 0.14)',
+                                  color:
+                                    it.platform === 'shopee'
+                                      ? '#6D28D9'
+                                      : it.platform === 'site'
+                                      ? '#047857'
+                                      : it.platform === 'tiktok'
+                                      ? '#BE185D'
+                                      : '#1D4ED8',
                                 }}
                               >
-                                {it.platform === 'shopee' ? '🛍️ Shopee' : '📦 Mercado Livre'}
+                                {it.platform === 'shopee'
+                                  ? '🛍️ Shopee'
+                                  : it.platform === 'site'
+                                  ? '🌐 Site Oficial'
+                                  : it.platform === 'tiktok'
+                                  ? '🎵 TikTok Shop'
+                                  : '📦 Mercado Livre'}
                               </span>
                             </td>
                             <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
