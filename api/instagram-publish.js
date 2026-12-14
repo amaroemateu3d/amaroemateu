@@ -349,6 +349,143 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
       }
     }
 
+    if (action === 'generate_ai_image') {
+      const {
+        product = {},
+        imageUrl = '',
+        aspect = '4:5', // '4:5' | '1:1' | '9:16'
+        slideRole = 'capa', // 'capa' | 'detalhe' | 'story'
+        headline = '',
+        subline = '',
+        showPrice = false,
+        customPrompt = '',
+        geminiApiKey = '',
+      } = body;
+
+      const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Para gerar imagens de estúdio com IA (Nano Banana / Gemini), cole sua Chave Gemini API na aba "🎯 Tráfego Pago, Feed XML & Pixels" e clique em Salvar.',
+        });
+      }
+
+      const targetImgUrl = String(imageUrl || product?.fotos?.[0] || '').trim();
+      if (!targetImgUrl) {
+        return res.status(400).json({ ok: false, error: 'Este produto não possui foto cadastrada para servir de referência à IA.' });
+      }
+
+      // Baixa a foto real do produto para enviar como referência multimodal (inlineData)
+      let base64Img = '';
+      let imgMime = 'image/jpeg';
+      try {
+        const imgResp = await fetch(targetImgUrl);
+        if (!imgResp.ok) throw new Error(`HTTP ${imgResp.status}`);
+        imgMime = (imgResp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+        const buf = Buffer.from(await imgResp.arrayBuffer());
+        base64Img = buf.toString('base64');
+      } catch (e) {
+        return res.status(400).json({ ok: false, error: `Não foi possível ler a foto original do produto: ${e.message}` });
+      }
+
+      const nome = product.titulo || product.nome || 'Peça em Impressão 3D';
+      const preco = Number(product.preco || 0);
+      const pixFmt = preco > 0 ? `R$ ${(preco * 0.95).toFixed(2).replace('.', ',')}` : '';
+      const displayHeadline = String(headline || nome).trim().slice(0, 55);
+      const displaySub = String(subline || 'Produção própria em impressão 3D • aem3d.com.br').trim().slice(0, 80);
+
+      const roleInstructions =
+        slideRole === 'detalhe'
+          ? 'Mostre o produto em um ângulo aconchegante de lifestyle/ambiente real (ex: sobre mesa de madeira clara, estante decorada ou superfície elegante com iluminação natural suave e fundo levemente desfocado). Adicione um texto editorial limpo e elegante destacando a qualidade e o acabamento, levando o cliente a conhecer em "aem3d.com.br".'
+          : slideRole === 'story'
+            ? 'Crie uma arte vertical 9:16 de Instagram Story cheia de estilo, com o produto inteiro em destaque no centro preenchendo bem o quadro em um cenário realista e luminoso, com tipografia moderna no topo/base e espaço limpo no rodapé para o sticker de link do site "aem3d.com.br".'
+            : 'Crie uma arte de capa de post de Instagram (formato 4:5 vertical preenchendo 100% da imagem, SEM bordas brancas e SEM colocar a foto dentro de um quadradinho). Coloque o produto INTEIRO (sem cortar nenhuma parte!) em um cenário fotográfico realista, aconchegante e sofisticado que combine com a peça (iluminação de estúdio suave, profundidade de campo elegante).';
+
+      const priceRule =
+        showPrice && pixFmt
+          ? `Inclua um selo discreto e elegante com o valor "${pixFmt} no Pix (5% OFF)".`
+          : 'NÃO coloque nenhum preço nem valor em R$ na imagem — foco 100% em desejo, beleza da peça e curiosidade para visitar o site aem3d.com.br.';
+
+      const promptText = `Você é um diretor de arte sênior de Instagram para a marca brasileira de impressão 3D "A&M 3D" (@aem3d_ | aem3d.com.br).
+
+Use a foto anexa do produto REAL "${nome}" como referência fiel:
+- PRESERVE exatamente o formato, as cores, a textura e os detalhes do produto real da foto. NÃO corte nenhuma parte do produto (mostre a peça inteira!).
+- A imagem final deve preencher 100% da tela (full-bleed), com estética editorial moderna de alta conversão no Instagram (NUNCA coloque a foto dentro de um quadrado/moldura separada).
+- ${roleInstructions}
+- Inclua tipografia limpa, bem legível, moderna e sem erros de português com:
+  • Título principal: "${displayHeadline}"
+  • Subtítulo/CTA discreto: "${displaySub}"
+  • Rodapé sutil: "aem3d.com.br • @aem3d_"
+- ${priceRule}
+- Proporção desejada: ${aspect}.
+${customPrompt ? `- Ajuste específico solicitado pelo lojista: ${customPrompt}` : ''}`;
+
+      const modelCandidates = [
+        'gemini-2.5-flash-image',
+        'gemini-2.0-flash-exp-image-generation',
+      ];
+
+      let generatedBase64 = null;
+      let generatedMime = 'image/png';
+      let lastErrMsg = '';
+      let usedModel = '';
+
+      for (const modelName of modelCandidates) {
+        try {
+          const gemResp = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      { inlineData: { mimeType: imgMime, data: base64Img } },
+                      { text: promptText },
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  responseModalities: ['TEXT', 'IMAGE'],
+                },
+              }),
+            }
+          );
+          const gemJson = await gemResp.json().catch(() => ({}));
+          if (!gemResp.ok) {
+            lastErrMsg = gemJson?.error?.message || `HTTP ${gemResp.status} (${modelName})`;
+            continue;
+          }
+          const parts = gemJson?.candidates?.[0]?.content?.parts || [];
+          const imgPart = parts.find((p) => p?.inlineData?.data);
+          if (imgPart?.inlineData?.data) {
+            generatedBase64 = imgPart.inlineData.data;
+            generatedMime = imgPart.inlineData.mimeType || 'image/png';
+            usedModel = modelName;
+            break;
+          }
+          lastErrMsg = `Modelo ${modelName} não retornou imagem.`;
+        } catch (err) {
+          lastErrMsg = err?.message || String(err);
+        }
+      }
+
+      if (!generatedBase64) {
+        return res.status(500).json({
+          ok: false,
+          error: `Não foi possível gerar imagem com IA: ${lastErrMsg || 'tente novamente em alguns instantes.'}`,
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        model: usedModel,
+        mimeType: generatedMime,
+        dataUrl: `data:${generatedMime};base64,${generatedBase64}`,
+      });
+    }
+
     if (action === 'publish_now') {
       const { postId, igAccountId, igAccessToken, postType, caption, hashtags, mediaUrls } = body;
       const fullCaption = [caption, hashtags].filter(Boolean).join('\n\n').trim();

@@ -10,6 +10,7 @@ import { getResultados } from '../utils/financeCalculators';
 import {
   CREATIVE_THEMES,
   generateCarouselSlides,
+  generateBrandClosingSlide,
   generateSingleArt,
   generateReelsVideo,
 } from '../services/marketingMediaGenerator';
@@ -99,7 +100,9 @@ export default function MarketingIa() {
   const [scene1Sub, setScene1Sub] = useState('Design exclusivo em impressão 3D • A&M 3D');
   const [scene2Text, setScene2Text] = useState('Peça produzida camada por camada com acabamento fino para destacar o seu ambiente.');
   const [scene3Text, setScene3Text] = useState('Conheça esse e outros modelos no nosso site!');
+  const [showManualTextAdjust, setShowManualTextAdjust] = useState(false);
   const [generatingCarousel, setGeneratingCarousel] = useState(false);
+  const [generatingAiArt, setGeneratingAiArt] = useState(false);
   const [carouselSlides, setCarouselSlides] = useState([]); // [{ index, label, filename, dataUrl, blob }]
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [generatingVideo, setGeneratingVideo] = useState(false);
@@ -373,7 +376,100 @@ export default function MarketingIa() {
     }
   };
 
-  // Gerador de Carrossel (3 imagens 1080x1080: Capa + Detalhes/Texto + Logo/Site)
+  const dataUrlToBlob = async (dataUrl) => {
+    const res = await fetch(dataUrl);
+    return await res.blob();
+  };
+
+  // Gerador de Carrossel REAL com IA (Nano Banana / Gemini Image) a partir das fotos reais do produto!
+  const handleGenerateAiCarousel = async () => {
+    if (!selectedProduct) return alert('Selecione um produto primeiro.');
+    if (!mktConfig.geminiApiKey) {
+      const goCfg = window.confirm(
+        'Para criar imagens de estúdio em tela cheia com IA (Nano Banana / Gemini), cole sua Chave Gemini API na aba "🎯 Tráfego Pago, Feed XML & Pixels".\n\nDeseja ir para lá agora? (Você também pode usar o botão "Carrossel Rápido Grátis" sem chave!)'
+      );
+      if (goCfg) setActiveTab('traffic');
+      return;
+    }
+
+    const photos = getStudioPhotos();
+    if (photos.length === 0) {
+      return alert('Este produto não tem foto cadastrada para servir de referência à IA.');
+    }
+
+    setGeneratingAiArt(true);
+    try {
+      const callAiImage = async (slideRole, imageUrl, headlineText, subText) => {
+        const resp = await fetch('/api/instagram-publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'generate_ai_image',
+            product: selectedProduct,
+            imageUrl,
+            aspect: '4:5',
+            slideRole,
+            headline: headlineText,
+            subline: subText,
+            showPrice: showPriceInMedia,
+            customPrompt: customInstructions,
+            geminiApiKey: mktConfig.geminiApiKey,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok || !data.dataUrl) {
+          throw new Error(data.error || 'A IA não retornou a imagem.');
+        }
+        return data;
+      };
+
+      // Gera Slide 1 (Capa IA) + Slide 2 (Ambiente/Detalhe IA) + Slide 3 (Logo oficial A&M 3D + Site)
+      const [ai1, ai2, slide3] = await Promise.all([
+        callAiImage('capa', photos[0], draft.story_headline || selectedProduct.titulo, scene1Sub),
+        callAiImage('detalhe', photos[1] || photos[0], selectedProduct.titulo, scene2Text),
+        generateBrandClosingSlide({
+          product: selectedProduct,
+          scene3Text,
+          logoUrl: '/logo.png',
+          themeKey: creativeTheme,
+          igUsername: mktConfig.igUsername || 'aem3d_',
+          width: 1080,
+          height: 1350,
+        }),
+      ]);
+
+      const [blob1, blob2] = await Promise.all([
+        dataUrlToBlob(ai1.dataUrl),
+        dataUrlToBlob(ai2.dataUrl),
+      ]);
+
+      setCarouselSlides([
+        {
+          index: 1,
+          label: 'Slide 1 — Arte IA (Capa)',
+          filename: `AM3D_${selectedProduct.ft_id}_IA_1_capa.png`,
+          dataUrl: ai1.dataUrl,
+          blob: blob1,
+          isAi: true,
+        },
+        {
+          index: 2,
+          label: 'Slide 2 — Arte IA (Ambiente)',
+          filename: `AM3D_${selectedProduct.ft_id}_IA_2_ambiente.png`,
+          dataUrl: ai2.dataUrl,
+          blob: blob2,
+          isAi: true,
+        },
+        slide3,
+      ]);
+    } catch (err) {
+      alert('Erro ao gerar artes com IA: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingAiArt(false);
+    }
+  };
+
+  // Gerador de Carrossel Rápido Gratuito (3 imagens 1080x1350 Full-Bleed 4:5 sem quadradinho)
   const handleGenerateCarousel = async () => {
     if (!selectedProduct) return alert('Selecione um produto para gerar o carrossel.');
     setGeneratingCarousel(true);
@@ -447,6 +543,10 @@ export default function MarketingIa() {
       setGeneratedVideo(null);
     }
     try {
+      // Se o usuário acabou de gerar artes com IA, usa elas automaticamente no Vídeo Reels!
+      const aiGeneratedUrls = carouselSlides.filter((s) => s.isAi && s.dataUrl).map((s) => s.dataUrl);
+      const videoPhotos = aiGeneratedUrls.length > 0 ? aiGeneratedUrls : getStudioPhotos();
+
       const res = await generateReelsVideo({
         product: selectedProduct,
         headline: draft.story_headline || selectedProduct.titulo,
@@ -455,7 +555,7 @@ export default function MarketingIa() {
         scene3Text,
         showPrice: showPriceInMedia,
         badgeTop: creativeBadge,
-        photos: getStudioPhotos(),
+        photos: videoPhotos,
         logoUrl: '/logo.png',
         themeKey: creativeTheme,
         igUsername: mktConfig.igUsername || 'aem3d_',
@@ -1021,11 +1121,11 @@ export default function MarketingIa() {
 
                   <div>
                     <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
-                      Instrução Extra para a IA (opcional)
+                      💬 Ajuste / Ideia para a IA (opcional)
                     </label>
                     <input
                       type="text"
-                      placeholder="Ex: focar em presente de Natal / entrega rápida"
+                      placeholder="Ex: cenário de mesa de madeira com luz quente / foco em presente"
                       value={customInstructions}
                       onChange={(e) => setCustomInstructions(e.target.value)}
                       style={inputStyle}
@@ -1049,37 +1149,13 @@ export default function MarketingIa() {
                     }}
                   >
                     <Sparkles size={17} />
-                    {generatingAi ? 'Gerando texto & roteiro...' : 'Gerar Post & Roteiro com IA'}
+                    {generatingAi ? 'Gerando legenda & roteiro...' : 'Gerar Legenda & Roteiro com IA'}
                   </button>
 
-                  {/* Estúdio Visual Gratuito: Carrossel 3 Slides + Arte Story/Feed + Vídeo Reels Animado */}
+                  {/* Estúdio Visual: Artes com IA em Tela Cheia + Carrossel Rápido + Reels Animado */}
                   <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '12px', marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                     <div style={{ fontSize: '0.84rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <ImageIcon size={15} color="#ec4899" /> Estúdio Visual Gratuito (R$ 0)
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                      <div>
-                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Tema Visual</label>
-                        <select
-                          value={creativeTheme}
-                          onChange={(e) => setCreativeTheme(e.target.value)}
-                          style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.78rem' }}
-                        >
-                          {Object.entries(CREATIVE_THEMES).map(([k, t]) => (
-                            <option key={k} value={k}>{t.label}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Selo do Topo</label>
-                        <input
-                          type="text"
-                          value={creativeBadge}
-                          onChange={(e) => setCreativeBadge(e.target.value)}
-                          style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.78rem' }}
-                        />
-                      </div>
+                      <ImageIcon size={15} color="#ec4899" /> Criar Artes &amp; Vídeo (Tela Cheia 4:5 / 9:16)
                     </div>
 
                     {/* Modo: Divulgação Limpa (sem preço) vs Oferta com Preço */}
@@ -1103,70 +1179,37 @@ export default function MarketingIa() {
                         onChange={(e) => setShowPriceInMedia(e.target.checked)}
                       />
                       {showPriceInMedia
-                        ? '💰 Exibir preço + 5% OFF no Pix nas artes/vídeo'
-                        : '✨ Modo Divulgação (SEM preço — leva o cliente ao site)'}
+                        ? '💰 Exibir preço + 5% OFF no Pix'
+                        : '✨ Modo Divulgação (SEM preço — leva ao site)'}
                     </label>
 
-                    <div>
-                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                        Cena 1 / Capa — Título principal
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Ex: Olha esse detalhe em impressão 3D!"
-                        value={draft.story_headline}
-                        onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
-                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
-                      />
-                    </div>
+                    {/* Botão Principal: Carrossel de Estúdio com IA (Nano Banana / Gemini Image) */}
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={handleGenerateAiCarousel}
+                      disabled={!selectedProduct || generatingAiArt || generatingCarousel}
+                      style={{
+                        background: 'linear-gradient(135deg, #6366f1, #a855f7, #ec4899)',
+                        border: 'none',
+                        padding: '0.68rem',
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <Sparkles size={15} />
+                      {generatingAiArt ? 'IA criando cenário e artes (15–25s)...' : '✨ Gerar Carrossel com IA (Cenário Real + Logo)'}
+                    </button>
 
-                    <div>
-                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                        Cena 1 — Subtítulo curto
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Ex: Produção própria com acabamento fino"
-                        value={scene1Sub}
-                        onChange={(e) => setScene1Sub(e.target.value)}
-                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
-                      />
-                    </div>
-
-                    {!showPriceInMedia && (
-                      <div>
-                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                          Cena 2 / Slide 2 — Escreva o texto que deseja no vídeo/carrossel
-                        </label>
-                        <textarea
-                          rows={2}
-                          placeholder="Escreva a frase de divulgação que vai aparecer na Cena 2 do vídeo e no Slide 2 do carrossel..."
-                          value={scene2Text}
-                          onChange={(e) => setScene2Text(e.target.value)}
-                          style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem', fontFamily: 'inherit', resize: 'vertical' }}
-                        />
-                      </div>
-                    )}
-
-                    <div>
-                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                        Cena 3 / Slide 3 — Chamada final (antes da logo e site aem3d.com.br)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Ex: Conheça esse e outros modelos no nosso site!"
-                        value={scene3Text}
-                        onChange={(e) => setScene3Text(e.target.value)}
-                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
-                      />
-                    </div>
-
-                    {/* Botão Carrossel 3 Slides */}
+                    {/* Botão Carrossel Rápido Gratuito (Full-Bleed 4:5 sem quadradinho) */}
                     <button
                       type="button"
                       className="btn-primary btn-sm"
                       onClick={handleGenerateCarousel}
-                      disabled={!selectedProduct || generatingCarousel}
+                      disabled={!selectedProduct || generatingCarousel || generatingAiArt}
                       style={{
                         background: '#2563eb',
                         borderColor: '#2563eb',
@@ -1179,7 +1222,7 @@ export default function MarketingIa() {
                       }}
                     >
                       <Layers size={15} />
-                      {generatingCarousel ? 'Montando 3 slides...' : 'Gerar Carrossel (3 Imagens c/ Logo & Site)'}
+                      {generatingCarousel ? 'Montando 3 slides...' : '⚡ Carrossel Rápido Grátis (Tela Cheia 4:5)'}
                     </button>
 
                     {/* Botão Vídeo Reels Animado */}
@@ -1200,7 +1243,7 @@ export default function MarketingIa() {
                       }}
                     >
                       <Film size={15} />
-                      {generatingVideo ? `Gravando Vídeo Reels (${videoProgress}%)...` : 'Gerar Vídeo Reels Animado (12s • Grátis)'}
+                      {generatingVideo ? `Gravando Vídeo Reels (${videoProgress}%)...` : '🎬 Gerar Vídeo Reels Animado (12s • Grátis)'}
                     </button>
 
                     {generatingVideo && (
@@ -1227,13 +1270,104 @@ export default function MarketingIa() {
                         disabled={!selectedProduct}
                         style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700, fontSize: '0.76rem' }}
                       >
-                        <Download size={13} /> Arte Feed
+                        <Download size={13} /> Arte Feed 4:5
                       </button>
                     </div>
 
-                    <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', margin: 0 }}>
-                      Usa as fotos reais do produto + logo oficial <strong>A&amp;M 3D</strong> + preço 5% OFF no Pix + <code>aem3d.com.br</code>.
-                    </p>
+                    {/* Ajustes Manuais Recolhidos (só abre SE o usuário quiser alterar tema ou texto) */}
+                    <button
+                      type="button"
+                      onClick={() => setShowManualTextAdjust((p) => !p)}
+                      style={{
+                        background: 'transparent',
+                        border: '1px dashed var(--border-color)',
+                        borderRadius: '8px',
+                        padding: '6px 10px',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      {showManualTextAdjust ? '▲ Ocultar ajustes manuais de tema/textos' : '✏️ Ajustar tema ou textos manualmente (opcional)'}
+                    </button>
+
+                    {showManualTextAdjust && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '7px', padding: '10px', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <div>
+                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Tema Visual</label>
+                            <select
+                              value={creativeTheme}
+                              onChange={(e) => setCreativeTheme(e.target.value)}
+                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.76rem' }}
+                            >
+                              {Object.entries(CREATIVE_THEMES).map(([k, t]) => (
+                                <option key={k} value={k}>{t.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Selo do Topo</label>
+                            <input
+                              type="text"
+                              value={creativeBadge}
+                              onChange={(e) => setCreativeBadge(e.target.value)}
+                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.76rem' }}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Título principal (Capa / Cena 1)
+                          </label>
+                          <input
+                            type="text"
+                            value={draft.story_headline}
+                            onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
+                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Subtítulo (Capa / Cena 1)
+                          </label>
+                          <input
+                            type="text"
+                            value={scene1Sub}
+                            onChange={(e) => setScene1Sub(e.target.value)}
+                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Texto de destaque (Slide 2 / Cena 2)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={scene2Text}
+                            onChange={(e) => setScene2Text(e.target.value)}
+                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem', fontFamily: 'inherit', resize: 'vertical' }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                            Chamada final (Slide 3 / Cena 3 — antes do site)
+                          </label>
+                          <input
+                            type="text"
+                            value={scene3Text}
+                            onChange={(e) => setScene3Text(e.target.value)}
+                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1244,7 +1378,7 @@ export default function MarketingIa() {
                     <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(37, 99, 235, 0.35)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
                         <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado (3 Slides • 1080×1080)
+                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado (3 Slides • 1080×1350 Full-Bleed 4:5)
                         </h3>
                         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                           <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllCarousel}>
@@ -1267,7 +1401,7 @@ export default function MarketingIa() {
                             <img
                               src={sl.dataUrl}
                               alt={sl.label}
-                              style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border-color)' }}
+                              style={{ width: '100%', aspectRatio: '4 / 5', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border-color)' }}
                             />
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', fontSize: '0.73rem' }}>
                               <span style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>{sl.label}</span>

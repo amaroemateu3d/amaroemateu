@@ -1,10 +1,9 @@
 // ============================================================================
-// MOTOR CRIATIVO GRATUITO (CANVAS + MEDIARECORDER) — A&M 3D
-// Gera diretamente no navegador (custo R$ 0):
-//  1) Carrossel de 3 imagens (1080x1080): Capa + Detalhes/Oferta + Logo/Site
-//  2) Arte única Story (1080x1920) ou Feed (1080x1080) com logo oficial
-//  3) Vídeo Reels Animado (720x1280, 9:16, ~13s, 30fps) com efeito Ken Burns,
-//     preço Pix 5% OFF e tela final com logo A&M 3D + aem3d.com.br
+// MOTOR CRIATIVO FULL-BLEED EDITORIAL (CANVAS + MEDIARECORDER) — A&M 3D
+// - ZERO quadradinho / moldura artificial
+// - ZERO corte no produto (mostra a peça inteira respeitando a proporção real)
+// - Feed & Carrossel em 1080x1350 (4:5 padrão oficial do Instagram)
+// - Story em 1080x1920 (9:16) e Vídeo Reels Animado em 720x1280 (9:16 • 12s)
 // ============================================================================
 
 const fmtBRL = (v) =>
@@ -12,46 +11,43 @@ const fmtBRL = (v) =>
 
 export const CREATIVE_THEMES = {
   dark_premium: {
-    label: 'Roxo & Azul Noite (Premium)',
+    label: 'Editorial Noite (Roxo & Escuro)',
     bg1: '#0f172a',
     bg2: '#1e1b4b',
     bg3: '#3b0764',
-    accent: '#8b5cf6',
-    accentSoft: 'rgba(139, 92, 246, 0.24)',
+    gradBottom: 'rgba(15, 23, 42, 0.96)',
+    gradMid: 'rgba(30, 27, 75, 0.72)',
+    accent: '#a855f7',
+    accent2: '#ec4899',
     textMain: '#ffffff',
-    textSub: '#cbd5e1',
+    textSub: '#e2e8f0',
     pixBg: '#10b981',
-    pixText: '#ffffff',
-    pillBg: 'rgba(255,255,255,0.12)',
-    pillBorder: 'rgba(255,255,255,0.22)',
   },
   clean_light: {
-    label: 'Claro Clean (Minimalista)',
-    bg1: '#ffffff',
-    bg2: '#f8fafc',
+    label: 'Editorial Claro (Sofisticado)',
+    bg1: '#faf8ff',
+    bg2: '#f1f5f9',
     bg3: '#ede9fe',
+    gradBottom: 'rgba(15, 23, 42, 0.92)',
+    gradMid: 'rgba(30, 41, 59, 0.58)',
     accent: '#7c3aed',
-    accentSoft: 'rgba(124, 58, 237, 0.12)',
-    textMain: '#0f172a',
-    textSub: '#475569',
+    accent2: '#db2777',
+    textMain: '#ffffff',
+    textSub: '#e2e8f0',
     pixBg: '#059669',
-    pixText: '#ffffff',
-    pillBg: 'rgba(124, 58, 237, 0.10)',
-    pillBorder: 'rgba(124, 58, 237, 0.25)',
   },
   warm_promo: {
-    label: 'Oferta Quente (Laranja/Vinho)',
+    label: 'Editorial Quente (Âmbar & Terroso)',
     bg1: '#1c1917',
     bg2: '#431407',
     bg3: '#7c2d12',
+    gradBottom: 'rgba(28, 25, 23, 0.96)',
+    gradMid: 'rgba(67, 20, 7, 0.70)',
     accent: '#f97316',
-    accentSoft: 'rgba(249, 115, 22, 0.25)',
+    accent2: '#eab308',
     textMain: '#ffffff',
     textSub: '#fed7aa',
     pixBg: '#10b981',
-    pixText: '#ffffff',
-    pillBg: 'rgba(255,255,255,0.12)',
-    pillBorder: 'rgba(255,255,255,0.24)',
   },
 };
 
@@ -82,7 +78,6 @@ function wrapTextLines(ctx, text, maxWidth, maxLines = 2) {
     }
   }
   if (current) lines.push(current);
-  // Se sobrou texto além de maxLines, adiciona reticências
   const usedWords = lines.join(' ').split(/\s+/).length;
   if (usedWords < words.length && lines.length > 0) {
     let last = lines[lines.length - 1];
@@ -100,9 +95,7 @@ function drawCoverImage(ctx, img, x, y, w, h, zoom = 1, panX = 0, panY = 0) {
   const scale = baseScale * zoom;
   const dw = img.width * scale;
   const dh = img.height * scale;
-  const dx = x + (w - dw) / 2 + panX;
-  const dy = y + (h - dh) / 2 + panY;
-  ctx.drawImage(img, dx, dy, dw, dh);
+  ctx.drawImage(img, x + (w - dw) / 2 + panX, y + (h - dh) / 2 + panY, dw, dh);
 }
 
 function drawContainImage(ctx, img, x, y, w, h) {
@@ -111,6 +104,178 @@ function drawContainImage(ctx, img, x, y, w, h) {
   const dw = img.width * scale;
   const dh = img.height * scale;
   ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+}
+
+// Detecta se os cantos da foto são fundo branco/claro uniforme (foto de catálogo/estúdio)
+function analyzePhotoBackground(img) {
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 24;
+    probe.height = 24;
+    const pctx = probe.getContext('2d');
+    pctx.drawImage(img, 0, 0, 24, 24);
+    const pts = [
+      pctx.getImageData(1, 1, 1, 1).data,
+      pctx.getImageData(22, 1, 1, 1).data,
+      pctx.getImageData(1, 22, 1, 1).data,
+      pctx.getImageData(22, 22, 1, 1).data,
+    ];
+    const avgR = Math.round(pts.reduce((a, p) => a + p[0], 0) / 4);
+    const avgG = Math.round(pts.reduce((a, p) => a + p[1], 0) / 4);
+    const avgB = Math.round(pts.reduce((a, p) => a + p[2], 0) / 4);
+    const spread = Math.max(
+      ...pts.map((p) => Math.abs(p[0] - avgR) + Math.abs(p[1] - avgG) + Math.abs(p[2] - avgB))
+    );
+    const luminance = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB;
+    return {
+      isCleanLightStudio: luminance >= 225 && spread < 45,
+      edgeCss: `rgb(${avgR}, ${avgG}, ${avgB})`,
+    };
+  } catch {
+    return { isCleanLightStudio: false, edgeCss: '#ffffff' };
+  }
+}
+
+// Desenha a foto do produto em TELA CHEIA (full-bleed), SEM quadradinho e SEM cortar a peça!
+function drawFullBleedSmartPhoto(ctx, img, W, H, { zoom = 1, panX = 0, panY = 0, topSafe = 0.06, bottomSafe = 0.26 } = {}) {
+  if (!img) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, 0, W, H);
+    return { isLightTop: false };
+  }
+
+  const info = analyzePhotoBackground(img);
+  const availH = H * (1 - topSafe - bottomSafe);
+  const availY = H * topSafe;
+  const imgRatio = img.width / img.height;
+  const canvasRatio = W / H;
+
+  if (info.isCleanLightStudio) {
+    // Fundo contínuo com a cor exata da foto (zero borda / zero quadradinho!)
+    ctx.fillStyle = info.edgeCss;
+    ctx.fillRect(0, 0, W, H);
+
+    // Desenha o produto INTEIRO em escala máxima na área nobre (sem cortar cabeça nem base)
+    const padX = W * 0.04;
+    const targetW = W - padX * 2;
+    const baseScale = Math.min(targetW / img.width, availH / img.height);
+    const scale = baseScale * zoom;
+    const dw = img.width * scale;
+    const dh = img.height * scale;
+    const dx = (W - dw) / 2 + panX;
+    const dy = availY + (availH - dh) / 2 + panY;
+    ctx.drawImage(img, dx, dy, dw, dh);
+    return { isLightTop: true };
+  }
+
+  // Foto de ambiente/cenário: se a proporção já for próxima da tela, usa cover suave;
+  // se for muito diferente (evita cortar a peça!), usa fundo full-bleed desfocado + produto inteiro no centro sem borda!
+  const ratioDiff = Math.max(imgRatio / canvasRatio, canvasRatio / imgRatio);
+  if (ratioDiff <= 1.38) {
+    drawCoverImage(ctx, img, 0, 0, W, H, zoom, panX, panY);
+    return { isLightTop: false };
+  }
+
+  // Fundo full-bleed desfocado cinematográfico
+  ctx.save();
+  ctx.filter = 'blur(26px) brightness(0.75) saturate(1.15)';
+  drawCoverImage(ctx, img, -30, -30, W + 60, H + 60, 1.08);
+  ctx.restore();
+
+  // Foto principal INTEIRA (contain) ocupando quase toda a largura/altura sem cortar nada
+  const padX = W * 0.03;
+  const targetW = W - padX * 2;
+  const baseScale = Math.min(targetW / img.width, (H * 0.78) / img.height);
+  const scale = baseScale * zoom;
+  const dw = img.width * scale;
+  const dh = img.height * scale;
+  const dx = (W - dw) / 2 + panX;
+  const dy = availY + (availH - dh) / 2 + panY;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.35)';
+  ctx.shadowBlur = 42;
+  drawRoundRect(ctx, dx, dy, dw, dh, 22);
+  ctx.clip();
+  ctx.drawImage(img, dx, dy, dw, dh);
+  ctx.restore();
+
+  return { isLightTop: false };
+}
+
+// Overlay gradiente editorial sofisticado na base (garante leitura perfeita do texto sobre qualquer foto)
+function drawEditorialScrim(ctx, W, H, theme, startRatio = 0.56) {
+  const grad = ctx.createLinearGradient(0, H * startRatio, 0, H);
+  grad.addColorStop(0, 'rgba(15, 23, 42, 0)');
+  grad.addColorStop(0.38, theme.gradMid);
+  grad.addColorStop(1, theme.gradBottom);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, H * startRatio, W, H * (1 - startRatio));
+}
+
+function drawTopPillAndLogo(ctx, W, logoImg, badgeText, isLightTop, theme) {
+  // Selo clean no canto superior esquerdo
+  if (badgeText) {
+    ctx.font = '800 22px Inter, sans-serif';
+    const padX = 24;
+    const pillW = Math.min(W - 220, ctx.measureText(badgeText).width + padX * 2);
+    const pillH = 46;
+    drawRoundRect(ctx, 44, 42, pillW, pillH, 23);
+    ctx.fillStyle = isLightTop ? 'rgba(15, 23, 42, 0.84)' : 'rgba(15, 23, 42, 0.62)';
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeText, 44 + padX, 42 + pillH / 2);
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  // Logo no canto superior direito SEM quadrado branco feio
+  if (logoImg) {
+    if (isLightTop) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      drawContainImage(ctx, logoImg, W - 178, 30, 134, 68);
+      ctx.restore();
+    } else {
+      ctx.save();
+      drawRoundRect(ctx, W - 182, 34, 140, 62, 16);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fill();
+      drawContainImage(ctx, logoImg, W - 172, 40, 120, 50);
+      ctx.restore();
+    }
+  }
+}
+
+function drawDotsIndicator(ctx, W, y, activeIdx, total = 3, theme) {
+  const gap = 20;
+  const startX = W / 2 - ((total - 1) * gap) / 2;
+  for (let i = 0; i < total; i++) {
+    ctx.beginPath();
+    ctx.arc(startX + i * gap, y, i === activeIdx ? 7 : 5, 0, Math.PI * 2);
+    ctx.fillStyle = i === activeIdx ? theme.accent : 'rgba(255,255,255,0.35)';
+    ctx.fill();
+  }
+}
+
+function paintBrandBg(ctx, W, H, theme) {
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, theme.bg1);
+  grad.addColorStop(0.55, theme.bg2);
+  grad.addColorStop(1, theme.bg3);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = 'rgba(168, 85, 247, 0.18)';
+  ctx.beginPath();
+  ctx.arc(W * 0.85, H * 0.14, W * 0.34, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(236, 72, 153, 0.14)';
+  ctx.beginPath();
+  ctx.arc(W * 0.14, H * 0.88, W * 0.30, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 export async function loadSafeImage(url) {
@@ -124,47 +289,12 @@ export async function loadSafeImage(url) {
       img.src = src;
     });
 
-  // Se for local (/logo.png), carrega direto
   if (url.startsWith('/') || url.startsWith('data:')) {
     return await tryLoad(url);
   }
-
   const direct = await tryLoad(url);
   if (direct) return direct;
-
-  // Fallback via proxy seguro do próprio servidor para evitar bloqueio CORS no Canvas
-  const proxiedUrl = `/api/instagram-publish?img_proxy=${encodeURIComponent(url)}`;
-  return await tryLoad(proxiedUrl);
-}
-
-function paintBackground(ctx, W, H, theme) {
-  const grad = ctx.createLinearGradient(0, 0, W, H);
-  grad.addColorStop(0, theme.bg1);
-  grad.addColorStop(0.55, theme.bg2);
-  grad.addColorStop(1, theme.bg3);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, W, H);
-
-  // Elementos geométricos sutis de fundo
-  ctx.fillStyle = theme.accentSoft;
-  ctx.beginPath();
-  ctx.arc(W * 0.88, H * 0.12, W * 0.28, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(W * 0.12, H * 0.90, W * 0.24, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawDotsIndicator(ctx, W, y, activeIdx, total = 3, theme) {
-  const gap = 22;
-  const startX = W / 2 - ((total - 1) * gap) / 2;
-  for (let i = 0; i < total; i++) {
-    ctx.beginPath();
-    ctx.arc(startX + i * gap, y, i === activeIdx ? 7 : 5, 0, Math.PI * 2);
-    ctx.fillStyle = i === activeIdx ? theme.accent : theme.pillBorder;
-    ctx.fill();
-  }
+  return await tryLoad(`/api/instagram-publish?img_proxy=${encodeURIComponent(url)}`);
 }
 
 function canvasToBlob(canvas, type = 'image/png', quality = 0.95) {
@@ -174,7 +304,123 @@ function canvasToBlob(canvas, type = 'image/png', quality = 0.95) {
 }
 
 // ============================================================================
-// 1. GERADOR DE CARROSSEL (3 SLIDES 1080x1080)
+// SLIDE 3 REUTILIZÁVEL: ENCERRAMENTO DE MARCA COM LOGO OFICIAL + SITE
+// (Usado tanto no Carrossel Rápido quanto como Slide 3 do Carrossel IA!)
+// ============================================================================
+export async function generateBrandClosingSlide({
+  product,
+  scene3Text = 'Conheça esse e outros modelos no nosso site!',
+  logoUrl = '/logo.png',
+  themeKey = 'dark_premium',
+  igUsername = 'aem3d_',
+  width = 1080,
+  height = 1350,
+}) {
+  const theme = CREATIVE_THEMES[themeKey] || CREATIVE_THEMES.dark_premium;
+  const W = width;
+  const H = height;
+  const logoImg = await loadSafeImage(logoUrl);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  paintBrandBg(ctx, W, H, theme);
+
+  // Moldura elegante da Logo A&M 3D
+  const logoCardW = 500;
+  const logoCardH = 270;
+  const logoCardX = (W - logoCardW) / 2;
+  const logoCardY = Math.round(H * 0.14);
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.30)';
+  ctx.shadowBlur = 40;
+  drawRoundRect(ctx, logoCardX, logoCardY, logoCardW, logoCardH, 38);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.restore();
+
+  if (logoImg) {
+    drawContainImage(ctx, logoImg, logoCardX + 42, logoCardY + 28, logoCardW - 84, logoCardH - 56);
+  } else {
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '900 76px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('A&M 3D', W / 2, logoCardY + 160);
+  }
+
+  // Chamada principal
+  const ctaTitle = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 48px Inter, sans-serif';
+  ctx.textAlign = 'center';
+  const c3Lines = wrapTextLines(ctx, ctaTitle, W - 120, 2);
+  let cy = logoCardY + logoCardH + 110;
+  c3Lines.forEach((ln) => {
+    ctx.fillText(ln, W / 2, cy);
+    cy += 58;
+  });
+
+  ctx.fillStyle = theme.textSub;
+  ctx.font = '600 28px Inter, sans-serif';
+  ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, cy + 28);
+
+  // Botão gradiente do site
+  const btnW = 720;
+  const btnH = 118;
+  const btnX = (W - btnW) / 2;
+  const btnY = cy + 68;
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
+  btnGrad.addColorStop(0, theme.accent);
+  btnGrad.addColorStop(1, theme.accent2);
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(124, 58, 237, 0.45)';
+  ctx.shadowBlur = 32;
+  drawRoundRect(ctx, btnX, btnY, btnW, btnH, 59);
+  ctx.fillStyle = btnGrad;
+  ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 46px Inter, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🛍️  aem3d.com.br', W / 2, btnY + btnH / 2);
+  ctx.textBaseline = 'alphabetic';
+
+  // Diferenciais
+  const perks = [
+    '✨ Produção própria em Impressão 3D',
+    '📦 Envio seguro para todo o Brasil',
+    '✅ 5% OFF no Pix  •  🔒 Mercado Pago',
+  ];
+  let py = btnY + btnH + 92;
+  ctx.font = '700 27px Inter, sans-serif';
+  ctx.fillStyle = '#f8fafc';
+  perks.forEach((pk) => {
+    ctx.fillText(pk, W / 2, py);
+    py += 50;
+  });
+
+  ctx.fillStyle = theme.textSub;
+  ctx.font = '700 27px Inter, sans-serif';
+  ctx.fillText(`📸 Siga @${igUsername || 'aem3d_'}  •  💬 Atendimento via WhatsApp`, W / 2, H - 102);
+  drawDotsIndicator(ctx, W, H - 52, 2, 3, theme);
+
+  const blob = await canvasToBlob(canvas);
+  return {
+    index: 3,
+    label: 'Slide 3 — Logo & Site',
+    filename: `AM3D_${product?.ft_id || 'post'}_carrossel_3_site.png`,
+    dataUrl: canvas.toDataURL('image/png'),
+    blob,
+  };
+}
+
+// ============================================================================
+// 1. CARROSSEL FULL-BLEED EDITORIAL (3 SLIDES 1080x1350 • PROPORÇÃO 4:5)
 // ============================================================================
 export async function generateCarouselSlides({
   product,
@@ -191,17 +437,16 @@ export async function generateCarouselSlides({
 }) {
   const theme = CREATIVE_THEMES[themeKey] || CREATIVE_THEMES.dark_premium;
   const W = 1080;
-  const H = 1080;
+  const H = 1350; // 4:5 retrato oficial do Instagram Feed (muito mais impacto e zero corte!)
 
   const photoList = (photos.length > 0 ? photos : product?.fotos || []).filter(Boolean);
-  const [img1, img2, img3, logoImg] = await Promise.all([
+  const [img1, img2, logoImg] = await Promise.all([
     loadSafeImage(photoList[0]),
     loadSafeImage(photoList[1] || photoList[0]),
-    loadSafeImage(photoList[2] || photoList[1] || photoList[0]),
     loadSafeImage(logoUrl),
   ]);
 
-  const title = (headline || product?.titulo || 'Peça em Impressão 3D').trim();
+  const title = (headline || product?.titulo || 'Peça Exclusiva em Impressão 3D').trim();
   const preco = Number(product?.preco || 0);
   const pixPrice = preco * 0.95;
   const variacoes = Array.isArray(product?.variacoes)
@@ -209,333 +454,164 @@ export async function generateCarouselSlides({
     : [];
   const customScene2 = (
     scene2Text ||
-    'Produção própria em impressão 3D com acabamento fino e design exclusivo para destacar o seu espaço.'
+    'Produção própria camada por camada com acabamento fino para transformar seu espaço ou presentear com criatividade.'
   ).trim();
-  const customScene3 = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
 
   const slides = [];
 
-  // ── SLIDE 1: CAPA DE IMPACTO ──────────────────────────────────────────────
+  // ── SLIDE 1: CAPA FULL-BLEED EDITORIAL ───────────────────────────────────
   {
     const canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d');
 
-    paintBackground(ctx, W, H, theme);
+    const { isLightTop } = drawFullBleedSmartPhoto(ctx, img1, W, H, {
+      zoom: 1.0,
+      topSafe: 0.08,
+      bottomSafe: 0.25,
+    });
+    drawEditorialScrim(ctx, W, H, theme, 0.56);
+    drawTopPillAndLogo(ctx, W, logoImg, badgeTop, isLightTop, theme);
 
-    // Selo topo
-    ctx.font = '800 26px Inter, sans-serif';
-    const badgeW = Math.min(W - 140, ctx.measureText(badgeTop).width + 64);
-    drawRoundRect(ctx, (W - badgeW) / 2, 42, badgeW, 54, 27);
-    ctx.fillStyle = theme.pillBg;
+    // Barra vertical de destaque editorial
+    const textX = 58;
+    const textMaxW = W - 116;
+    ctx.fillStyle = theme.accent;
+    drawRoundRect(ctx, textX, H - 318, 96, 8, 4);
     ctx.fill();
-    ctx.strokeStyle = theme.pillBorder;
-    ctx.lineWidth = 2;
-    ctx.stroke();
 
-    ctx.fillStyle = theme.textMain;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(badgeTop, W / 2, 69);
-
-    // Moldura grande com foto principal
-    const boxW = 720;
-    const boxH = 600;
-    const boxX = (W - boxW) / 2;
-    const boxY = 122;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.28)';
-    ctx.shadowBlur = 32;
-    ctx.shadowOffsetY = 14;
-    drawRoundRect(ctx, boxX, boxY, boxW, boxH, 36);
+    // Título editorial grande
     ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    drawRoundRect(ctx, boxX, boxY, boxW, boxH, 36);
-    ctx.clip();
-    if (img1) {
-      drawCoverImage(ctx, img1, boxX, boxY, boxW, boxH, 1.02);
-    } else {
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillRect(boxX, boxY, boxW, boxH);
-    }
-    ctx.restore();
-
-    // Título em destaque
-    ctx.fillStyle = theme.textMain;
-    ctx.font = '900 46px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'alphabetic';
-    const lines = wrapTextLines(ctx, title, W - 130, 2);
-    let ty = 788;
+    ctx.font = '900 56px Inter, sans-serif';
+    ctx.textAlign = 'left';
+    const lines = wrapTextLines(ctx, title, textMaxW, 2);
+    let ty = H - 246;
     lines.forEach((ln) => {
-      ctx.fillText(ln, W / 2, ty);
-      ty += 56;
+      ctx.fillText(ln, textX, ty);
+      ty += 66;
     });
 
-    // Subtítulo (com preço só se showPrice=true; caso contrário, divulgação limpa)
+    // Subtítulo limpo
     ctx.fillStyle = theme.textSub;
     ctx.font = '600 28px Inter, sans-serif';
-    const subLine1 =
+    const sub1 =
       scene1Sub.trim() ||
       (showPrice && preco > 0
-        ? `A partir de ${fmtBRL(pixPrice)} no Pix (5% OFF) • Pronta entrega`
-        : 'Design exclusivo em impressão 3D • Conheça no nosso site');
-    ctx.fillText(subLine1, W / 2, ty + 18);
+        ? `A partir de ${fmtBRL(pixPrice)} no Pix (5% OFF) • Envio p/ todo o Brasil`
+        : 'Design exclusivo em impressão 3D • Conheça mais no nosso site');
+    const subLines = wrapTextLines(ctx, sub1, textMaxW, 2);
+    subLines.forEach((ln, i) => ctx.fillText(ln, textX, ty + 8 + i * 36));
 
-    // Rodapé: indicadores + arraste
-    drawDotsIndicator(ctx, W, H - 56, 0, 3, theme);
-    ctx.fillStyle = theme.textSub;
+    // Rodapé
+    drawDotsIndicator(ctx, W, H - 46, 0, 3, theme);
+    ctx.fillStyle = '#ffffff';
     ctx.font = '700 24px Inter, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('Arraste para ver mais 👉', W - 54, H - 48);
-
-    if (logoImg) {
-      drawContainImage(ctx, logoImg, 48, H - 86, 130, 56);
-    }
+    ctx.fillText('Arraste para ver mais 👉', W - 52, H - 38);
 
     const blob = await canvasToBlob(canvas);
     slides.push({
       index: 1,
-      label: 'Slide 1 — Capa',
+      label: 'Slide 1 — Capa (4:5)',
       filename: `AM3D_${product?.ft_id || 'post'}_carrossel_1_capa.png`,
       dataUrl: canvas.toDataURL('image/png'),
       blob,
     });
   }
 
-  // ── SLIDE 2: DETALHES, CORES/VARIAÇÕES & OFERTA PIX ──────────────────────
+  // ── SLIDE 2: DETALHE FULL-BLEED + MENSAGEM / OFERTA ─────────────────────
   {
     const canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d');
 
-    paintBackground(ctx, W, H, theme);
+    const { isLightTop } = drawFullBleedSmartPhoto(ctx, img2, W, H, {
+      zoom: photoList.length >= 2 ? 1.0 : 1.12,
+      topSafe: 0.08,
+      bottomSafe: 0.30,
+    });
+    drawEditorialScrim(ctx, W, H, theme, 0.50);
+    drawTopPillAndLogo(
+      ctx,
+      W,
+      logoImg,
+      showPrice ? '🔥 CONDIÇÃO ESPECIAL NO SITE' : '✨ FEITO NOS MÍNIMOS DETALHES',
+      isLightTop,
+      theme
+    );
 
-    ctx.fillStyle = theme.textMain;
-    ctx.font = '900 40px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(showPrice ? 'DETALHES & CONDIÇÃO ESPECIAL' : 'FEITO NOS MÍNIMOS DETALHES', W / 2, 86);
+    const textX = 58;
+    const textMaxW = W - 116;
 
-    // Grade de 2 fotos (ou foto 2 ampliada se só houver 1)
-    if (photoList.length >= 2 && img2) {
-      const cardW = 450;
-      const cardH = 440;
-      const gap = 36;
-      const startX = (W - (cardW * 2 + gap)) / 2;
-      const cardY = 128;
-
-      [img2, img3 || img1].forEach((im, idx) => {
-        const cx = startX + idx * (cardW + gap);
-        ctx.save();
-        ctx.shadowColor = 'rgba(0,0,0,0.22)';
-        ctx.shadowBlur = 24;
-        drawRoundRect(ctx, cx, cardY, cardW, cardH, 28);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.restore();
-
-        ctx.save();
-        drawRoundRect(ctx, cx, cardY, cardW, cardH, 28);
-        ctx.clip();
-        if (im) drawCoverImage(ctx, im, cx, cardY, cardW, cardH, idx === 0 ? 1.08 : 1.0);
-        ctx.restore();
-      });
-    } else {
-      const boxW = 640;
-      const boxH = 440;
-      const boxX = (W - boxW) / 2;
-      const boxY = 128;
-      ctx.save();
-      drawRoundRect(ctx, boxX, boxY, boxW, boxH, 32);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.clip();
-      if (img1) drawCoverImage(ctx, img1, boxX, boxY, boxW, boxH, 1.18);
-      ctx.restore();
-    }
-
-    // Variações ou diferenciais
-    let infoY = 626;
     if (variacoes.length > 0) {
-      ctx.fillStyle = theme.textSub;
       ctx.font = '700 24px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`🎨 Cores / Variações disponíveis: ${variacoes.slice(0, 5).join('  •  ')}`, W / 2, infoY);
-      infoY += 46;
-    } else {
-      ctx.fillStyle = theme.textSub;
-      ctx.font = '700 25px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('✨ Acabamento fino em 3D  •  📦 Embalagem reforçada', W / 2, infoY);
-      infoY += 46;
+      const varTxt = `🎨 Cores disponíveis: ${variacoes.slice(0, 4).join(' • ')}`;
+      ctx.fillStyle = '#e9d5ff';
+      ctx.textAlign = 'left';
+      ctx.fillText(varTxt, textX, H - 340);
     }
-
-    // Card central do Slide 2: com Preço (se showPrice=true) OU Texto Personalizado de Divulgação (se showPrice=false)
-    const offerW = 880;
-    const offerH = 215;
-    const offerX = (W - offerW) / 2;
-    const offerY = infoY + 10;
 
     if (showPrice && preco > 0) {
-      drawRoundRect(ctx, offerX, offerY, offerW, offerH, 30);
+      drawRoundRect(ctx, textX, H - 310, textMaxW, 198, 28);
       ctx.fillStyle = theme.pixBg;
       ctx.fill();
 
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'center';
-      ctx.font = '700 26px Inter, sans-serif';
-      ctx.fillText('OFERTA DIRETO NO NOSSO SITE (5% OFF NO PIX)', W / 2, offerY + 52);
-
+      ctx.font = '700 24px Inter, sans-serif';
+      ctx.fillText('5% OFF NO PIX DIRETO NO SITE', W / 2, H - 262);
       ctx.font = '900 72px Inter, sans-serif';
-      ctx.fillText(fmtBRL(pixPrice), W / 2, offerY + 132);
-
-      ctx.font = '600 26px Inter, sans-serif';
+      ctx.fillText(fmtBRL(pixPrice), W / 2, H - 186);
+      ctx.font = '600 25px Inter, sans-serif';
       ctx.fillStyle = '#ecfdf5';
-      ctx.fillText(`ou ${fmtBRL(preco)} no cartão via Mercado Pago • Envio p/ todo o Brasil`, W / 2, offerY + 180);
+      ctx.fillText(`ou ${fmtBRL(preco)} no cartão • Pronta entrega`, W / 2, H - 138);
     } else {
-      drawRoundRect(ctx, offerX, offerY, offerW, offerH, 30);
-      ctx.fillStyle = theme.pillBg;
-      ctx.fill();
-      ctx.strokeStyle = theme.pillBorder;
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.fillStyle = theme.textMain;
-      ctx.font = '700 32px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      const s2Lines = wrapTextLines(ctx, customScene2, offerW - 84, 3);
-      const lineH = 46;
-      let sy = offerY + (offerH - (s2Lines.length - 1) * lineH) / 2 + 10;
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 38px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      const s2Lines = wrapTextLines(ctx, customScene2, textMaxW, 4);
+      let sy = H - 295;
       s2Lines.forEach((ln) => {
-        ctx.fillText(ln, W / 2, sy);
-        sy += lineH;
+        ctx.fillText(ln, textX, sy);
+        sy += 50;
       });
     }
 
-    drawDotsIndicator(ctx, W, H - 56, 1, 3, theme);
-    ctx.fillStyle = theme.textSub;
+    drawDotsIndicator(ctx, W, H - 46, 1, 3, theme);
+    ctx.fillStyle = '#ffffff';
     ctx.font = '700 24px Inter, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(showPrice ? 'Onde comprar 👉' : 'Acesse o site 👉', W - 54, H - 48);
+    ctx.fillText('Acesse o site 👉', W - 52, H - 38);
 
     const blob = await canvasToBlob(canvas);
     slides.push({
       index: 2,
-      label: 'Slide 2 — Detalhes & Oferta',
-      filename: `AM3D_${product?.ft_id || 'post'}_carrossel_2_oferta.png`,
+      label: 'Slide 2 — Destaque (4:5)',
+      filename: `AM3D_${product?.ft_id || 'post'}_carrossel_2_destaque.png`,
       dataUrl: canvas.toDataURL('image/png'),
       blob,
     });
   }
 
-  // ── SLIDE 3: LOGO OFICIAL + SITE aem3d.com.br + CTA ──────────────────────
-  {
-    const canvas = document.createElement('canvas');
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext('2d');
-
-    paintBackground(ctx, W, H, theme);
-
-    // Card central para destacar a Logo A&M 3D
-    const logoCardW = 460;
-    const logoCardH = 260;
-    const logoCardX = (W - logoCardW) / 2;
-    const logoCardY = 120;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.22)';
-    ctx.shadowBlur = 32;
-    drawRoundRect(ctx, logoCardX, logoCardY, logoCardW, logoCardH, 36);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.restore();
-
-    if (logoImg) {
-      drawContainImage(ctx, logoImg, logoCardX + 36, logoCardY + 26, logoCardW - 72, logoCardH - 52);
-    } else {
-      ctx.fillStyle = '#0f172a';
-      ctx.font = '900 72px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('A&M 3D', W / 2, logoCardY + 155);
-    }
-
-    // Chamada principal personalizável (Cena 3)
-    ctx.fillStyle = theme.textMain;
-    ctx.font = '900 46px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    const c3Lines = wrapTextLines(ctx, customScene3, W - 120, 2);
-    let c3y = c3Lines.length > 1 ? 448 : 470;
-    c3Lines.forEach((ln) => {
-      ctx.fillText(ln, W / 2, c3y);
-      c3y += 52;
-    });
-
-    ctx.fillStyle = theme.textSub;
-    ctx.font = '600 28px Inter, sans-serif';
-    ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 548);
-
-    // Botão visual chamativo do site
-    const btnW = 700;
-    const btnH = 116;
-    const btnX = (W - btnW) / 2;
-    const btnY = 576;
-
-    const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
-    btnGrad.addColorStop(0, '#7c3aed');
-    btnGrad.addColorStop(1, '#ec4899');
-    drawRoundRect(ctx, btnX, btnY, btnW, btnH, 58);
-    ctx.fillStyle = btnGrad;
-    ctx.fill();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '900 46px Inter, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('🛍️  aem3d.com.br', W / 2, btnY + btnH / 2);
-    ctx.textBaseline = 'alphabetic';
-
-    // Selos de confiança
-    const perks = [
-      '✅ 5% OFF no Pix em toda a loja',
-      '📦 Envio seguro para todo o Brasil',
-      '🔒 Pagamento protegido via Mercado Pago',
-    ];
-    let py = 768;
-    ctx.font = '700 27px Inter, sans-serif';
-    ctx.fillStyle = theme.textMain;
-    perks.forEach((pk) => {
-      ctx.fillText(pk, W / 2, py);
-      py += 48;
-    });
-
-    // Rodapé social
-    ctx.fillStyle = theme.textSub;
-    ctx.font = '700 28px Inter, sans-serif';
-    ctx.fillText(`📸 Siga @${igUsername || 'aem3d_'}  •  💬 Dúvidas? Chame no Direct ou WhatsApp`, W / 2, H - 105);
-
-    drawDotsIndicator(ctx, W, H - 52, 2, 3, theme);
-
-    const blob = await canvasToBlob(canvas);
-    slides.push({
-      index: 3,
-      label: 'Slide 3 — Logo & Site',
-      filename: `AM3D_${product?.ft_id || 'post'}_carrossel_3_site.png`,
-      dataUrl: canvas.toDataURL('image/png'),
-      blob,
-    });
-  }
+  // ── SLIDE 3: LOGO OFICIAL A&M 3D + SITE aem3d.com.br ────────────────────
+  const slide3 = await generateBrandClosingSlide({
+    product,
+    scene3Text,
+    logoUrl,
+    themeKey,
+    igUsername,
+    width: W,
+    height: H,
+  });
+  slides.push(slide3);
 
   return slides;
 }
 
 // ============================================================================
-// 2. GERADOR DE ARTE ÚNICA (STORY 1080x1920 OU FEED 1080x1080) COM LOGO
+// 2. ARTE ÚNICA FULL-BLEED (STORY 1080x1920 OU FEED 1080x1350)
 // ============================================================================
 export async function generateSingleArt({
   product,
@@ -551,14 +627,12 @@ export async function generateSingleArt({
   const theme = CREATIVE_THEMES[themeKey] || CREATIVE_THEMES.dark_premium;
   const isStory = format === 'story';
   const W = 1080;
-  const H = isStory ? 1920 : 1080;
+  const H = isStory ? 1920 : 1350;
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d');
-
-  paintBackground(ctx, W, H, theme);
 
   const photoList = (photos.length > 0 ? photos : product?.fotos || []).filter(Boolean);
   const [prodImg, logoImg] = await Promise.all([
@@ -566,97 +640,61 @@ export async function generateSingleArt({
     loadSafeImage(logoUrl),
   ]);
 
-  // Logo no topo
-  if (logoImg) {
-    const lW = isStory ? 260 : 190;
-    const lH = isStory ? 100 : 72;
-    drawRoundRect(ctx, (W - lW) / 2, isStory ? 64 : 26, lW, lH, 20);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    drawContainImage(ctx, logoImg, (W - lW) / 2 + 18, (isStory ? 64 : 26) + 10, lW - 36, lH - 20);
-  }
+  const { isLightTop } = drawFullBleedSmartPhoto(ctx, prodImg, W, H, {
+    zoom: 1.0,
+    topSafe: isStory ? 0.09 : 0.08,
+    bottomSafe: isStory ? 0.28 : 0.26,
+  });
+  drawEditorialScrim(ctx, W, H, theme, isStory ? 0.56 : 0.54);
+  drawTopPillAndLogo(ctx, W, logoImg, '✨ A&M 3D • IMPRESSÃO 3D', isLightTop, theme);
 
-  // Foto principal
-  const imgSize = isStory ? 820 : 520;
-  const imgX = (W - imgSize) / 2;
-  const imgY = isStory ? 210 : 122;
-
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.28)';
-  ctx.shadowBlur = 32;
-  drawRoundRect(ctx, imgX, imgY, imgSize, imgSize, 42);
-  ctx.fillStyle = '#ffffff';
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  drawRoundRect(ctx, imgX, imgY, imgSize, imgSize, 42);
-  ctx.clip();
-  if (prodImg) drawCoverImage(ctx, prodImg, imgX, imgY, imgSize, imgSize, 1.02);
-  ctx.restore();
-
-  // Título
+  const textX = 60;
+  const textMaxW = W - 120;
   const title = (headline || product?.titulo || '').trim();
-  ctx.fillStyle = theme.textMain;
-  ctx.font = `900 ${isStory ? 54 : 42}px Inter, sans-serif`;
-  ctx.textAlign = 'center';
-  const lines = wrapTextLines(ctx, title, W - 120, 2);
-  let textY = imgY + imgSize + (isStory ? 110 : 74);
+
+  ctx.fillStyle = theme.accent;
+  drawRoundRect(ctx, textX, H - (isStory ? 480 : 340), 96, 8, 4);
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `900 ${isStory ? 60 : 54}px Inter, sans-serif`;
+  ctx.textAlign = 'left';
+  const lines = wrapTextLines(ctx, title, textMaxW, 2);
+  let ty = H - (isStory ? 404 : 268);
   lines.forEach((ln) => {
-    ctx.fillText(ln, W / 2, textY);
-    textY += isStory ? 66 : 50;
+    ctx.fillText(ln, textX, ty);
+    ty += isStory ? 72 : 64;
   });
 
-  // Bloco inferior: com Preço (se showPrice=true) ou Divulgação p/ o site (se showPrice=false)
   const preco = Number(product?.preco || 0);
-  const pillW = isStory ? 820 : 740;
-  const pillH = isStory ? 142 : 108;
-  const pillX = (W - pillW) / 2;
-  const pillY = textY + (isStory ? 30 : 12);
-
   if (showPrice && preco > 0) {
     const pixVal = preco * 0.95;
-    drawRoundRect(ctx, pillX, pillY, pillW, pillH, 30);
+    drawRoundRect(ctx, textX, ty + 16, textMaxW, 118, 24);
     ctx.fillStyle = theme.pixBg;
     ctx.fill();
-
     ctx.fillStyle = '#ffffff';
-    ctx.font = `900 ${isStory ? 52 : 42}px Inter, sans-serif`;
-    ctx.fillText(`${fmtBRL(pixVal)} no Pix (5% OFF)`, W / 2, pillY + (isStory ? 62 : 50));
-
+    ctx.textAlign = 'center';
+    ctx.font = '900 46px Inter, sans-serif';
+    ctx.fillText(`${fmtBRL(pixVal)} no Pix (5% OFF)`, W / 2, ty + 72);
+    ctx.font = '600 24px Inter, sans-serif';
     ctx.fillStyle = '#ecfdf5';
-    ctx.font = `600 ${isStory ? 28 : 24}px Inter, sans-serif`;
-    ctx.fillText(`ou ${fmtBRL(preco)} no cartão  •  Pronta entrega`, W / 2, pillY + (isStory ? 108 : 86));
+    ctx.fillText(`ou ${fmtBRL(preco)} no cartão • Pronta entrega`, W / 2, ty + 112);
   } else {
-    drawRoundRect(ctx, pillX, pillY, pillW, pillH, 30);
-    ctx.fillStyle = theme.pillBg;
-    ctx.fill();
-    ctx.strokeStyle = theme.pillBorder;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    const customLine = (scene2Text || 'Conheça esse e outros modelos exclusivos no nosso site!').trim();
-    ctx.fillStyle = theme.textMain;
-    ctx.font = `700 ${isStory ? 34 : 28}px Inter, sans-serif`;
-    const sLines = wrapTextLines(ctx, customLine, pillW - 60, 2);
-    const lh = isStory ? 44 : 36;
-    let sy = pillY + (pillH - (sLines.length - 1) * lh) / 2 + 10;
-    sLines.forEach((ln) => {
-      ctx.fillText(ln, W / 2, sy);
-      sy += lh;
-    });
+    ctx.fillStyle = theme.textSub;
+    ctx.font = `600 ${isStory ? 32 : 28}px Inter, sans-serif`;
+    const subLines = wrapTextLines(
+      ctx,
+      scene2Text || 'Conheça esse e outros modelos exclusivos no nosso site oficial!',
+      textMaxW,
+      2
+    );
+    subLines.forEach((ln, idx) => ctx.fillText(ln, textX, ty + 16 + idx * (isStory ? 42 : 36)));
   }
 
-  // Rodapé
-  const footY = isStory ? H - 150 : H - 44;
-  ctx.fillStyle = theme.textSub;
-  ctx.font = `800 ${isStory ? 36 : 26}px Inter, sans-serif`;
-  ctx.fillText(`🛍️ aem3d.com.br   •   📸 @${igUsername || 'aem3d_'}`, W / 2, footY);
-  if (isStory) {
-    ctx.fillStyle = theme.accent;
-    ctx.font = '700 28px Inter, sans-serif';
-    ctx.fillText('Envio para todo o Brasil 🇧🇷', W / 2, footY + 50);
-  }
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `800 ${isStory ? 32 : 26}px Inter, sans-serif`;
+  ctx.textAlign = 'left';
+  ctx.fillText(`🛍️ aem3d.com.br   •   📸 @${igUsername || 'aem3d_'}`, textX, H - (isStory ? 96 : 44));
 
   const blob = await canvasToBlob(canvas);
   return {
@@ -667,7 +705,7 @@ export async function generateSingleArt({
 }
 
 // ============================================================================
-// 3. GERADOR DE VÍDEO REELS ANIMADO GRATUITO (9:16 • 720x1280 • ~12s • 30fps)
+// 3. VÍDEO REELS ANIMADO FULL-BLEED (9:16 • 720x1280 • 12s • GRÁTIS)
 // ============================================================================
 export async function generateReelsVideo({
   product,
@@ -676,7 +714,7 @@ export async function generateReelsVideo({
   scene2Text = '',
   scene3Text = '',
   showPrice = false,
-  badgeTop = '✨ IMPRESSÃO 3D  •  A&M 3D',
+  badgeTop = '✨ IMPRESSÃO 3D EXCLUSIVA',
   photos = [],
   logoUrl = '/logo.png',
   themeKey = 'dark_premium',
@@ -691,7 +729,7 @@ export async function generateReelsVideo({
   const W = 720;
   const H = 1280;
   const FPS = 30;
-  const DURATION_MS = 12000; // 12 segundos (Cena 1: 0-4s | Cena 2: 4-8s | Cena 3 Logo/Site: 8-12s)
+  const DURATION_MS = 12000;
 
   const photoList = (photos.length > 0 ? photos : product?.fotos || []).filter(Boolean);
   const [img1, img2, logoImg] = await Promise.all([
@@ -701,24 +739,20 @@ export async function generateReelsVideo({
   ]);
 
   const title = (headline || product?.titulo || 'Peça Exclusiva 3D').trim();
-  const sub1 = (scene1Sub || 'Produção própria com acabamento premium 🖨️').trim();
+  const sub1 = (scene1Sub || 'Design exclusivo em impressão 3D • A&M 3D').trim();
   const customScene2 = (
     scene2Text ||
-    'Design exclusivo feito em impressão 3D para dar um toque especial no seu ambiente.'
+    'Produção própria camada por camada com acabamento fino para destacar o seu ambiente.'
   ).trim();
   const customScene3 = (scene3Text || 'Conheça esse e outros modelos no site!').trim();
   const preco = Number(product?.preco || 0);
   const pixPrice = preco * 0.95;
-  const variacoes = Array.isArray(product?.variacoes)
-    ? product.variacoes.map((v) => v.nome).filter(Boolean)
-    : [];
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  // Escolhe melhor formato suportado pelo navegador (prefere MP4 H.264 quando disponível no Chrome/Edge)
   const mimeCandidates = [
     { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
     { mime: 'video/mp4', ext: 'mp4' },
@@ -744,219 +778,168 @@ export async function generateReelsVideo({
   const easeOutCubic = (t) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 
   const renderFrame = (elapsedMs) => {
-    paintBackground(ctx, W, H, theme);
-
-    // Barra de progresso discreta no topo
     const totalProgress = Math.min(1, elapsedMs / DURATION_MS);
-    ctx.fillStyle = 'rgba(255,255,255,0.18)';
-    ctx.fillRect(40, 26, W - 80, 5);
-    ctx.fillStyle = theme.accent;
-    ctx.fillRect(40, 26, (W - 80) * totalProgress, 5);
 
     if (elapsedMs < 4000) {
-      // ── CENA 1 (0–4s): CAPA COM ZOOM KEN BURNS + GANCHO ────────────────
+      // CENA 1: PRODUTO INTEIRO FULL-BLEED COM ZOOM SUAVE
       const p = elapsedMs / 4000;
       const enter = easeOutCubic(Math.min(1, p * 3));
-      const fadeOut = p > 0.88 ? 1 - (p - 0.88) / 0.12 : 1;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, enter * fadeOut));
+      const { isLightTop } = drawFullBleedSmartPhoto(ctx, img1, W, H, {
+        zoom: 1.0 + p * 0.08,
+        panY: -p * 10,
+        topSafe: 0.09,
+        bottomSafe: 0.28,
+      });
+      drawEditorialScrim(ctx, W, H, theme, 0.56);
 
-      // Badge topo
-      ctx.font = '800 20px Inter, sans-serif';
-      const badgeLabel = (badgeTop || '✨ IMPRESSÃO 3D  •  A&M 3D').trim();
-      const bW = Math.min(W - 80, Math.max(360, ctx.measureText(badgeLabel).width + 52));
-      drawRoundRect(ctx, (W - bW) / 2, 74, bW, 46, 23);
-      ctx.fillStyle = theme.pillBg;
+      ctx.save();
+      ctx.globalAlpha = enter;
+      drawTopPillAndLogo(ctx, W, logoImg, badgeTop, isLightTop, theme);
+
+      const tx = 44;
+      const maxW = W - 88;
+      ctx.fillStyle = theme.accent;
+      drawRoundRect(ctx, tx, H - 332 + (1 - enter) * 20, 74, 6, 3);
       ctx.fill();
-      ctx.fillStyle = theme.textMain;
-      ctx.textAlign = 'center';
-      ctx.fillText(badgeLabel, W / 2, 104);
 
-      // Foto 1 com zoom suave (1.0 -> 1.14)
-      const boxS = 560;
-      const boxX = (W - boxS) / 2;
-      const boxY = 165;
-      ctx.save();
-      drawRoundRect(ctx, boxX, boxY, boxS, boxS, 32);
       ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.clip();
-      if (img1) {
-        drawCoverImage(ctx, img1, boxX, boxY, boxS, boxS, 1.0 + p * 0.14, -p * 14, 0);
-      }
-      ctx.restore();
-
-      // Título subindo suavemente
-      const slideOffset = (1 - enter) * 32;
-      ctx.fillStyle = theme.textMain;
-      ctx.font = '900 38px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      const lines = wrapTextLines(ctx, title, W - 90, 2);
-      let ty = 815 + slideOffset;
+      ctx.font = '900 40px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      const lines = wrapTextLines(ctx, title, maxW, 2);
+      let ty = H - 274 + (1 - enter) * 20;
       lines.forEach((ln) => {
-        ctx.fillText(ln, W / 2, ty);
+        ctx.fillText(ln, tx, ty);
         ty += 48;
       });
 
       ctx.fillStyle = theme.textSub;
-      ctx.font = '700 23px Inter, sans-serif';
-      const s1Lines = wrapTextLines(ctx, sub1, W - 90, 2);
-      s1Lines.forEach((ln, idx) => {
-        ctx.fillText(ln, W / 2, ty + 24 + idx * 32);
+      ctx.font = '600 22px Inter, sans-serif';
+      wrapTextLines(ctx, sub1, maxW, 2).forEach((ln, i) => {
+        ctx.fillText(ln, tx, ty + 8 + i * 30);
       });
       ctx.restore();
     } else if (elapsedMs < 8000) {
-      // ── CENA 2 (4–8s): DETALHE + TEXTO LIVRE DE DIVULGAÇÃO (OU PREÇO OPCIONAL) ──
+      // CENA 2: DETALHE FULL-BLEED + TEXTO DE DIVULGAÇÃO (OU PREÇO)
       const p = (elapsedMs - 4000) / 4000;
       const enter = easeOutCubic(Math.min(1, p * 3));
-      const fadeOut = p > 0.88 ? 1 - (p - 0.88) / 0.12 : 1;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, enter * fadeOut));
+      const { isLightTop } = drawFullBleedSmartPhoto(ctx, img2, W, H, {
+        zoom: photoList.length >= 2 ? 1.08 - p * 0.07 : 1.12 - p * 0.06,
+        panX: p * 10,
+        topSafe: 0.09,
+        bottomSafe: 0.30,
+      });
+      drawEditorialScrim(ctx, W, H, theme, 0.52);
 
-      // Foto 2 com zoom inverso / pan suave
-      const boxS = 540;
-      const boxX = (W - boxS) / 2;
-      const boxY = 100;
       ctx.save();
-      drawRoundRect(ctx, boxX, boxY, boxS, boxS, 32);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.clip();
-      if (img2) {
-        drawCoverImage(ctx, img2, boxX, boxY, boxS, boxS, 1.15 - p * 0.11, p * 16, 0);
-      }
-      ctx.restore();
-
-      // Variações
-      ctx.fillStyle = theme.textSub;
-      ctx.font = '700 22px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        variacoes.length > 0
-          ? `🎨 Cores: ${variacoes.slice(0, 4).join(' • ')}`
-          : '✨ Peça exclusiva A&M 3D • Envio para todo o Brasil',
-        W / 2,
-        702
+      ctx.globalAlpha = enter;
+      drawTopPillAndLogo(
+        ctx,
+        W,
+        logoImg,
+        showPrice ? '🔥 5% OFF NO PIX' : '✨ DETALHES QUE ENCANTAM',
+        isLightTop,
+        theme
       );
 
-      // Card central: com preço (se showPrice=true) OU com a mensagem personalizada do usuário
-      const pulse = 1 + Math.sin(p * Math.PI * 3) * 0.012;
-      const pillW = 620 * pulse;
-      const pillH = 210 * pulse;
-      const pillX = (W - pillW) / 2;
-      const pillY = 740 + (1 - enter) * 35;
+      const tx = 44;
+      const maxW = W - 88;
 
       if (showPrice && preco > 0) {
-        drawRoundRect(ctx, pillX, pillY, pillW, pillH, 26);
+        drawRoundRect(ctx, tx, H - 305 + (1 - enter) * 22, maxW, 172, 22);
         ctx.fillStyle = theme.pixBg;
         ctx.fill();
-
         ctx.fillStyle = '#ffffff';
-        ctx.font = '700 20px Inter, sans-serif';
-        ctx.fillText('CONDIÇÃO ESPECIAL NO SITE (5% OFF NO PIX)', W / 2, pillY + 46);
-        ctx.font = '900 56px Inter, sans-serif';
-        ctx.fillText(fmtBRL(pixPrice), W / 2, pillY + 120);
-        ctx.font = '600 21px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.font = '700 18px Inter, sans-serif';
+        ctx.fillText('OFERTA NO SITE (5% OFF NO PIX)', W / 2, H - 264 + (1 - enter) * 22);
+        ctx.font = '900 50px Inter, sans-serif';
+        ctx.fillText(fmtBRL(pixPrice), W / 2, H - 196 + (1 - enter) * 22);
+        ctx.font = '600 19px Inter, sans-serif';
         ctx.fillStyle = '#ecfdf5';
-        ctx.fillText(`ou ${fmtBRL(preco)} no cartão via Mercado Pago`, W / 2, pillY + 166);
+        ctx.fillText(`ou ${fmtBRL(preco)} no cartão • Pronta entrega`, W / 2, H - 156 + (1 - enter) * 22);
       } else {
-        drawRoundRect(ctx, pillX, pillY, pillW, pillH, 26);
-        ctx.fillStyle = theme.pillBg;
-        ctx.fill();
-        ctx.strokeStyle = theme.pillBorder;
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.fillStyle = theme.textMain;
-        ctx.font = '700 27px Inter, sans-serif';
-        const s2Lines = wrapTextLines(ctx, customScene2, pillW - 60, 4);
-        const lh = 38;
-        let sy = pillY + (pillH - (s2Lines.length - 1) * lh) / 2 + 10;
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 30px Inter, sans-serif';
+        ctx.textAlign = 'left';
+        const s2Lines = wrapTextLines(ctx, customScene2, maxW, 4);
+        let sy = H - 295 + (1 - enter) * 20;
         s2Lines.forEach((ln) => {
-          ctx.fillText(ln, W / 2, sy);
-          sy += lh;
+          ctx.fillText(ln, tx, sy);
+          sy += 40;
         });
       }
 
-      ctx.fillStyle = theme.textMain;
-      ctx.font = '700 22px Inter, sans-serif';
-      ctx.fillText('🌐 Confira detalhes e fotos em aem3d.com.br', W / 2, 1025);
+      ctx.fillStyle = theme.textSub;
+      ctx.font = '700 20px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`🛍️ aem3d.com.br  •  @${igUsername || 'aem3d_'}`, tx, H - 62);
       ctx.restore();
     } else {
-      // ── CENA 3 (8–12s): LOGO OFICIAL + CHAMADA PERSONALIZADA + SITE aem3d.com.br ──
+      // CENA 3: ENCERRAMENTO DE MARCA COM LOGO OFICIAL A&M 3D + SITE
       const p = (elapsedMs - 8000) / 4000;
       const enter = easeOutCubic(Math.min(1, p * 2.8));
+      paintBrandBg(ctx, W, H, theme);
+
       ctx.save();
       ctx.globalAlpha = enter;
-
-      const scaleLogo = 0.88 + enter * 0.12;
-      const cardW = 360 * scaleLogo;
-      const cardH = 210 * scaleLogo;
+      const sc = 0.90 + enter * 0.10;
+      const cardW = 360 * sc;
+      const cardH = 210 * sc;
       const cardX = (W - cardW) / 2;
-      const cardY = 215 + (210 - cardH) / 2;
+      const cardY = 230 + (210 - cardH) / 2;
 
       drawRoundRect(ctx, cardX, cardY, cardW, cardH, 30);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
       if (logoImg) {
         drawContainImage(ctx, logoImg, cardX + 26, cardY + 20, cardW - 52, cardH - 40);
-      } else {
-        ctx.fillStyle = '#0f172a';
-        ctx.font = '900 56px Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('A&M 3D', W / 2, cardY + 125);
       }
 
-      ctx.fillStyle = theme.textMain;
+      ctx.fillStyle = '#ffffff';
       ctx.font = '900 38px Inter, sans-serif';
       ctx.textAlign = 'center';
       const c3Lines = wrapTextLines(ctx, customScene3, W - 90, 2);
-      let c3y = c3Lines.length > 1 ? 505 : 535;
+      let c3y = c3Lines.length > 1 ? 520 : 548;
       c3Lines.forEach((ln) => {
         ctx.fillText(ln, W / 2, c3y);
         c3y += 46;
       });
 
       ctx.fillStyle = theme.textSub;
-      ctx.font = '600 24px Inter, sans-serif';
-      ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 608);
+      ctx.font = '600 23px Inter, sans-serif';
+      ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 622);
 
-      // Botão chamativo site
       const btnW = 540;
-      const btnH = 92;
+      const btnH = 90;
       const btnX = (W - btnW) / 2;
-      const btnY = 648;
+      const btnY = 662;
       const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
-      btnGrad.addColorStop(0, '#7c3aed');
-      btnGrad.addColorStop(1, '#ec4899');
-      drawRoundRect(ctx, btnX, btnY, btnW, btnH, 46);
+      btnGrad.addColorStop(0, theme.accent);
+      btnGrad.addColorStop(1, theme.accent2);
+      drawRoundRect(ctx, btnX, btnY, btnW, btnH, 45);
       ctx.fillStyle = btnGrad;
       ctx.fill();
 
       ctx.fillStyle = '#ffffff';
-      ctx.font = '900 36px Inter, sans-serif';
+      ctx.font = '900 35px Inter, sans-serif';
       ctx.textBaseline = 'middle';
       ctx.fillText('🛍️  aem3d.com.br', W / 2, btnY + btnH / 2);
       ctx.textBaseline = 'alphabetic';
 
-      ctx.fillStyle = theme.textMain;
-      ctx.font = '700 24px Inter, sans-serif';
-      ctx.fillText('✅ 5% OFF no Pix   •   📦 Envio Nacional', W / 2, 815);
-
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 23px Inter, sans-serif';
+      ctx.fillText('✨ Impressão 3D  •  📦 Envio p/ todo o Brasil', W / 2, 825);
       ctx.fillStyle = theme.textSub;
-      ctx.font = '800 26px Inter, sans-serif';
-      ctx.fillText(`📸 @${igUsername || 'aem3d_'}`, W / 2, 885);
-
+      ctx.font = '800 25px Inter, sans-serif';
+      ctx.fillText(`📸 @${igUsername || 'aem3d_'}`, W / 2, 888);
       ctx.restore();
     }
 
-    // Marca d'água discreta no rodapé das cenas 1 e 2
-    if (elapsedMs < 8000) {
-      ctx.fillStyle = theme.textSub;
-      ctx.font = '700 22px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`🛍️ aem3d.com.br  •  @${igUsername || 'aem3d_'}`, W / 2, H - 56);
-    }
+    // Barra discreta de progresso no topo
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    ctx.fillRect(36, 18, W - 72, 4);
+    ctx.fillStyle = theme.accent;
+    ctx.fillRect(36, 18, (W - 72) * totalProgress, 4);
   };
 
   return await new Promise((resolve, reject) => {
@@ -977,7 +960,6 @@ export async function generateReelsVideo({
 
     recorder.start(250);
     const startPerf = performance.now();
-
     const step = () => {
       const elapsed = performance.now() - startPerf;
       if (elapsed >= DURATION_MS) {
@@ -992,7 +974,6 @@ export async function generateReelsVideo({
       onProgress(Math.min(98, Math.round((elapsed / DURATION_MS) * 100)));
       requestAnimationFrame(step);
     };
-
     requestAnimationFrame(step);
   });
 }
