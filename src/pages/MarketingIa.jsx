@@ -73,6 +73,7 @@ export default function MarketingIa() {
 
   // Estúdio IA
   const [selectedFtId, setSelectedFtId] = useState('');
+  const [selectedVariationKey, setSelectedVariationKey] = useState('all'); // 'all' ou id/nome da variação
   const [productSearch, setProductSearch] = useState('');
   const [postType, setPostType] = useState('feed'); // 'feed' | 'carousel' | 'reels' | 'story'
   const [tone, setTone] = useState('venda_direta'); // 'venda_direta' | 'presente_emocional' | 'bastidores_3d'
@@ -234,15 +235,95 @@ export default function MarketingIa() {
     loadRoiMonth(roiMonth);
   }, [roiMonth, empresaId]);
 
-  const selectedProduct = useMemo(
+  const getVariationPhotos = (v) => {
+    if (!v) return [];
+    const list = [
+      ...(Array.isArray(v.fotos) ? v.fotos : []),
+      ...(v.foto ? [v.foto] : []),
+    ].map((u) => String(u || '').trim()).filter(Boolean);
+    return Array.from(new Set(list));
+  };
+
+  const getProductPhotosForSelection = (prod, varKey = 'all') => {
+    if (!prod) return [];
+    const vars = Array.isArray(prod.variacoes) ? prod.variacoes : [];
+    if (varKey && varKey !== 'all' && vars.length > 0) {
+      const matched = vars.find((v) => String(v.id || v.nome) === String(varKey));
+      const vPhotos = getVariationPhotos(matched);
+      if (vPhotos.length > 0) return vPhotos;
+    }
+    if (vars.length > 0) {
+      // Em "Todas as cores", monta um mix pegando a 1ª foto de CADA cor com estoque primeiro
+      const orderedVars = [...vars].sort((a, b) => Number(b.estoque || 0) - Number(a.estoque || 0));
+      const mixFirst = [];
+      const rest = [];
+      orderedVars.forEach((v) => {
+        const vp = getVariationPhotos(v);
+        if (vp[0]) mixFirst.push(vp[0]);
+        if (vp.length > 1) rest.push(...vp.slice(1));
+      });
+      const combined = Array.from(new Set([...mixFirst, ...rest, ...(prod.fotos || [])].filter(Boolean)));
+      if (combined.length > 0) return combined;
+    }
+    return Array.isArray(prod.fotos) ? prod.fotos.filter(Boolean) : [];
+  };
+
+  const buildVariationCleanTitle = (prod, matchedVar) => {
+    let baseTitle = String(prod?.titulo || '').trim();
+    const vars = Array.isArray(prod?.variacoes) ? prod.variacoes : [];
+    // Se o título pai termina com o nome de uma cor (ex: "... Vermelho"), limpa quando escolhemos outra cor ou "Todas"
+    for (const v of vars) {
+      const vName = String(v?.nome || '').trim();
+      if (!vName) continue;
+      const escaped = vName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:\\s*[-–—|/,]?\\s*)${escaped}$`, 'i');
+      if (re.test(baseTitle)) {
+        baseTitle = baseTitle.replace(re, '').trim();
+        break;
+      }
+    }
+    if (matchedVar?.nome) {
+      return `${baseTitle} — ${matchedVar.nome}`;
+    }
+    return baseTitle || String(prod?.titulo || '');
+  };
+
+  const baseSelectedProduct = useMemo(
     () => catalogProducts.find((p) => p.ft_id === selectedFtId) || null,
     [catalogProducts, selectedFtId]
   );
 
+  const selectedProduct = useMemo(() => {
+    if (!baseSelectedProduct) return null;
+    const vars = Array.isArray(baseSelectedProduct.variacoes) ? baseSelectedProduct.variacoes : [];
+    const matchedVar =
+      selectedVariationKey !== 'all'
+        ? vars.find((v) => String(v.id || v.nome) === String(selectedVariationKey)) || null
+        : null;
+    const activePhotos = getProductPhotosForSelection(baseSelectedProduct, selectedVariationKey);
+    const activeTitle = buildVariationCleanTitle(baseSelectedProduct, matchedVar);
+    const activeStock = matchedVar
+      ? Math.max(0, Number(matchedVar.estoque ?? baseSelectedProduct.estoque ?? 0))
+      : baseSelectedProduct.estoque;
+    const activeUrl = matchedVar?.nome
+      ? `${STORE_URL}/?produto=${encodeURIComponent(baseSelectedProduct.ft_id)}&variacao=${encodeURIComponent(matchedVar.nome)}`
+      : baseSelectedProduct.url;
+
+    return {
+      ...baseSelectedProduct,
+      tituloOriginal: baseSelectedProduct.titulo,
+      titulo: activeTitle,
+      fotos: activePhotos,
+      estoque: activeStock,
+      url: activeUrl,
+      activeVariation: matchedVar,
+    };
+  }, [baseSelectedProduct, selectedVariationKey]);
+
   // Top sugestões da semana: produtos com foto + estoque >= 2 + boa margem
   const weeklySuggestions = useMemo(() => {
     return [...catalogProducts]
-      .filter((p) => p.estoque >= 2 && p.preco > 0 && p.fotos.length > 0)
+      .filter((p) => p.estoque >= 2 && p.preco > 0 && getProductPhotosForSelection(p, 'all').length > 0)
       .sort((a, b) => {
         const scoreA = Math.min(a.estoque, 30) * Math.max(10, a.margemPct);
         const scoreB = Math.min(b.estoque, 30) * Math.max(10, b.margemPct);
@@ -254,11 +335,13 @@ export default function MarketingIa() {
   const filteredCatalog = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
     if (!q) return catalogProducts;
-    return catalogProducts.filter(
-      (p) =>
-        String(p.ft_id || '').toLowerCase().includes(q) ||
-        String(p.titulo || '').toLowerCase().includes(q)
-    );
+    return catalogProducts.filter((p) => {
+      const matchId = String(p.ft_id || '').toLowerCase().includes(q);
+      const matchTitle = String(p.titulo || '').toLowerCase().includes(q);
+      const matchVar = Array.isArray(p.variacoes)
+        && p.variacoes.some((v) => String(v?.nome || '').toLowerCase().includes(q));
+      return matchId || matchTitle || matchVar;
+    });
   }, [catalogProducts, productSearch]);
 
   const truncateAtWord = (raw, maxLen) => {
@@ -272,22 +355,47 @@ export default function MarketingIa() {
     return out.replace(/[\s,+\-–—•:|/]+$/g, '').trim();
   };
 
-  const selectProductInStudio = (prod) => {
+  const selectProductInStudio = (prod, varKey = 'all') => {
     if (!prod) return;
     setSelectedFtId(prod.ft_id);
+    setSelectedVariationKey(varKey);
     setEditingPostId(null);
     setCarouselSlides([]);
     if (generatedVideo?.url) {
       URL.revokeObjectURL(generatedVideo.url);
       setGeneratedVideo(null);
     }
+    const vars = Array.isArray(prod.variacoes) ? prod.variacoes : [];
+    const matchedVar = varKey !== 'all'
+      ? vars.find((v) => String(v.id || v.nome) === String(varKey)) || null
+      : null;
+    const cleanTitle = buildVariationCleanTitle(prod, matchedVar);
+    const activePhotos = getProductPhotosForSelection(prod, varKey);
     const pixVal = (prod.preco * 0.95).toFixed(2).replace('.', ',');
     setDraft((prev) => ({
       ...prev,
-      title: `${postType.toUpperCase()} — ${prod.titulo}`,
-      story_headline: truncateAtWord(prod.titulo, 52),
+      title: `${postType.toUpperCase()} — ${cleanTitle}`,
+      story_headline: truncateAtWord(cleanTitle, 52),
       story_cta: `R$ ${pixVal} no Pix (5% OFF) • aem3d.com.br`,
-      mediaUrlsText: (prod.fotos || []).slice(0, 5).join('\n'),
+      mediaUrlsText: activePhotos.slice(0, 6).join('\n'),
+    }));
+  };
+
+  const handleSelectVariation = (varKey) => {
+    if (!baseSelectedProduct) return;
+    setSelectedVariationKey(varKey);
+    setCarouselSlides([]);
+    const vars = Array.isArray(baseSelectedProduct.variacoes) ? baseSelectedProduct.variacoes : [];
+    const matchedVar = varKey !== 'all'
+      ? vars.find((v) => String(v.id || v.nome) === String(varKey)) || null
+      : null;
+    const cleanTitle = buildVariationCleanTitle(baseSelectedProduct, matchedVar);
+    const activePhotos = getProductPhotosForSelection(baseSelectedProduct, varKey);
+    setDraft((prev) => ({
+      ...prev,
+      title: `${postType.toUpperCase()} — ${cleanTitle}`,
+      story_headline: truncateAtWord(cleanTitle, 52),
+      mediaUrlsText: activePhotos.slice(0, 6).join('\n'),
     }));
   };
 
@@ -1060,6 +1168,9 @@ export default function MarketingIa() {
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '10px' }}>
                     {weeklySuggestions.map((p) => {
                       const isSel = selectedFtId === p.ft_id;
+                      const cardThumb = getProductPhotosForSelection(p, 'all')[0] || p.fotos[0];
+                      const cardTitle = buildVariationCleanTitle(p, null);
+                      const varCount = Array.isArray(p.variacoes) ? p.variacoes.length : 0;
                       return (
                         <button
                           key={p.ft_id}
@@ -1078,19 +1189,19 @@ export default function MarketingIa() {
                           }}
                         >
                           <img
-                            src={p.fotos[0]}
-                            alt={p.titulo}
+                            src={cardThumb}
+                            alt={cardTitle}
                             style={{ width: '50px', height: '50px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0 }}
                           />
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {p.titulo}
+                              {cardTitle}
                             </div>
                             <div style={{ fontSize: '0.72rem', color: '#059669', fontWeight: 700 }}>
                               {fmtBRL(p.preco)} • Est: {p.estoque} un
                             </div>
                             <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
-                              {p.ft_id} • Margem ~{p.margemPct}%
+                              {p.ft_id} • Margem ~{p.margemPct}%{varCount > 0 ? ` • ${varCount} cores` : ''}
                             </div>
                           </div>
                         </button>
@@ -1124,11 +1235,16 @@ export default function MarketingIa() {
                       style={inputStyle}
                     >
                       <option value="">-- Selecione um produto --</option>
-                      {filteredCatalog.map((p) => (
-                        <option key={p.ft_id} value={p.ft_id}>
-                          {p.ft_id} — {p.titulo} ({fmtBRL(p.preco)} | Est: {p.estoque})
-                        </option>
-                      ))}
+                      {filteredCatalog.map((p) => {
+                        const varNames = Array.isArray(p.variacoes) && p.variacoes.length > 0
+                          ? ` [${p.variacoes.length} cores]`
+                          : '';
+                        return (
+                          <option key={p.ft_id} value={p.ft_id}>
+                            {p.ft_id} — {buildVariationCleanTitle(p, null)}{varNames} ({fmtBRL(p.preco)} | Est: {p.estoque})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
 
@@ -1136,6 +1252,7 @@ export default function MarketingIa() {
                     <div
                       style={{
                         display: 'flex',
+                        flexDirection: 'column',
                         gap: '10px',
                         padding: '10px',
                         borderRadius: '10px',
@@ -1143,30 +1260,99 @@ export default function MarketingIa() {
                         border: '1px solid var(--border-color)',
                       }}
                     >
-                      {selectedProduct.fotos[0] && (
-                        <img
-                          src={selectedProduct.fotos[0]}
-                          alt=""
-                          style={{ width: '64px', height: '64px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0 }}
-                        />
-                      )}
-                      <div style={{ fontSize: '0.78rem', minWidth: 0 }}>
-                        <div style={{ fontWeight: 800, color: 'var(--text-primary)' }}>{selectedProduct.titulo}</div>
-                        <div style={{ color: '#059669', fontWeight: 700, marginTop: '2px' }}>
-                          {fmtBRL(selectedProduct.preco)} (Pix: {fmtBRL(selectedProduct.preco * 0.95)})
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        {selectedProduct.fotos[0] && (
+                          <img
+                            src={selectedProduct.fotos[0]}
+                            alt=""
+                            style={{ width: '64px', height: '64px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0 }}
+                          />
+                        )}
+                        <div style={{ fontSize: '0.78rem', minWidth: 0 }}>
+                          <div style={{ fontWeight: 800, color: 'var(--text-primary)' }}>{selectedProduct.titulo}</div>
+                          <div style={{ color: '#059669', fontWeight: 700, marginTop: '2px' }}>
+                            {fmtBRL(selectedProduct.preco)} (Pix: {fmtBRL(selectedProduct.preco * 0.95)})
+                          </div>
+                          <div style={{ color: 'var(--text-secondary)', marginTop: '2px' }}>
+                            Estoque: <strong>{selectedProduct.estoque} un</strong> • Margem: <strong>{selectedProduct.margemPct}%</strong>
+                          </div>
+                          <a
+                            href={selectedProduct.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ fontSize: '0.72rem', color: '#7c3aed', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px', marginTop: '3px' }}
+                          >
+                            Link direto no site <ExternalLink size={11} />
+                          </a>
                         </div>
-                        <div style={{ color: 'var(--text-secondary)', marginTop: '2px' }}>
-                          Estoque: <strong>{selectedProduct.estoque} un</strong> • Margem: <strong>{selectedProduct.margemPct}%</strong>
-                        </div>
-                        <a
-                          href={selectedProduct.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{ fontSize: '0.72rem', color: '#7c3aed', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px', marginTop: '3px' }}
-                        >
-                          Link direto no site <ExternalLink size={11} />
-                        </a>
                       </div>
+
+                      {/* Seletor de Variação / Cor quando o produto tem variações */}
+                      {Array.isArray(baseSelectedProduct?.variacoes) && baseSelectedProduct.variacoes.length > 0 && (
+                        <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '8px' }}>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                            🎨 Escolha a cor / variação para a arte ({baseSelectedProduct.variacoes.length} disponíveis):
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectVariation('all')}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '4px 9px',
+                                borderRadius: '999px',
+                                fontSize: '0.73rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                border: selectedVariationKey === 'all' ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                                background: selectedVariationKey === 'all' ? 'rgba(124,58,237,0.14)' : 'var(--bg-primary)',
+                                color: selectedVariationKey === 'all' ? '#7c3aed' : 'var(--text-primary)',
+                              }}
+                              title="Mistura a foto de cada cor nos slides do carrossel"
+                            >
+                              🎨 Todas ({baseSelectedProduct.estoque} un)
+                            </button>
+                            {baseSelectedProduct.variacoes.map((v) => {
+                              const vKey = String(v.id || v.nome);
+                              const isSelVar = selectedVariationKey === vKey;
+                              const vThumb = getVariationPhotos(v)[0] || null;
+                              const vEst = Math.max(0, Number(v.estoque || 0));
+                              return (
+                                <button
+                                  key={vKey}
+                                  type="button"
+                                  onClick={() => handleSelectVariation(vKey)}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '5px',
+                                    padding: '3px 9px 3px 4px',
+                                    borderRadius: '999px',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                    border: isSelVar ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                                    background: isSelVar ? 'rgba(124,58,237,0.14)' : 'var(--bg-primary)',
+                                    color: isSelVar ? '#7c3aed' : 'var(--text-primary)',
+                                    opacity: vEst <= 0 ? 0.6 : 1,
+                                  }}
+                                >
+                                  {vThumb && (
+                                    <img
+                                      src={vThumb}
+                                      alt={v.nome}
+                                      style={{ width: '20px', height: '20px', borderRadius: '50%', objectFit: 'cover' }}
+                                    />
+                                  )}
+                                  <span>{v.nome} ({vEst})</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
