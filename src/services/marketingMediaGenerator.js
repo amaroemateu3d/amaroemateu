@@ -304,19 +304,18 @@ function canvasToBlob(canvas, type = 'image/png', quality = 0.95) {
 }
 
 // ============================================================================
-// SLIDE 3 REUTILIZÁVEL: ENCERRAMENTO DE MARCA COM LOGO OFICIAL + SITE
-// (Usado tanto no Carrossel Rápido quanto como Slide 3 do Carrossel IA!)
+// SLIDE 3 REUTILIZÁVEL: ENCERRAMENTO DE MARCA COM LOGO OFICIAL + CORES A&M 3D
+// (Paleta oficial da logo: Menta -> Azul Celeste -> Lilás sobre fundo estúdio clean)
+// (Usado tanto no Carrossel Rápido quanto como Slide 3 do Carrossel IA — R$ 0,00!)
 // ============================================================================
 export async function generateBrandClosingSlide({
   product,
   scene3Text = 'Conheça esse e outros modelos no nosso site!',
   logoUrl = '/logo.png',
-  themeKey = 'dark_premium',
   igUsername = 'aem3d_',
   width = 1080,
   height = 1350,
 }) {
-  const theme = CREATIVE_THEMES[themeKey] || CREATIVE_THEMES.dark_premium;
   const W = width;
   const H = height;
   const logoImg = await loadSafeImage(logoUrl);
@@ -326,88 +325,161 @@ export async function generateBrandClosingSlide({
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  paintBrandBg(ctx, W, H, theme);
+  // 1) Fundo estúdio clean que se funde 100% com o fundo branco da logo no topo
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+  bgGrad.addColorStop(0, '#ffffff');
+  bgGrad.addColorStop(0.44, '#ffffff');
+  bgGrad.addColorStop(0.72, '#f8faff');
+  bgGrad.addColorStop(1, '#f3e8ff');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
 
-  // Moldura elegante da Logo A&M 3D
-  const logoCardW = 500;
-  const logoCardH = 270;
-  const logoCardX = (W - logoCardW) / 2;
-  const logoCardY = Math.round(H * 0.14);
+  // Halos suaves nas cores exatas do filamento da logo (menta, azul celeste, lilás) na metade inferior
+  const drawSoftOrb = (cx, cy, r, rgbaCenter) => {
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    g.addColorStop(0, rgbaCenter);
+    g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  drawSoftOrb(W * 0.12, H * 0.74, W * 0.44, 'rgba(94, 234, 212, 0.22)');  // Menta
+  drawSoftOrb(W * 0.88, H * 0.68, W * 0.42, 'rgba(167, 139, 250, 0.22)'); // Lilás
+  drawSoftOrb(W * 0.50, H * 0.96, W * 0.50, 'rgba(96, 165, 250, 0.18)');  // Azul celeste
+
+  // 2) Logo A&M 3D em destaque no topo (bico da impressora 3D saindo direto da borda superior, ZERO retângulo!)
+  const logoAreaTop = 0;
+  const logoAreaH = Math.round(H * 0.42);
+  if (logoImg) {
+    // Encaixa a logo larga no topo preservando 100% da imagem sem corte
+    const targetW = W * 0.92;
+    const scale = Math.min(targetW / logoImg.width, logoAreaH / logoImg.height);
+    const dw = logoImg.width * scale;
+    const dh = logoImg.height * scale;
+    const dx = (W - dw) / 2;
+    const dy = logoAreaTop;
+    ctx.drawImage(logoImg, dx, dy, dw, dh);
+
+    // Suaviza discretamente a transição da base da foto da logo para o fundo
+    const fadeH = 44;
+    const fadeGrad = ctx.createLinearGradient(0, dy + dh - fadeH, 0, dy + dh + 6);
+    fadeGrad.addColorStop(0, 'rgba(255,255,255,0)');
+    fadeGrad.addColorStop(1, 'rgba(255,255,255,1)');
+    ctx.fillStyle = fadeGrad;
+    ctx.fillRect(0, dy + dh - fadeH, W, fadeH + 6);
+  } else {
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '900 84px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('A&M 3D', W / 2, Math.round(H * 0.24));
+  }
+
+  // 3) Filete degradê oficial da marca (menta -> azul -> lilás)
+  const dividerY = Math.round(H * 0.445);
+  const divW = 260;
+  const divGrad = ctx.createLinearGradient((W - divW) / 2, dividerY, (W + divW) / 2, dividerY);
+  divGrad.addColorStop(0, '#34d399');
+  divGrad.addColorStop(0.5, '#38bdf8');
+  divGrad.addColorStop(1, '#a855f7');
+  drawRoundRect(ctx, (W - divW) / 2, dividerY, divW, 8, 4);
+  ctx.fillStyle = divGrad;
+  ctx.fill();
+
+  // 4) Chamada principal editorial (alto contraste)
+  const ctaTitle = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '900 48px Inter, sans-serif';
+  ctx.textAlign = 'center';
+  const c3Lines = wrapTextLines(ctx, ctaTitle, W - 130, 2);
+  let cy = dividerY + 86;
+  c3Lines.forEach((ln) => {
+    ctx.fillText(ln, W / 2, cy);
+    cy += 60;
+  });
+
+  ctx.fillStyle = '#475569';
+  ctx.font = '600 28px Inter, sans-serif';
+  ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, cy + 20);
+
+  // 5) Botão pílula oficial com degradê da logo (Menta -> Azul -> Lilás)
+  const btnW = 740;
+  const btnH = 116;
+  const btnX = (W - btnW) / 2;
+  const btnY = cy + 56;
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
+  btnGrad.addColorStop(0, '#14b8a6');
+  btnGrad.addColorStop(0.48, '#3b82f6');
+  btnGrad.addColorStop(1, '#8b5cf6');
 
   ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.30)';
-  ctx.shadowBlur = 40;
-  drawRoundRect(ctx, logoCardX, logoCardY, logoCardW, logoCardH, 38);
-  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'rgba(59, 130, 246, 0.34)';
+  ctx.shadowBlur = 34;
+  ctx.shadowOffsetY = 12;
+  drawRoundRect(ctx, btnX, btnY, btnW, btnH, 58);
+  ctx.fillStyle = btnGrad;
   ctx.fill();
   ctx.restore();
 
-  if (logoImg) {
-    drawContainImage(ctx, logoImg, logoCardX + 42, logoCardY + 28, logoCardW - 84, logoCardH - 56);
-  } else {
-    ctx.fillStyle = '#0f172a';
-    ctx.font = '900 76px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('A&M 3D', W / 2, logoCardY + 160);
-  }
-
-  // Chamada principal
-  const ctaTitle = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '900 48px Inter, sans-serif';
-  ctx.textAlign = 'center';
-  const c3Lines = wrapTextLines(ctx, ctaTitle, W - 120, 2);
-  let cy = logoCardY + logoCardH + 110;
-  c3Lines.forEach((ln) => {
-    ctx.fillText(ln, W / 2, cy);
-    cy += 58;
-  });
-
-  ctx.fillStyle = theme.textSub;
-  ctx.font = '600 28px Inter, sans-serif';
-  ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, cy + 28);
-
-  // Botão gradiente do site
-  const btnW = 720;
-  const btnH = 118;
-  const btnX = (W - btnW) / 2;
-  const btnY = cy + 68;
-  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
-  btnGrad.addColorStop(0, theme.accent);
-  btnGrad.addColorStop(1, theme.accent2);
-
+  // Brilho sutil interno na borda do botão
   ctx.save();
-  ctx.shadowColor = 'rgba(124, 58, 237, 0.45)';
-  ctx.shadowBlur = 32;
-  drawRoundRect(ctx, btnX, btnY, btnW, btnH, 59);
-  ctx.fillStyle = btnGrad;
-  ctx.fill();
+  drawRoundRect(ctx, btnX + 2, btnY + 2, btnW - 4, btnH - 4, 56);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
   ctx.restore();
 
   ctx.fillStyle = '#ffffff';
   ctx.font = '900 46px Inter, sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.fillText('🛍️  aem3d.com.br', W / 2, btnY + btnH / 2);
+  ctx.fillText('aem3d.com.br', W / 2, btnY + btnH / 2);
   ctx.textBaseline = 'alphabetic';
 
-  // Diferenciais
+  // 6) Card glass limpo com os 3 diferenciais da A&M 3D
+  const cardW = 820;
+  const cardH = 210;
+  const cardX = (W - cardW) / 2;
+  const cardY = btnY + btnH + 56;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.07)';
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 8;
+  drawRoundRect(ctx, cardX, cardY, cardW, cardH, 30);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(139, 92, 246, 0.18)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+
   const perks = [
-    '✨ Produção própria em Impressão 3D',
-    '📦 Envio seguro para todo o Brasil',
-    '✅ 5% OFF no Pix  •  🔒 Mercado Pago',
+    '✨  Produção própria em Impressão 3D',
+    '📦  Envio seguro para todo o Brasil',
+    '💳  5% OFF no Pix  •  Mercado Pago',
   ];
-  let py = btnY + btnH + 92;
+  let py = cardY + 62;
   ctx.font = '700 27px Inter, sans-serif';
-  ctx.fillStyle = '#f8fafc';
+  ctx.fillStyle = '#1e293b';
   perks.forEach((pk) => {
     ctx.fillText(pk, W / 2, py);
-    py += 50;
+    py += 54;
   });
 
-  ctx.fillStyle = theme.textSub;
-  ctx.font = '700 27px Inter, sans-serif';
-  ctx.fillText(`📸 Siga @${igUsername || 'aem3d_'}  •  💬 Atendimento via WhatsApp`, W / 2, H - 102);
-  drawDotsIndicator(ctx, W, H - 52, 2, 3, theme);
+  // 7) Rodapé institucional + indicadores do carrossel nas cores da marca
+  ctx.fillStyle = '#475569';
+  ctx.font = '700 26px Inter, sans-serif';
+  ctx.fillText(`@${igUsername || 'aem3d_'}  •  Atendimento via WhatsApp`, W / 2, H - 88);
+
+  // Pontinhos do carrossel (versão clara com destaque lilás)
+  const dotGap = 20;
+  const dotStartX = W / 2 - dotGap;
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.arc(dotStartX + i * dotGap, H - 44, i === 2 ? 7 : 5, 0, Math.PI * 2);
+    ctx.fillStyle = i === 2 ? '#8b5cf6' : 'rgba(100, 116, 139, 0.30)';
+    ctx.fill();
+  }
 
   const blob = await canvasToBlob(canvas);
   return {
