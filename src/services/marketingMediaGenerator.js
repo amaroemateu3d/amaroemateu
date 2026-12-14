@@ -1747,3 +1747,54 @@ export async function generateReelsVideo({
     requestAnimationFrame(step);
   });
 }
+
+// ============================================================================
+// OTIMIZADOR JPEG 88% (REDUZ ~1.5 MB PNG -> ~180 KB JPEG SEM PERDA VISÍVEL)
+// ============================================================================
+export async function convertImageToOptimizedJpegBlob(
+  source,
+  { maxWidth = 1080, maxHeight = 1920, quality = 0.88 } = {}
+) {
+  let objUrl = null;
+  try {
+    let imgSrc = source;
+    if (source instanceof Blob) {
+      objUrl = URL.createObjectURL(source);
+      imgSrc = objUrl;
+    }
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Falha ao carregar imagem para otimização.'));
+      el.src = imgSrc;
+    });
+
+    const natW = img.naturalWidth || img.width || 1080;
+    const natH = img.naturalHeight || img.height || 1350;
+    const scale = Math.min(1, maxWidth / natW, maxHeight / natH);
+    const outW = Math.max(1, Math.round(natW * scale));
+    const outH = Math.max(1, Math.round(natH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(img, 0, 0, outW, outH);
+
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('Falha ao converter imagem para JPEG.'));
+        },
+        'image/jpeg',
+        quality
+      );
+    });
+  } finally {
+    if (objUrl) URL.revokeObjectURL(objUrl);
+  }
+}

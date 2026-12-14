@@ -16,6 +16,7 @@ import {
   generateSingleArt,
   generateReelsVideo,
   startAudioPreview,
+  convertImageToOptimizedJpegBlob,
 } from '../services/marketingMediaGenerator';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -71,6 +72,11 @@ export default function MarketingIa() {
   const [ftsMap, setFtsMap] = useState({});
   const [mktConfig, setMktConfig] = useState(DEFAULT_MKT_CONFIG);
   const [posts, setPosts] = useState([]);
+  const [savedAssets, setSavedAssets] = useState([]);
+  const [savingToGallery, setSavingToGallery] = useState(false);
+  const [galleryFilterFt, setGalleryFilterFt] = useState('all');
+  const [galleryFilterSource, setGalleryFilterSource] = useState('all');
+  const [deletingAssetId, setDeletingAssetId] = useState(null);
   const [adsSpends, setAdsSpends] = useState([]);
   const [siteOrdersMonth, setSiteOrdersMonth] = useState([]);
 
@@ -151,7 +157,7 @@ export default function MarketingIa() {
   const loadAllData = async () => {
     setLoading(true);
     try {
-      const [catRes, ftsRes, cfgRes, postsRes] = await Promise.all([
+      const [catRes, ftsRes, cfgRes, postsRes, assetsRes] = await Promise.all([
         supabase.rpc('get_loja_catalogo', { p_empresa_id: empresaId }),
         supabase.from('fichas_tecnicas').select('id, estoque, data').eq('empresa_id', empresaId),
         supabase
@@ -164,6 +170,12 @@ export default function MarketingIa() {
           .select('*')
           .eq('empresa_id', empresaId)
           .order('created_at', { ascending: false }),
+        supabase
+          .from('marketing_assets')
+          .select('*')
+          .eq('empresa_id', empresaId)
+          .order('created_at', { ascending: false })
+          .limit(300),
       ]);
 
       const fMap = {};
@@ -202,6 +214,9 @@ export default function MarketingIa() {
       }
       if (!postsRes.error && Array.isArray(postsRes.data)) {
         setPosts(postsRes.data);
+      }
+      if (!assetsRes.error && Array.isArray(assetsRes.data)) {
+        setSavedAssets(assetsRes.data);
       }
 
       if (!selectedFtId && catList.length > 0) {
@@ -579,25 +594,41 @@ export default function MarketingIa() {
         dataUrlToBlob(ai2.dataUrl),
       ]);
 
-      setCarouselSlides([
+      const batchId = `ai_${Date.now()}`;
+      const rawSlides = [
         {
           index: 1,
           label: 'Slide 1 — Arte IA (Capa)',
-          filename: `AM3D_${selectedProduct.ft_id}_IA_1_capa.png`,
+          filename: `AM3D_${selectedProduct.ft_id}_IA_1_capa.jpg`,
           dataUrl: ai1.dataUrl,
           blob: blob1,
           isAi: true,
+          batchId,
         },
         {
           index: 2,
           label: 'Slide 2 — Arte IA (Ambiente)',
-          filename: `AM3D_${selectedProduct.ft_id}_IA_2_ambiente.png`,
+          filename: `AM3D_${selectedProduct.ft_id}_IA_2_ambiente.jpg`,
           dataUrl: ai2.dataUrl,
           blob: blob2,
           isAi: true,
+          batchId,
         },
-        slide3,
-      ]);
+        { ...slide3, batchId },
+      ];
+
+      setCarouselSlides(rawSlides);
+
+      // Salvamento automático na nuvem (JPEG 88% ~180 KB) para nunca perder artes criadas por IA!
+      persistSlidesToGallery(rawSlides, {
+        product: selectedProduct,
+        source: 'ai_carousel',
+        batchId,
+      })
+        .then((enriched) => {
+          if (enriched?.length) setCarouselSlides(enriched);
+        })
+        .catch((e) => console.warn('[Galeria] Aviso ao salvar automaticamente:', e));
     } catch (err) {
       alert('Erro ao gerar artes com IA: ' + (err?.message || String(err)));
     } finally {
@@ -650,18 +681,245 @@ export default function MarketingIa() {
         throw new Error(data.error || 'A IA não retornou a nova imagem.');
       }
       const newBlob = await dataUrlToBlob(data.dataUrl);
+      const existingBatchId = carouselSlides.find((s) => s.batchId)?.batchId || `ai_${Date.now()}`;
+      const existingSlide = carouselSlides.find((s) => s.index === slideIdx);
+      const updatedSlide = {
+        ...(existingSlide || {
+          index: slideIdx,
+          label: `Slide ${slideIdx} — Arte IA`,
+          filename: `AM3D_${selectedProduct.ft_id}_IA_${slideIdx}.jpg`,
+        }),
+        dataUrl: data.dataUrl,
+        blob: newBlob,
+        isAi: true,
+        batchId: existingBatchId,
+        savedAssetId: null,
+        savedPublicUrl: null,
+      };
       setCarouselSlides((prev) =>
-        prev.map((sl) =>
-          sl.index === slideIdx
-            ? { ...sl, dataUrl: data.dataUrl, blob: newBlob, isAi: true }
-            : sl
-        )
+        prev.map((sl) => (sl.index === slideIdx ? updatedSlide : sl))
       );
+
+      // Salva automaticamente a nova versão na Galeria!
+      persistSlidesToGallery([updatedSlide], {
+        product: selectedProduct,
+        source: 'ai_carousel',
+        batchId: existingBatchId,
+      })
+        .then((enriched) => {
+          const saved = enriched?.[0];
+          if (saved) {
+            setCarouselSlides((prev) =>
+              prev.map((sl) => (sl.index === slideIdx ? saved : sl))
+            );
+          }
+        })
+        .catch((e) => console.warn('[Galeria] Aviso ao salvar slide refeito:', e));
     } catch (err) {
       alert(`Erro ao refazer Slide ${slideIdx}: ` + (err?.message || String(err)));
     } finally {
       setRegeneratingSlideIdx(null);
     }
+  };
+
+  // Salva slides otimizados (JPEG 88% ~180 KB) no Supabase Storage + tabela marketing_assets
+  const persistSlidesToGallery = async (slidesList, { product, source = 'ai_carousel', batchId } = {}) => {
+    if (!Array.isArray(slidesList) || slidesList.length === 0) return [];
+    const prod = product || selectedProduct;
+    const ftId = prod?.ft_id || 'geral';
+    const ftSlug = String(ftId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const varName = prod?.activeVariation?.nome || (Array.isArray(prod?.variacoes) && prod.variacoes.length > 0 ? 'Todas (mix)' : '');
+    const batch = batchId || `${source}_${Date.now()}`;
+
+    setSavingToGallery(true);
+    try {
+      const enriched = [];
+      const dbRows = [];
+
+      for (const sl of slidesList) {
+        if (sl.savedPublicUrl && sl.savedAssetId) {
+          enriched.push(sl);
+          continue;
+        }
+        let uploadBlob = sl.blob;
+        try {
+          uploadBlob = await convertImageToOptimizedJpegBlob(sl.blob || sl.dataUrl, {
+            maxWidth: 1080,
+            maxHeight: 1350,
+            quality: 0.88,
+          });
+        } catch (convErr) {
+          console.warn('[Galeria] Fallback sem conversão JPEG:', convErr);
+        }
+        if (!uploadBlob && sl.dataUrl) {
+          uploadBlob = await dataUrlToBlob(sl.dataUrl);
+        }
+        const isJpeg = uploadBlob?.type === 'image/jpeg';
+        const ext = isJpeg ? 'jpg' : 'png';
+        const uniqueStamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const path = `marketing/galeria/${ftSlug}/${batch}_s${sl.index}_${uniqueStamp}.${ext}`;
+
+        const { error: upErr } = await supabase.storage
+          .from('produtos')
+          .upload(path, uploadBlob, {
+            contentType: isJpeg ? 'image/jpeg' : (uploadBlob?.type || 'image/png'),
+            upsert: true,
+          });
+        if (upErr) throw upErr;
+
+        const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+        const publicUrl = pubData?.publicUrl || '';
+
+        dbRows.push({
+          empresa_id: empresaId,
+          ft_id: ftId,
+          product_name: prod?.titulo || ftId,
+          variation_name: varName || null,
+          batch_id: batch,
+          source,
+          slide_index: Number(sl.index || 1),
+          label: sl.label || `Slide ${sl.index || 1}`,
+          storage_path: path,
+          public_url: publicUrl,
+          file_size_bytes: Number(uploadBlob?.size || 0),
+        });
+
+        enriched.push({
+          ...sl,
+          batchId: batch,
+          savedPublicUrl: publicUrl,
+          savedStoragePath: path,
+          savedSizeBytes: Number(uploadBlob?.size || 0),
+        });
+      }
+
+      if (dbRows.length > 0) {
+        const { data: inserted, error: insErr } = await supabase
+          .from('marketing_assets')
+          .insert(dbRows)
+          .select('*');
+        if (insErr) throw insErr;
+
+        if (Array.isArray(inserted) && inserted.length > 0) {
+          setSavedAssets((prev) => [...inserted, ...prev]);
+          const byUrl = new Map(inserted.map((r) => [r.public_url, r]));
+          return enriched.map((sl) => {
+            const match = byUrl.get(sl.savedPublicUrl);
+            return match ? { ...sl, savedAssetId: match.id } : sl;
+          });
+        }
+      }
+      return enriched;
+    } finally {
+      setSavingToGallery(false);
+    }
+  };
+
+  const handleSaveCurrentCarouselToGallery = async () => {
+    if (carouselSlides.length === 0 || !selectedProduct) return;
+    try {
+      const hasAi = carouselSlides.some((s) => s.isAi);
+      const batchId = carouselSlides.find((s) => s.batchId)?.batchId || `${hasAi ? 'ai' : 'quick'}_${Date.now()}`;
+      const enriched = await persistSlidesToGallery(carouselSlides, {
+        product: selectedProduct,
+        source: hasAi ? 'ai_carousel' : 'quick_carousel',
+        batchId,
+      });
+      if (enriched?.length) setCarouselSlides(enriched);
+      alert('☁️ Artes salvas na Galeria da nuvem (otimizadas em JPEG leve)!');
+    } catch (err) {
+      alert('Erro ao salvar na Galeria: ' + (err?.message || String(err)));
+    }
+  };
+
+  const handleDeleteGalleryAsset = async (asset) => {
+    if (!asset?.id) return;
+    if (!window.confirm(`Excluir esta arte (${asset.label || asset.ft_id}) da nuvem?`)) return;
+    setDeletingAssetId(asset.id);
+    try {
+      if (asset.storage_path) {
+        await supabase.storage.from('produtos').remove([asset.storage_path]);
+      }
+      const { error } = await supabase.from('marketing_assets').delete().eq('id', asset.id);
+      if (error) throw error;
+      setSavedAssets((prev) => prev.filter((a) => a.id !== asset.id));
+    } catch (err) {
+      alert('Erro ao excluir arte: ' + (err?.message || String(err)));
+    } finally {
+      setDeletingAssetId(null);
+    }
+  };
+
+  const handleDeleteGalleryBatch = async (batchAssets) => {
+    if (!Array.isArray(batchAssets) || batchAssets.length === 0) return;
+    if (!window.confirm(`Excluir todas as ${batchAssets.length} imagens deste carrossel da nuvem?`)) return;
+    const ids = batchAssets.map((a) => a.id);
+    const paths = batchAssets.map((a) => a.storage_path).filter(Boolean);
+    setDeletingAssetId(ids[0]);
+    try {
+      if (paths.length > 0) {
+        await supabase.storage.from('produtos').remove(paths);
+      }
+      const { error } = await supabase.from('marketing_assets').delete().in('id', ids);
+      if (error) throw error;
+      const idSet = new Set(ids);
+      setSavedAssets((prev) => prev.filter((a) => !idSet.has(a.id)));
+    } catch (err) {
+      alert('Erro ao excluir carrossel: ' + (err?.message || String(err)));
+    } finally {
+      setDeletingAssetId(null);
+    }
+  };
+
+  const handleDownloadRemoteAsset = async (asset) => {
+    if (!asset?.public_url) return;
+    try {
+      const res = await fetch(asset.public_url);
+      const blob = await res.blob();
+      const ext = blob.type?.includes('png') ? 'png' : 'jpg';
+      triggerBlobDownload(blob, `AM3D_${asset.ft_id || 'arte'}_slide${asset.slide_index || 1}.${ext}`);
+    } catch {
+      window.open(asset.public_url, '_blank');
+    }
+  };
+
+  const handleLoadGalleryBatchIntoStudio = (batchAssets) => {
+    if (!Array.isArray(batchAssets) || batchAssets.length === 0) return;
+    const ordered = [...batchAssets].sort((a, b) => Number(a.slide_index || 0) - Number(b.slide_index || 0));
+    const first = ordered[0];
+    const prod = catalogProducts.find((p) => p.ft_id === first.ft_id);
+    if (prod) {
+      let varKey = 'all';
+      if (first.variation_name && first.variation_name !== 'Todas (mix)' && Array.isArray(prod.variacoes)) {
+        const mv = prod.variacoes.find((v) => String(v.nome || '').toLowerCase() === String(first.variation_name).toLowerCase());
+        if (mv) varKey = String(mv.id || mv.nome);
+      }
+      selectProductInStudio(prod, varKey);
+    }
+    const loadedSlides = ordered.map((a, idx) => ({
+      index: Number(a.slide_index || idx + 1),
+      label: a.label || `Slide ${idx + 1}`,
+      filename: `AM3D_${a.ft_id || 'arte'}_slide${a.slide_index || idx + 1}.jpg`,
+      dataUrl: a.public_url,
+      blob: null,
+      isAi: a.source === 'ai_carousel',
+      batchId: a.batch_id,
+      savedAssetId: a.id,
+      savedPublicUrl: a.public_url,
+      savedStoragePath: a.storage_path,
+      savedSizeBytes: a.file_size_bytes,
+    }));
+    setCarouselSlides(loadedSlides);
+    setDraft((prev) => ({
+      ...prev,
+      mediaUrlsText: ordered.map((a) => a.public_url).filter(Boolean).join('\n'),
+    }));
+    setActiveTab('studio');
+  };
+
+  const handleUseGalleryBatchInPost = (batchAssets) => {
+    handleLoadGalleryBatchIntoStudio(batchAssets);
+    setPostType(batchAssets.length > 1 ? 'carousel' : 'feed');
   };
 
   // Gerador de Carrossel Rápido Gratuito (3 imagens 1080x1350 Full-Bleed 4:5 sem quadradinho)
@@ -693,34 +951,40 @@ export default function MarketingIa() {
   const handleDownloadAllCarousel = () => {
     carouselSlides.forEach((sl, idx) => {
       setTimeout(() => {
-        triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename);
+        if (sl.blob || (sl.dataUrl && sl.dataUrl.startsWith('data:'))) {
+          triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename);
+        } else if (sl.savedPublicUrl || sl.dataUrl) {
+          handleDownloadRemoteAsset({
+            public_url: sl.savedPublicUrl || sl.dataUrl,
+            ft_id: selectedProduct?.ft_id,
+            slide_index: sl.index,
+          });
+        }
       }, idx * 250);
     });
   };
 
-  // Sobe os 3 slides do Carrossel para o Supabase Storage (bucket 'produtos') e preenche no Post
+  // Sobe os 3 slides do Carrossel para o Supabase Storage (reutilizando os já salvos na Galeria!) e preenche no Post
   const handleUploadCarouselToPost = async () => {
     if (carouselSlides.length === 0) return;
     setUploadingMedia(true);
     try {
-      const uploadedUrls = [];
-      const stamp = Date.now();
-      for (const sl of carouselSlides) {
-        const path = `marketing/${selectedProduct?.ft_id || 'post'}_${stamp}_slide${sl.index}.png`;
-        const { error: upErr } = await supabase.storage
-          .from('produtos')
-          .upload(path, sl.blob, { contentType: 'image/png', upsert: true });
-        if (upErr) throw upErr;
-        const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
-        if (pubData?.publicUrl) uploadedUrls.push(pubData.publicUrl);
-      }
+      const hasAi = carouselSlides.some((s) => s.isAi);
+      const batchId = carouselSlides.find((s) => s.batchId)?.batchId || `${hasAi ? 'ai' : 'quick'}_${Date.now()}`;
+      const enriched = await persistSlidesToGallery(carouselSlides, {
+        product: selectedProduct,
+        source: hasAi ? 'ai_carousel' : 'quick_carousel',
+        batchId,
+      });
+      if (enriched?.length) setCarouselSlides(enriched);
+      const uploadedUrls = enriched.map((sl) => sl.savedPublicUrl).filter(Boolean);
       setPostType('carousel');
       setDraft((prev) => ({
         ...prev,
         title: prev.title || `CARROSSEL — ${selectedProduct?.titulo || ''}`,
         mediaUrlsText: uploadedUrls.join('\n'),
       }));
-      alert(`☁️ Os ${uploadedUrls.length} slides do Carrossel foram salvos na nuvem e preenchidos no post! Agora basta salvar ou agendar.`);
+      alert(`☁️ Os ${uploadedUrls.length} slides do Carrossel estão salvos na Galeria e preenchidos no post! Agora basta salvar ou agendar.`);
     } catch (err) {
       alert('Erro ao enviar carrossel para a nuvem: ' + (err?.message || String(err)));
     } finally {
@@ -1116,6 +1380,80 @@ export default function MarketingIa() {
     return posts.filter((p) => p.status === calendarFilter);
   }, [posts, calendarFilter]);
 
+  const galleryStats = useMemo(() => {
+    const totalBytes = savedAssets.reduce((sum, a) => sum + Number(a.file_size_bytes || 0), 0);
+    const aiCount = savedAssets.filter((a) => a.source === 'ai_carousel').length;
+    return {
+      totalCount: savedAssets.length,
+      aiCount,
+      totalMb: (totalBytes / (1024 * 1024)).toFixed(2),
+    };
+  }, [savedAssets]);
+
+  const galleryFtOptions = useMemo(() => {
+    const map = new Map();
+    savedAssets.forEach((a) => {
+      if (a.ft_id && !map.has(a.ft_id)) {
+        map.set(a.ft_id, a.product_name || a.ft_id);
+      }
+    });
+    return Array.from(map.entries()).map(([ftId, name]) => ({ ftId, name }));
+  }, [savedAssets]);
+
+  const filteredGalleryBatches = useMemo(() => {
+    const filtered = savedAssets.filter((a) => {
+      if (galleryFilterFt !== 'all' && a.ft_id !== galleryFilterFt) return false;
+      if (galleryFilterSource !== 'all' && a.source !== galleryFilterSource) return false;
+      return true;
+    });
+    const byBatch = new Map();
+    filtered.forEach((a) => {
+      const key = a.batch_id || a.id;
+      if (!byBatch.has(key)) {
+        byBatch.set(key, {
+          batchId: key,
+          ft_id: a.ft_id,
+          product_name: a.product_name || a.ft_id,
+          variation_name: a.variation_name || '',
+          source: a.source || 'ai_carousel',
+          created_at: a.created_at,
+          assets: [],
+        });
+      }
+      byBatch.get(key).assets.push(a);
+    });
+    return Array.from(byBatch.values()).map((b) => ({
+      ...b,
+      assets: [...b.assets].sort((x, y) => Number(x.slide_index || 0) - Number(y.slide_index || 0)),
+      totalKb: Math.round(b.assets.reduce((s, x) => s + Number(x.file_size_bytes || 0), 0) / 1024),
+    }));
+  }, [savedAssets, galleryFilterFt, galleryFilterSource]);
+
+  const selectedProductBatches = useMemo(() => {
+    if (!selectedFtId) return [];
+    const prodAssets = savedAssets.filter((a) => a.ft_id === selectedFtId);
+    const byBatch = new Map();
+    prodAssets.forEach((a) => {
+      const key = a.batch_id || a.id;
+      if (!byBatch.has(key)) {
+        byBatch.set(key, {
+          batchId: key,
+          variation_name: a.variation_name || '',
+          source: a.source || 'ai_carousel',
+          created_at: a.created_at,
+          assets: [],
+        });
+      }
+      byBatch.get(key).assets.push(a);
+    });
+    return Array.from(byBatch.values())
+      .map((b) => ({
+        ...b,
+        assets: [...b.assets].sort((x, y) => Number(x.slide_index || 0) - Number(y.slide_index || 0)),
+      }))
+      .slice(0, 6);
+  }, [savedAssets, selectedFtId]);
+
   const inputStyle = {
     width: '100%',
     padding: '0.58rem 0.8rem',
@@ -1175,6 +1513,7 @@ export default function MarketingIa() {
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '1.25rem' }}>
         {[
           { key: 'studio', label: '✨ Estúdio IA (Posts, Reels & Arte)' },
+          { key: 'gallery', label: `🖼️ Galeria de Artes (${savedAssets.length})` },
           { key: 'calendar', label: `📅 Calendário Instagram (${posts.length})` },
           { key: 'traffic', label: '🎯 Tráfego Pago, Feed XML & Pixels' },
         ].map((tab) => (
@@ -1768,17 +2107,37 @@ export default function MarketingIa() {
                   {carouselSlides.length > 0 && (
                     <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(37, 99, 235, 0.35)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
-                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado (3 Slides • 1080×1350 Full-Bleed 4:5)
+                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado ({carouselSlides.length} Slides • 1080×1350 4:5)
+                          {carouselSlides.every((s) => s.savedPublicUrl) ? (
+                            <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(16,185,129,0.14)', color: '#059669', fontWeight: 700 }}>
+                              ☁️ Salvo na Galeria
+                            </span>
+                          ) : savingToGallery ? (
+                            <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed', fontWeight: 700 }}>
+                              ⏳ Salvando na Galeria...
+                            </span>
+                          ) : null}
                         </h3>
                         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          {!carouselSlides.every((s) => s.savedPublicUrl) && (
+                            <button
+                              type="button"
+                              className="btn-outline btn-sm"
+                              disabled={savingToGallery}
+                              onClick={handleSaveCurrentCarouselToGallery}
+                              style={{ borderColor: '#7c3aed', color: '#7c3aed', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              💾 {savingToGallery ? 'Salvando...' : 'Salvar na Galeria'}
+                            </button>
+                          )}
                           <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllCarousel}>
-                            <Download size={14} /> Baixar os 3 PNGs
+                            <Download size={14} /> Baixar Slides
                           </button>
                           <button
                             type="button"
                             className="btn-primary btn-sm"
-                            disabled={uploadingMedia}
+                            disabled={uploadingMedia || savingToGallery}
                             onClick={handleUploadCarouselToPost}
                             style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                           >
@@ -1813,14 +2172,90 @@ export default function MarketingIa() {
                                   type="button"
                                   className="btn-outline btn-sm"
                                   style={{ padding: '2px 7px', fontSize: '0.7rem' }}
-                                  onClick={() => triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename)}
+                                  onClick={() => {
+                                    if (sl.blob || (sl.dataUrl && sl.dataUrl.startsWith('data:'))) {
+                                      triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename);
+                                    } else {
+                                      handleDownloadRemoteAsset({
+                                        public_url: sl.savedPublicUrl || sl.dataUrl,
+                                        ft_id: selectedProduct?.ft_id,
+                                        slide_index: sl.index,
+                                      });
+                                    }
+                                  }}
                                 >
-                                  ⬇️ PNG
+                                  ⬇️ Baixar
                                 </button>
                               </div>
                             </div>
                           </div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Faixa rápida de Artes já salvas na nuvem para o produto selecionado */}
+                  {selectedProduct && selectedProductBatches.length > 0 && (
+                    <div className="card" style={{ padding: '0.95rem 1.1rem', border: '1px solid rgba(124, 58, 237, 0.28)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '0.6rem' }}>
+                        <span style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                          🖼️ Artes salvas na nuvem para {selectedProduct.ft_id} ({selectedProductBatches.length} {selectedProductBatches.length === 1 ? 'carrossel' : 'carrosséis'})
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-outline btn-sm"
+                          onClick={() => {
+                            setGalleryFilterFt(selectedProduct.ft_id);
+                            setActiveTab('gallery');
+                          }}
+                          style={{ fontSize: '0.74rem', padding: '3px 9px' }}
+                        >
+                          Ver na Galeria →
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: '10px', overflowX: 'auto', paddingBottom: '4px' }}>
+                        {selectedProductBatches.map((batch) => {
+                          const cover = batch.assets[0];
+                          return (
+                            <div
+                              key={batch.batchId}
+                              style={{
+                                minWidth: '175px',
+                                padding: '7px',
+                                borderRadius: '10px',
+                                border: '1px solid var(--border-color)',
+                                background: 'var(--bg-secondary)',
+                                display: 'flex',
+                                gap: '8px',
+                                alignItems: 'center',
+                              }}
+                            >
+                              {cover?.public_url && (
+                                <img
+                                  src={cover.public_url}
+                                  alt=""
+                                  style={{ width: '44px', height: '55px', objectFit: 'cover', borderRadius: '6px', flexShrink: 0 }}
+                                />
+                              )}
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                                  {batch.source === 'ai_carousel' ? '✨ Arte IA' : '⚡ Rápido'} ({batch.assets.length})
+                                </div>
+                                <div style={{ fontSize: '0.67rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {batch.variation_name || 'Padrão'} • {new Date(batch.created_at).toLocaleDateString('pt-BR')}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  onClick={() => handleLoadGalleryBatchIntoStudio(batch.assets)}
+                                  style={{ marginTop: '4px', padding: '2px 7px', fontSize: '0.68rem', fontWeight: 700, borderColor: '#7c3aed', color: '#7c3aed' }}
+                                >
+                                  Carregar aqui
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -2617,6 +3052,212 @@ export default function MarketingIa() {
                   </table>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* ================================================================
+              ABA 4: GALERIA DE ARTES SALVAS NA NUVEM
+          ================================================================ */}
+          {activeTab === 'gallery' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+              <div className="card" style={{ padding: '1.15rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '0.9rem' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.05rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <ImageIcon size={18} color="#7c3aed" /> Galeria de Artes Salvas na Nuvem
+                    </h3>
+                    <p style={{ margin: '3px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      Toda arte gerada por IA é salva automaticamente aqui em <strong>JPEG 88% leve (~180 KB)</strong> — acessível em qualquer PC ou celular.
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span
+                      style={{
+                        padding: '5px 11px',
+                        borderRadius: '999px',
+                        fontSize: '0.76rem',
+                        fontWeight: 700,
+                        background: 'rgba(124, 58, 237, 0.12)',
+                        color: '#7c3aed',
+                      }}
+                    >
+                      ☁️ {galleryStats.totalCount} imagens ({galleryStats.aiCount} de IA) • {galleryStats.totalMb} MB
+                    </span>
+                    <button type="button" className="btn-outline btn-sm" onClick={loadAllData}>
+                      <RefreshCw size={14} /> Atualizar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filtros */}
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <select
+                    value={galleryFilterFt}
+                    onChange={(e) => setGalleryFilterFt(e.target.value)}
+                    style={{ ...inputStyle, width: 'auto', minWidth: '220px' }}
+                  >
+                    <option value="all">Todos os produtos ({savedAssets.length})</option>
+                    {galleryFtOptions.map((opt) => (
+                      <option key={opt.ftId} value={opt.ftId}>
+                        {opt.ftId} — {opt.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={galleryFilterSource}
+                    onChange={(e) => setGalleryFilterSource(e.target.value)}
+                    style={{ ...inputStyle, width: 'auto', minWidth: '190px' }}
+                  >
+                    <option value="all">Todos os tipos</option>
+                    <option value="ai_carousel">✨ Criadas por IA</option>
+                    <option value="quick_carousel">⚡ Carrossel Rápido</option>
+                  </select>
+                  {(galleryFilterFt !== 'all' || galleryFilterSource !== 'all') && (
+                    <button
+                      type="button"
+                      className="btn-outline btn-sm"
+                      onClick={() => {
+                        setGalleryFilterFt('all');
+                        setGalleryFilterSource('all');
+                      }}
+                    >
+                      Limpar filtros
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {filteredGalleryBatches.length === 0 ? (
+                <div className="card" style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <ImageIcon size={34} style={{ opacity: 0.4, marginBottom: '8px' }} />
+                  <div style={{ fontWeight: 700, fontSize: '0.96rem', marginBottom: '4px' }}>
+                    Nenhuma arte salva ainda {galleryFilterFt !== 'all' ? `para ${galleryFilterFt}` : ''}
+                  </div>
+                  <div style={{ fontSize: '0.82rem' }}>
+                    Ao gerar um Carrossel com IA no <strong>Estúdio IA</strong>, ele é salvo aqui automaticamente (ou clique em <strong>💾 Salvar na Galeria</strong> no Carrossel Rápido).
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  {filteredGalleryBatches.map((batch) => (
+                    <div key={batch.batchId} className="card" style={{ padding: '1rem 1.15rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.75rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span
+                            style={{
+                              padding: '3px 9px',
+                              borderRadius: '999px',
+                              fontSize: '0.73rem',
+                              fontWeight: 800,
+                              background: batch.source === 'ai_carousel' ? 'rgba(124,58,237,0.14)' : 'rgba(37,99,235,0.14)',
+                              color: batch.source === 'ai_carousel' ? '#7c3aed' : '#2563eb',
+                            }}
+                          >
+                            {batch.source === 'ai_carousel' ? '✨ Gerado por IA' : '⚡ Carrossel Rápido'}
+                          </span>
+                          <strong style={{ fontSize: '0.9rem' }}>
+                            {batch.ft_id} — {batch.product_name}
+                          </strong>
+                          {batch.variation_name && (
+                            <span style={{ fontSize: '0.73rem', padding: '2px 8px', borderRadius: '999px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', fontWeight: 700 }}>
+                              🎨 {batch.variation_name}
+                            </span>
+                          )}
+                          <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                            {new Date(batch.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} • {batch.totalKb} KB
+                          </span>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-outline btn-sm"
+                            onClick={() => handleLoadGalleryBatchIntoStudio(batch.assets)}
+                            style={{ borderColor: '#7c3aed', color: '#7c3aed', fontWeight: 700 }}
+                          >
+                            🎬 Carregar no Estúdio / Reels
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            onClick={() => handleUseGalleryBatchInPost(batch.assets)}
+                            style={{ background: '#059669', borderColor: '#059669' }}
+                          >
+                            📅 Usar no Post
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-outline btn-sm"
+                            disabled={deletingAssetId !== null}
+                            onClick={() => handleDeleteGalleryBatch(batch.assets)}
+                            style={{ borderColor: 'rgba(239,68,68,0.4)', color: '#dc2626' }}
+                            title="Excluir todo este carrossel da nuvem"
+                          >
+                            <Trash2 size={13} /> Excluir lote
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '10px' }}>
+                        {batch.assets.map((asset) => (
+                          <div
+                            key={asset.id}
+                            style={{
+                              borderRadius: '10px',
+                              border: '1px solid var(--border-color)',
+                              background: 'var(--bg-secondary)',
+                              padding: '6px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <a href={asset.public_url} target="_blank" rel="noreferrer" title="Abrir em tamanho original">
+                              <img
+                                src={asset.public_url}
+                                alt={asset.label || asset.ft_id}
+                                loading="lazy"
+                                style={{ width: '100%', aspectRatio: '4 / 5', objectFit: 'cover', borderRadius: '8px', display: 'block' }}
+                              />
+                            </a>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {asset.label || `Slide ${asset.slide_index}`}
+                                </div>
+                                <div style={{ fontSize: '0.66rem', color: 'var(--text-secondary)' }}>
+                                  {Math.round(Number(asset.file_size_bytes || 0) / 1024)} KB
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  style={{ padding: '2px 6px', fontSize: '0.7rem' }}
+                                  onClick={() => handleDownloadRemoteAsset(asset)}
+                                  title="Baixar imagem"
+                                >
+                                  ⬇️
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  style={{ padding: '2px 6px', fontSize: '0.7rem', color: '#dc2626', borderColor: 'rgba(239,68,68,0.35)' }}
+                                  disabled={deletingAssetId === asset.id}
+                                  onClick={() => handleDeleteGalleryAsset(asset)}
+                                  title="Excluir imagem da nuvem"
+                                >
+                                  🗑️
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </>
