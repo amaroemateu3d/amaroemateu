@@ -1,12 +1,18 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   Sparkles, Calendar, Target, Copy, Download, Send, Trash2,
   RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Image as ImageIcon,
-  TrendingUp, Settings, Plus, Check
+  TrendingUp, Settings, Plus, Check, Film, Layers, UploadCloud
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import { useAuth } from '../contexts/AuthContext';
 import { getResultados } from '../utils/financeCalculators';
+import {
+  CREATIVE_THEMES,
+  generateCarouselSlides,
+  generateSingleArt,
+  generateReelsVideo,
+} from '../services/marketingMediaGenerator';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 const STORE_URL = 'https://aem3d.com.br';
@@ -85,7 +91,16 @@ export default function MarketingIa() {
   const [savingPost, setSavingPost] = useState(false);
   const [publishingNow, setPublishingNow] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState('');
-  const canvasRef = useRef(null);
+
+  // Motor Criativo Gratuito (Carrossel 3 Slides + Arte Story/Feed + Vídeo Reels Animado)
+  const [creativeTheme, setCreativeTheme] = useState('dark_premium');
+  const [creativeBadge, setCreativeBadge] = useState('✨ IMPRESSÃO 3D EXCLUSIVA');
+  const [generatingCarousel, setGeneratingCarousel] = useState(false);
+  const [carouselSlides, setCarouselSlides] = useState([]); // [{ index, label, filename, dataUrl, blob }]
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [generatingVideo, setGeneratingVideo] = useState(false);
+  const [videoProgress, setVideoProgress] = useState(0);
+  const [generatedVideo, setGeneratedVideo] = useState(null); // { blob, url, filename, ext, durationSec }
 
   // Calendário
   const [calendarFilter, setCalendarFilter] = useState('all');
@@ -242,6 +257,11 @@ export default function MarketingIa() {
     if (!prod) return;
     setSelectedFtId(prod.ft_id);
     setEditingPostId(null);
+    setCarouselSlides([]);
+    if (generatedVideo?.url) {
+      URL.revokeObjectURL(generatedVideo.url);
+      setGeneratedVideo(null);
+    }
     const pixVal = (prod.preco * 0.95).toFixed(2).replace('.', ',');
     setDraft((prev) => ({
       ...prev,
@@ -300,158 +320,162 @@ export default function MarketingIa() {
     });
   };
 
-  // Gerador visual de Arte PNG (Story 1080x1920 ou Feed 1080x1080) usando Canvas nativo
+  const getStudioPhotos = () => {
+    const manual = draft.mediaUrlsText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((u) => u && !u.endsWith('.mp4') && !u.endsWith('.webm'));
+    if (manual.length > 0) return manual;
+    return selectedProduct?.fotos || [];
+  };
+
+  const triggerBlobDownload = (blobOrDataUrl, filename) => {
+    const a = document.createElement('a');
+    if (blobOrDataUrl instanceof Blob) {
+      const objUrl = URL.createObjectURL(blobOrDataUrl);
+      a.href = objUrl;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    } else {
+      a.href = blobOrDataUrl;
+      a.download = filename;
+      a.click();
+    }
+  };
+
+  // Gerador visual de Arte PNG única (Story 1080x1920 ou Feed 1080x1080) com logo oficial
   const handleDownloadArt = async (format = 'story') => {
     if (!selectedProduct) return alert('Selecione um produto para gerar a arte.');
-    const isStory = format === 'story';
-    const W = 1080;
-    const H = isStory ? 1920 : 1080;
-
-    const canvas = canvasRef.current || document.createElement('canvas');
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext('2d');
-
-    // Fundo gradiente premium AM3D
-    const grad = ctx.createLinearGradient(0, 0, W, H);
-    grad.addColorStop(0, '#0f172a');
-    grad.addColorStop(0.55, '#1e1b4b');
-    grad.addColorStop(1, '#3b0764');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
-
-    // Círculo decorativo suave
-    ctx.fillStyle = 'rgba(124, 58, 237, 0.22)';
-    ctx.beginPath();
-    ctx.arc(W * 0.85, H * 0.14, 280, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Topo: marca
-    ctx.fillStyle = '#c4b5fd';
-    ctx.font = '800 34px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('A&M 3D  •  IMPRESSÃO 3D OFICIAL', W / 2, isStory ? 130 : 85);
-
-    // Área da foto
-    const imgSize = isStory ? 820 : 540;
-    const imgX = (W - imgSize) / 2;
-    const imgY = isStory ? 200 : 125;
-
-    // Card branco com borda arredondada
-    const drawRoundRect = (x, y, w, h, r) => {
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.arcTo(x + w, y, x + w, y + h, r);
-      ctx.arcTo(x + w, y + h, x, y + h, r);
-      ctx.arcTo(x, y + h, x, y, r);
-      ctx.arcTo(x, y, x + w, y, r);
-      ctx.closePath();
-    };
-
-    ctx.save();
-    drawRoundRect(imgX, imgY, imgSize, imgSize, 42);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.clip();
-
-    const firstUrl =
-      draft.mediaUrlsText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean)[0] || selectedProduct.fotos?.[0];
-
-    if (firstUrl) {
-      await new Promise((resolve) => {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          const scale = Math.max(imgSize / img.width, imgSize / img.height);
-          const dw = img.width * scale;
-          const dh = img.height * scale;
-          ctx.drawImage(img, imgX + (imgSize - dw) / 2, imgY + (imgSize - dh) / 2, dw, dh);
-          resolve();
-        };
-        img.onerror = () => {
-          ctx.fillStyle = '#f1f5f9';
-          ctx.fillRect(imgX, imgY, imgSize, imgSize);
-          ctx.fillStyle = '#64748b';
-          ctx.font = '700 32px Inter, sans-serif';
-          ctx.fillText(selectedProduct.titulo, W / 2, imgY + imgSize / 2);
-          resolve();
-        };
-        img.src = firstUrl;
-      });
-    }
-    ctx.restore();
-
-    // Título do produto (quebra em até 2 linhas)
-    const headline = (draft.story_headline || selectedProduct.titulo || '').trim();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `800 ${isStory ? 54 : 42}px Inter, sans-serif`;
-    ctx.textAlign = 'center';
-
-    const words = headline.split(' ');
-    const lines = [];
-    let current = '';
-    for (const w of words) {
-      const test = current ? `${current} ${w}` : w;
-      if (ctx.measureText(test).width > W - 120 && current) {
-        lines.push(current);
-        current = w;
-      } else {
-        current = test;
-      }
-    }
-    if (current) lines.push(current);
-
-    let textY = imgY + imgSize + (isStory ? 115 : 78);
-    lines.slice(0, 2).forEach((ln) => {
-      ctx.fillText(ln, W / 2, textY);
-      textY += isStory ? 66 : 52;
-    });
-
-    // Preço + Selo Pix
-    const preco = Number(selectedProduct.preco || 0);
-    if (preco > 0) {
-      const pixVal = preco * 0.95;
-      const pillW = isStory ? 760 : 680;
-      const pillH = isStory ? 130 : 102;
-      const pillX = (W - pillW) / 2;
-      const pillY = textY + (isStory ? 35 : 14);
-
-      drawRoundRect(pillX, pillY, pillW, pillH, 28);
-      ctx.fillStyle = '#10b981';
-      ctx.fill();
-
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `900 ${isStory ? 52 : 42}px Inter, sans-serif`;
-      ctx.fillText(`${fmtBRL(pixVal)} no Pix (5% OFF)`, W / 2, pillY + (isStory ? 62 : 50));
-
-      ctx.fillStyle = '#ecfdf5';
-      ctx.font = `600 ${isStory ? 28 : 24}px Inter, sans-serif`;
-      ctx.fillText(`ou ${fmtBRL(preco)} no cartão  •  Pronta entrega`, W / 2, pillY + (isStory ? 105 : 84));
-      textY = pillY + pillH;
-    }
-
-    // Rodapé com CTA e espaço pro sticker de link no Story
-    const footY = isStory ? H - 150 : H - 48;
-    ctx.fillStyle = '#e2e8f0';
-    ctx.font = `700 ${isStory ? 36 : 28}px Inter, sans-serif`;
-    ctx.fillText('🛍️ aem3d.com.br   •   📸 @aem3d_', W / 2, footY);
-    if (isStory) {
-      ctx.fillStyle = '#a78bfa';
-      ctx.font = '600 28px Inter, sans-serif';
-      ctx.fillText('Envio para todo o Brasil 🇧🇷', W / 2, footY + 52);
-    }
-
     try {
-      const dataUrl = canvas.toDataURL('image/png');
-      const a = document.createElement('a');
-      a.href = dataUrl;
-      a.download = `AM3D_${selectedProduct.ft_id}_${format}.png`;
-      a.click();
-    } catch {
-      alert('Não foi possível exportar a imagem por bloqueio CORS da URL da foto. Salve a foto no Supabase Storage do site para exportar o PNG.');
+      const art = await generateSingleArt({
+        product: selectedProduct,
+        headline: draft.story_headline || selectedProduct.titulo,
+        format,
+        photos: getStudioPhotos(),
+        logoUrl: '/logo.png',
+        themeKey: creativeTheme,
+        igUsername: mktConfig.igUsername || 'aem3d_',
+      });
+      triggerBlobDownload(art.blob || art.dataUrl, art.filename);
+    } catch (err) {
+      alert('Erro ao gerar arte PNG: ' + (err?.message || String(err)));
+    }
+  };
+
+  // Gerador de Carrossel (3 imagens 1080x1080: Capa + Detalhes/Oferta + Logo/Site)
+  const handleGenerateCarousel = async () => {
+    if (!selectedProduct) return alert('Selecione um produto para gerar o carrossel.');
+    setGeneratingCarousel(true);
+    try {
+      const slides = await generateCarouselSlides({
+        product: selectedProduct,
+        headline: draft.story_headline || selectedProduct.titulo,
+        badgeTop: creativeBadge,
+        photos: getStudioPhotos(),
+        logoUrl: '/logo.png',
+        themeKey: creativeTheme,
+        igUsername: mktConfig.igUsername || 'aem3d_',
+      });
+      setCarouselSlides(slides);
+    } catch (err) {
+      alert('Erro ao gerar carrossel: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingCarousel(false);
+    }
+  };
+
+  const handleDownloadAllCarousel = () => {
+    carouselSlides.forEach((sl, idx) => {
+      setTimeout(() => {
+        triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename);
+      }, idx * 250);
+    });
+  };
+
+  // Sobe os 3 slides do Carrossel para o Supabase Storage (bucket 'produtos') e preenche no Post
+  const handleUploadCarouselToPost = async () => {
+    if (carouselSlides.length === 0) return;
+    setUploadingMedia(true);
+    try {
+      const uploadedUrls = [];
+      const stamp = Date.now();
+      for (const sl of carouselSlides) {
+        const path = `marketing/${selectedProduct?.ft_id || 'post'}_${stamp}_slide${sl.index}.png`;
+        const { error: upErr } = await supabase.storage
+          .from('produtos')
+          .upload(path, sl.blob, { contentType: 'image/png', upsert: true });
+        if (upErr) throw upErr;
+        const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+        if (pubData?.publicUrl) uploadedUrls.push(pubData.publicUrl);
+      }
+      setPostType('carousel');
+      setDraft((prev) => ({
+        ...prev,
+        title: prev.title || `CARROSSEL — ${selectedProduct?.titulo || ''}`,
+        mediaUrlsText: uploadedUrls.join('\n'),
+      }));
+      alert(`☁️ Os ${uploadedUrls.length} slides do Carrossel foram salvos na nuvem e preenchidos no post! Agora basta salvar ou agendar.`);
+    } catch (err) {
+      alert('Erro ao enviar carrossel para a nuvem: ' + (err?.message || String(err)));
+    } finally {
+      setUploadingMedia(false);
+    }
+  };
+
+  // Gerador de Vídeo Reels Animado gratuito (9:16 • 12 segundos)
+  const handleGenerateReelsVideo = async () => {
+    if (!selectedProduct) return alert('Selecione um produto para gerar o vídeo Reels.');
+    setGeneratingVideo(true);
+    setVideoProgress(1);
+    if (generatedVideo?.url) {
+      URL.revokeObjectURL(generatedVideo.url);
+      setGeneratedVideo(null);
+    }
+    try {
+      const res = await generateReelsVideo({
+        product: selectedProduct,
+        headline: draft.story_headline || selectedProduct.titulo,
+        photos: getStudioPhotos(),
+        logoUrl: '/logo.png',
+        themeKey: creativeTheme,
+        igUsername: mktConfig.igUsername || 'aem3d_',
+        onProgress: (pct) => setVideoProgress(pct),
+      });
+      setGeneratedVideo(res);
+    } catch (err) {
+      alert('Erro ao gerar vídeo Reels: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingVideo(false);
+    }
+  };
+
+  const handleUploadVideoToPost = async () => {
+    if (!generatedVideo?.blob) return;
+    setUploadingMedia(true);
+    try {
+      const path = `marketing/${selectedProduct?.ft_id || 'reels'}_${Date.now()}.${generatedVideo.ext}`;
+      const { error: upErr } = await supabase.storage
+        .from('produtos')
+        .upload(path, generatedVideo.blob, {
+          contentType: generatedVideo.mimeType || 'video/mp4',
+          upsert: true,
+        });
+      if (upErr) throw upErr;
+      const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+      if (pubData?.publicUrl) {
+        setPostType('reels');
+        setDraft((prev) => ({
+          ...prev,
+          title: prev.title || `REELS — ${selectedProduct?.titulo || ''}`,
+          mediaUrlsText: pubData.publicUrl,
+        }));
+        alert('☁️ Vídeo Reels salvo na nuvem e preenchido no post! (Obs.: se o navegador gravou em .webm, recomendamos baixar para postar no app ou usar Chrome atualizado para gerar .mp4 direto para a API.)');
+      }
+    } catch (err) {
+      alert('Erro ao enviar vídeo para a nuvem: ' + (err?.message || String(err)));
+    } finally {
+      setUploadingMedia(false);
     }
   };
 
@@ -747,7 +771,6 @@ export default function MarketingIa() {
 
   return (
     <div className="page-wrapper" translate="no">
-      <canvas ref={canvasRef} style={{ display: 'none' }} />
 
       {/* Cabeçalho */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
@@ -1010,46 +1033,208 @@ export default function MarketingIa() {
                     {generatingAi ? 'Gerando texto & roteiro...' : 'Gerar Post & Roteiro com IA'}
                   </button>
 
-                  {/* Gerador de Arte PNG Instantânea */}
-                  <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '12px', marginTop: '4px' }}>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 800, marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <ImageIcon size={15} color="#ec4899" /> Gerar Arte Pronta (PNG)
+                  {/* Estúdio Visual Gratuito: Carrossel 3 Slides + Arte Story/Feed + Vídeo Reels Animado */}
+                  <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '12px', marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <ImageIcon size={15} color="#ec4899" /> Estúdio Visual Gratuito (R$ 0)
                     </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                      <div>
+                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Tema Visual</label>
+                        <select
+                          value={creativeTheme}
+                          onChange={(e) => setCreativeTheme(e.target.value)}
+                          style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.78rem' }}
+                        >
+                          {Object.entries(CREATIVE_THEMES).map(([k, t]) => (
+                            <option key={k} value={k}>{t.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Selo do Topo</label>
+                        <input
+                          type="text"
+                          value={creativeBadge}
+                          onChange={(e) => setCreativeBadge(e.target.value)}
+                          style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.78rem' }}
+                        />
+                      </div>
+                    </div>
+
                     <input
                       type="text"
-                      placeholder="Título curto na arte..."
+                      placeholder="Título curto na arte/vídeo..."
                       value={draft.story_headline}
                       onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
-                      style={{ ...inputStyle, marginBottom: '8px', fontSize: '0.82rem' }}
+                      style={{ ...inputStyle, padding: '0.45rem 0.65rem', fontSize: '0.8rem' }}
                     />
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+
+                    {/* Botão Carrossel 3 Slides */}
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={handleGenerateCarousel}
+                      disabled={!selectedProduct || generatingCarousel}
+                      style={{
+                        background: '#2563eb',
+                        borderColor: '#2563eb',
+                        padding: '0.58rem',
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <Layers size={15} />
+                      {generatingCarousel ? 'Montando 3 slides...' : 'Gerar Carrossel (3 Imagens c/ Logo & Site)'}
+                    </button>
+
+                    {/* Botão Vídeo Reels Animado */}
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={handleGenerateReelsVideo}
+                      disabled={!selectedProduct || generatingVideo}
+                      style={{
+                        background: 'linear-gradient(135deg, #ea580c, #db2777)',
+                        border: 'none',
+                        padding: '0.58rem',
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <Film size={15} />
+                      {generatingVideo ? `Gravando Vídeo Reels (${videoProgress}%)...` : 'Gerar Vídeo Reels Animado (12s • Grátis)'}
+                    </button>
+
+                    {generatingVideo && (
+                      <div style={{ width: '100%', height: '6px', borderRadius: '999px', background: 'var(--bg-secondary)', overflow: 'hidden' }}>
+                        <div style={{ width: `${videoProgress}%`, height: '100%', background: 'linear-gradient(90deg, #ea580c, #ec4899)', transition: 'width 0.15s' }} />
+                      </div>
+                    )}
+
+                    {/* Botões Arte Única Story / Feed */}
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
                       <button
                         type="button"
                         className="btn-outline btn-sm"
                         onClick={() => handleDownloadArt('story')}
                         disabled={!selectedProduct}
-                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700 }}
+                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700, fontSize: '0.76rem' }}
                       >
-                        <Download size={14} /> Arte Story
+                        <Download size={13} /> Arte Story
                       </button>
                       <button
                         type="button"
                         className="btn-outline btn-sm"
                         onClick={() => handleDownloadArt('feed')}
                         disabled={!selectedProduct}
-                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700 }}
+                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700, fontSize: '0.76rem' }}
                       >
-                        <Download size={14} /> Arte Feed
+                        <Download size={13} /> Arte Feed
                       </button>
                     </div>
-                    <p style={{ fontSize: '0.71rem', color: 'var(--text-secondary)', margin: '6px 0 0' }}>
-                      Baixa a imagem já com foto, preço, selo 5% OFF no Pix e <code>aem3d.com.br</code> — ideal para postar no Story e colar o sticker de link!
+
+                    <p style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', margin: 0 }}>
+                      Usa as fotos reais do produto + logo oficial <strong>A&amp;M 3D</strong> + preço 5% OFF no Pix + <code>aem3d.com.br</code>.
                     </p>
                   </div>
                 </div>
 
-                {/* Coluna Direita: Editor do Post + Agendamento */}
-                <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                {/* Coluna Direita: Prévia Visual (Carrossel / Vídeo) + Editor do Post */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                  {/* Prévia do Carrossel Gerado (3 Slides) */}
+                  {carouselSlides.length > 0 && (
+                    <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(37, 99, 235, 0.35)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
+                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado (3 Slides • 1080×1080)
+                        </h3>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllCarousel}>
+                            <Download size={14} /> Baixar os 3 PNGs
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            disabled={uploadingMedia}
+                            onClick={handleUploadCarouselToPost}
+                            style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                          >
+                            <UploadCloud size={14} /> {uploadingMedia ? 'Enviando...' : 'Usar no Post / Agendar'}
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                        {carouselSlides.map((sl) => (
+                          <div key={sl.index} style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'center' }}>
+                            <img
+                              src={sl.dataUrl}
+                              alt={sl.label}
+                              style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border-color)' }}
+                            />
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', fontSize: '0.73rem' }}>
+                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>{sl.label}</span>
+                              <button
+                                type="button"
+                                className="btn-outline btn-sm"
+                                style={{ padding: '2px 7px', fontSize: '0.7rem' }}
+                                onClick={() => triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename)}
+                              >
+                                ⬇️ PNG
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Prévia do Vídeo Reels Gerado */}
+                  {generatedVideo && (
+                    <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(236, 72, 153, 0.35)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
+                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Film size={16} color="#ec4899" /> Vídeo Reels Animado Pronto ({generatedVideo.durationSec}s • .{generatedVideo.ext})
+                        </h3>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-outline btn-sm"
+                            onClick={() => triggerBlobDownload(generatedVideo.blob, generatedVideo.filename)}
+                          >
+                            <Download size={14} /> Baixar Vídeo (.{generatedVideo.ext})
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            disabled={uploadingMedia}
+                            onClick={handleUploadVideoToPost}
+                            style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                          >
+                            <UploadCloud size={14} /> {uploadingMedia ? 'Enviando...' : 'Usar Vídeo no Post'}
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'center', background: '#0f172a', borderRadius: '12px', padding: '10px' }}>
+                        <video
+                          src={generatedVideo.url}
+                          controls
+                          loop
+                          playsInline
+                          style={{ maxHeight: '380px', borderRadius: '10px', aspectRatio: '9 / 16' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                     <h3 style={{ margin: 0, fontSize: '1rem' }}>
                       2. Revisar, Copiar ou Agendar {editingPostId ? '(Editando Post)' : ''}
@@ -1194,6 +1379,7 @@ export default function MarketingIa() {
                       </button>
                     </div>
                   </div>
+                </div>
                 </div>
               </div>
             </div>

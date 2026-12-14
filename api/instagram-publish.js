@@ -198,12 +198,48 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
   return { igMediaId: String(published.id), igPermalink: permalink };
 }
 
+const ALLOWED_IMG_PROXY_HOSTS = [
+  'supabase.co',
+  'mlstatic.com',
+  'susercontent.com',
+  'shopee.com.br',
+  'aem3d.com.br',
+  'amaroemateu-murex.vercel.app',
+];
+
+function isAllowedImageHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return ALLOWED_IMG_PROXY_HOSTS.some((dom) => h === dom || h.endsWith(`.${dom}`));
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+
+  // Proxy seguro de imagem (apenas CDNs de produto) para o Canvas exportar PNG/Reels sem erro de CORS
+  if (req.method === 'GET' && req.query?.img_proxy) {
+    try {
+      const target = new URL(String(req.query.img_proxy));
+      if (!['http:', 'https:'].includes(target.protocol) || !isAllowedImageHost(target.hostname)) {
+        return res.status(400).json({ ok: false, error: 'Host de imagem não permitido.' });
+      }
+      const imgResp = await fetch(target.toString());
+      if (!imgResp.ok) {
+        return res.status(imgResp.status).end();
+      }
+      const contentType = imgResp.headers.get('content-type') || 'image/jpeg';
+      const arrayBuf = await imgResp.arrayBuffer();
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.status(200).send(Buffer.from(arrayBuf));
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: e?.message || 'Erro ao carregar imagem.' });
+    }
+  }
+
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Use POST.' });
 
   try {
