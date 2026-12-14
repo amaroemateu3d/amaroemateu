@@ -899,7 +899,17 @@ export default function MarketingIa() {
 
   const handleLoadGalleryBatchIntoStudio = (batchAssets) => {
     if (!Array.isArray(batchAssets) || batchAssets.length === 0) return;
-    const ordered = [...batchAssets].sort((a, b) => Number(a.slide_index || 0) - Number(b.slide_index || 0));
+    // Se algum slide foi refeito no mesmo lote, mantém apenas a versão mais recente de cada slide_index
+    const newestBySlide = new Map();
+    [...batchAssets]
+      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+      .forEach((a) => {
+        const key = Number(a.slide_index || 0);
+        if (!newestBySlide.has(key)) newestBySlide.set(key, a);
+      });
+    const ordered = Array.from(newestBySlide.values()).sort(
+      (a, b) => Number(a.slide_index || 0) - Number(b.slide_index || 0)
+    );
     const first = ordered[0];
     const prod = catalogProducts.find((p) => p.ft_id === first.ft_id);
     if (prod) {
@@ -924,6 +934,7 @@ export default function MarketingIa() {
       savedSizeBytes: a.file_size_bytes,
     }));
     setCarouselSlides(loadedSlides);
+    setPostType(ordered.length >= 2 ? 'carousel' : 'feed');
     setDraft((prev) => ({
       ...prev,
       mediaUrlsText: ordered.map((a) => a.public_url).filter(Boolean).join('\n'),
@@ -1199,16 +1210,17 @@ export default function MarketingIa() {
 
     setSavingPost(true);
     try {
+      const effectivePostType = postType === 'feed' && rawMediaUrls.length >= 2 ? 'carousel' : postType;
       const mediaUrls =
         targetStatus === 'scheduled'
-          ? await ensureInstagramReadyMediaUrls(rawMediaUrls, postType)
+          ? await ensureInstagramReadyMediaUrls(rawMediaUrls, effectivePostType)
           : rawMediaUrls;
 
       const payload = {
         empresa_id: empresaId,
         ft_id: selectedProduct?.ft_id || null,
         product_name: selectedProduct?.titulo || draft.title || 'Post AM3D',
-        post_type: postType,
+        post_type: effectivePostType,
         tone,
         title: draft.title || selectedProduct?.titulo || 'Post AM3D',
         caption: draft.caption,
@@ -1253,17 +1265,27 @@ export default function MarketingIa() {
       setActiveTab('traffic');
       return;
     }
-    if (!window.confirm(`Deseja publicar "${postObj.title || postObj.product_name}" AGORA no Instagram @${mktConfig.igUsername || 'aem3d_'}?`)) {
+    const baseType = postObj.post_type || postType;
+    const rawUrls = Array.isArray(postObj.media_urls)
+      ? postObj.media_urls
+      : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean);
+    const effectivePostType = baseType === 'feed' && rawUrls.length >= 2 ? 'carousel' : baseType;
+    const formatDesc =
+      effectivePostType === 'carousel'
+        ? `CARROSSEL (${rawUrls.length} imagens)`
+        : effectivePostType === 'reels'
+        ? 'REELS (vídeo)'
+        : effectivePostType === 'story'
+        ? 'STORY'
+        : 'FEED (1 foto)';
+
+    if (!window.confirm(`Deseja publicar ${formatDesc} — "${postObj.title || postObj.product_name}" AGORA no Instagram @${mktConfig.igUsername || 'aem3d_'}?`)) {
       return;
     }
 
     setPublishingNow(true);
     try {
-      const targetPostType = postObj.post_type || postType;
-      const rawUrls = Array.isArray(postObj.media_urls)
-        ? postObj.media_urls
-        : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean);
-      const readyMediaUrls = await ensureInstagramReadyMediaUrls(rawUrls, targetPostType);
+      const readyMediaUrls = await ensureInstagramReadyMediaUrls(rawUrls, effectivePostType);
 
       const resp = await fetch('/api/instagram-publish', {
         method: 'POST',
@@ -1273,7 +1295,7 @@ export default function MarketingIa() {
           postId: postObj.id || null,
           igAccountId: mktConfig.igAccountId,
           igAccessToken: mktConfig.igAccessToken,
-          postType: targetPostType,
+          postType: effectivePostType,
           caption: postObj.caption,
           hashtags: postObj.hashtags,
           mediaUrls: readyMediaUrls,

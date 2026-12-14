@@ -160,7 +160,7 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
     });
     creationId = container.id;
     await waitContainerReady(creationId, token, isVideo ? 25000 : 12000);
-  } else if (postType === 'carousel' && urls.length >= 2) {
+  } else if ((postType === 'carousel' || postType === 'feed') && urls.length >= 2) {
     const childIds = [];
     for (const imgUrl of urls.slice(0, 10)) {
       const child = await graphFetch(`/${accountId}/media`, {
