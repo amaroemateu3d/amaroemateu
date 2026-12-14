@@ -197,12 +197,20 @@ export default function MarketingIa() {
         const margemPct = preco > 0 ? (lucroEst / preco) * 100 : 0;
         const estoque = Math.max(0, Number(item.estoque || 0));
         const fotos = Array.isArray(item.fotos) ? item.fotos.filter(Boolean) : [];
+        const rawMed = String(ftInfo.medidaSemCaixa || '').trim();
+        const descMedMatch = !rawMed && item.descricao
+          ? String(item.descricao).match(/(?:altura|comprimento|largura|medidas?)[^\n]{0,60}\d+(?:[.,]\d+)?\s*cm/gi)
+          : null;
+        const medidasReais = rawMed
+          ? `${rawMed.replace(/\s*cm\s*$/i, '')} cm`
+          : (descMedMatch ? descMedMatch.slice(0, 3).join(' • ') : '');
         return {
           ...item,
           preco,
           estoque,
           fotos,
           custo,
+          medidas: medidasReais,
           margemPct: Number(margemPct.toFixed(1)),
           url: `${STORE_URL}/?produto=${encodeURIComponent(item.ft_id)}`,
         };

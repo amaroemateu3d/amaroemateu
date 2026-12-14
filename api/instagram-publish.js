@@ -455,16 +455,31 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
       const nome = product.titulo || product.nome || 'Peça em Impressão 3D';
       const preco = Number(product.preco || 0);
       const pixFmt = preco > 0 ? `R$ ${(preco * 0.95).toFixed(2).replace('.', ',')}` : '';
+      const medidas = String(product.medidas || '').trim();
       const displayHeadline = truncateAtWord(headline || nome, 70);
       const displaySub = truncateAtWord(subline || 'Produção própria em impressão 3D • aem3d.com.br', 125);
       const safeCustomPrompt = sanitizeVisualCustomPrompt(customPrompt);
+      const isKeychain = /chaveiro/i.test(nome);
+      const isKit = /\bkit\b|conjunto|3\s*p[çc]s|2\s*p[çc]s|\+/i.test(nome);
+
+      const scaleRule = medidas
+        ? `TAMANHO FÍSICO REAL OBRIGATÓRIO: este produto mede aproximadamente ${medidas}. Respeite rigorosamente essa escala real em relação aos objetos do ambiente (mesa, livro, xícara, plantinha) — NÃO deixe a peça gigante nem minúscula.`
+        : 'ESCALA REALISTA OBRIGATÓRIA: mantenha o produto em escala real e proporcional ao ambiente (peça artesanal de mesa/decoração), sem parecer gigante nem minúscula.';
+
+      const singleUnitRule = isKit
+        ? 'QUANTIDADE FIEL À FOTO: mantenha EXATAMENTE a mesma quantidade de peças e a mesma proporção entre elas da foto original. PROIBIDO duplicar o kit, repetir peças extras no fundo ou inventar variações/tamanhos diferentes na mesma imagem.'
+        : 'EXATAMENTE 1 ÚNICA UNIDADE NA CENA (REGRA CRÍTICA): mostre SOMENTE UMA ÚNICA peça do produto em destaque principal. PROIBIDO duplicar o produto, PROIBIDO colocar 2 ou mais cópias em tamanhos diferentes na mesma foto, PROIBIDO repetir a peça pendurada em bolsa/mochila, na mão de alguém ou desfocada no fundo.';
+
+      const accessoryRule = isKeychain
+        ? 'Como o produto é um chaveiro, preserve fielmente a argola/corrente exatamente como está na foto original.'
+        : 'PROIBIDO inventar argolas, correntes de chaveiro, bolsas, mochilas ou versões em miniatura — o produto NÃO é chaveiro! NÃO invente pessoas ou mãos segurando a peça (prefira fotografia limpa de produto sobre superfície decorada para manter 100% de precisão na escala).';
 
       const roleInstructions =
         slideRole === 'detalhe'
-          ? 'Mostre o produto em um ângulo aconchegante de lifestyle/ambiente real (ex: sobre mesa de madeira clara, estante decorada ou superfície elegante com iluminação natural suave e fundo levemente desfocado). Adicione um texto editorial limpo e elegante destacando a qualidade e o acabamento, levando o cliente a conhecer em "aem3d.com.br".'
+          ? 'Mostre esta ÚNICA peça em um ângulo aconchegante de lifestyle/ambiente real minimalista (sobre mesa de madeira clara, aparador ou estante limpa com iluminação natural suave e fundo levemente desfocado — escolha APENAS UM cenário, sem tentar ilustrar múltiplos usos ao mesmo tempo). Adicione um texto editorial limpo levando o cliente a conhecer em "aem3d.com.br".'
           : slideRole === 'story'
-            ? 'Crie uma arte vertical 9:16 de Instagram Story cheia de estilo, com o produto inteiro em destaque no centro preenchendo bem o quadro em um cenário realista e luminoso, com tipografia moderna no topo/base e espaço limpo no rodapé para o sticker de link do site "aem3d.com.br".'
-            : 'Crie uma arte de capa de post de Instagram (formato 4:5 vertical preenchendo 100% da imagem, SEM bordas brancas e SEM colocar a foto dentro de um quadradinho). Coloque o produto INTEIRO (sem cortar nenhuma parte!) em um cenário fotográfico realista, aconchegante e sofisticado que combine com a peça (iluminação de estúdio suave, profundidade de campo elegante).';
+            ? 'Crie uma arte vertical 9:16 de Instagram Story cheia de estilo, com esta ÚNICA peça inteira em destaque no centro preenchendo bem o quadro em um cenário realista e luminoso, com tipografia moderna no topo/base e espaço limpo no rodapé para o sticker de link do site "aem3d.com.br".'
+            : 'Crie uma arte de capa de post de Instagram (formato 4:5 vertical preenchendo 100% da imagem, SEM bordas brancas e SEM colocar a foto dentro de um quadradinho). Coloque esta ÚNICA peça INTEIRA (sem cortar nenhuma parte!) em um cenário fotográfico realista, limpo e sofisticado que combine com o produto (iluminação de estúdio suave, profundidade de campo elegante).';
 
       const priceRule =
         showPrice && pixFmt
@@ -474,8 +489,11 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
       const promptText = `Você é um diretor de arte sênior de Instagram para a marca brasileira de impressão 3D "A&M 3D" (@aem3d_ | aem3d.com.br).
 
 Use a foto anexa do produto REAL "${nome}" como referência fiel:
-- PRESERVE exatamente o formato, as cores, a textura e os detalhes do produto real da foto. NÃO corte nenhuma parte do produto (mostre a peça inteira!).
-- FIDELIDADE MECÂNICA E ESTRUTURAL OBRIGATÓRIA: mantenha o produto exatamente na mesma montagem, proporção e funcionamento da foto original. NÃO invente encaixes diferentes, NÃO faça partes saírem de ângulos impossíveis ou de lado se na foto não é assim, NÃO invente mãos puxando/dobrando/forçando a peça, e NÃO desenhe setinhas apontando para o produto.
+- ${singleUnitRule}
+- ${scaleRule}
+- ${accessoryRule}
+- PRESERVE exatamente o formato, as cores, a textura e os detalhes do produto real da foto. NÃO corte nenhuma parte do produto (mostre a peça inteira!) e NÃO invente outra variação/modelo que não está na foto enviada.
+- FIDELIDADE MECÂNICA E ESTRUTURAL OBRIGATÓRIA: mantenha o produto exatamente na mesma montagem, proporção e funcionamento da foto original. NÃO invente encaixes diferentes, NÃO faça partes saírem de ângulos impossíveis e NÃO desenhe setinhas apontando para o produto.
 - A imagem final deve ser UMA ÚNICA fotografia limpa preenchendo 100% da tela (full-bleed), com estética editorial moderna de alta conversão no Instagram.
 - PROIBIDO desenhar miniaturas, tiras de storyboard no rodapé, colagens, múltiplas fotos/quadros, molduras separadas, barra de player de vídeo ou marcações de tempo (como "0-3s", "3-10s", "10-18s", "18-22s"). Renderize SOMENTE UMA cena principal limpa!
 - ${roleInstructions}
@@ -485,7 +503,7 @@ Use a foto anexa do produto REAL "${nome}" como referência fiel:
   • Rodapé sutil: "aem3d.com.br • @aem3d_"
 - ${priceRule}
 - Proporção desejada: ${aspect}.
-${safeCustomPrompt ? `- Ajuste/correção específica solicitada pelo lojista (obedeça rigorosamente, sem transformar em storyboard ou miniaturas): ${safeCustomPrompt}` : ''}`;
+${safeCustomPrompt ? `- Ajuste/correção específica solicitada pelo lojista (obedeça rigorosamente, sem transformar em storyboard ou duplicar o produto): ${safeCustomPrompt}` : ''}`;
 
       const modelCandidates = [
         'gemini-3.1-flash-image',
