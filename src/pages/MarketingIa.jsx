@@ -260,6 +260,17 @@ export default function MarketingIa() {
     );
   }, [catalogProducts, productSearch]);
 
+  const truncateAtWord = (raw, maxLen) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean || clean.length <= maxLen) return clean;
+    const cut = clean.slice(0, maxLen);
+    const lastSpace = cut.lastIndexOf(' ');
+    let out = (lastSpace > 10 ? cut.slice(0, lastSpace) : cut).trim();
+    out = out.replace(/[\s,+\-–—•:|/]+$/g, '').trim();
+    out = out.replace(/\s+(e|de|da|do|das|dos|para|pra|com|em|no|na|o|a|um|uma)$/i, '').trim();
+    return out.replace(/[\s,+\-–—•:|/]+$/g, '').trim();
+  };
+
   const selectProductInStudio = (prod) => {
     if (!prod) return;
     setSelectedFtId(prod.ft_id);
@@ -273,7 +284,7 @@ export default function MarketingIa() {
     setDraft((prev) => ({
       ...prev,
       title: `${postType.toUpperCase()} — ${prod.titulo}`,
-      story_headline: prod.titulo.slice(0, 44),
+      story_headline: truncateAtWord(prod.titulo, 52),
       story_cta: `R$ ${pixVal} no Pix (5% OFF) • aem3d.com.br`,
       mediaUrlsText: (prod.fotos || []).slice(0, 5).join('\n'),
     }));
@@ -306,7 +317,7 @@ export default function MarketingIa() {
         caption: data.caption || '',
         hashtags: data.hashtags || '',
         reels_script: data.reels_script || '',
-        story_headline: data.story_headline || selectedProduct.titulo.slice(0, 44),
+        story_headline: data.story_headline || truncateAtWord(selectedProduct.titulo, 52),
         story_cta: data.story_cta || prev.story_cta,
         mediaUrlsText: prev.mediaUrlsText || (selectedProduct.fotos || []).slice(0, 5).join('\n'),
       }));

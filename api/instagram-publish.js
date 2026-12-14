@@ -409,11 +409,42 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
         return res.status(400).json({ ok: false, error: `Não foi possível ler a foto original do produto: ${e.message}` });
       }
 
+      const truncateAtWord = (raw, maxLen) => {
+        const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+        if (!clean || clean.length <= maxLen) return clean;
+        const cut = clean.slice(0, maxLen);
+        // Prefere fechar em fim de frase se houver pelo menos 55% do limite preenchido
+        const lastSentence = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+        if (lastSentence >= Math.floor(maxLen * 0.55)) {
+          return cut.slice(0, lastSentence + 1).trim();
+        }
+        const lastSpace = cut.lastIndexOf(' ');
+        let out = (lastSpace > 12 ? cut.slice(0, lastSpace) : cut).trim();
+        // Remove conectores ou símbolos soltos no final (ex: "Presente +", "Perfeito para")
+        out = out.replace(/[\s,+\-–—•:|/]+$/g, '').trim();
+        out = out.replace(/\s+(e|de|da|do|das|dos|para|pra|com|em|no|na|nos|nas|o|a|os|as|um|uma)$/i, '').trim();
+        out = out.replace(/[\s,+\-–—•:|/]+$/g, '').trim();
+        return out;
+      };
+
+      const sanitizeVisualCustomPrompt = (raw) => {
+        const txt = String(raw || '').trim();
+        if (!txt) return '';
+        // Remove marcações de tempo de roteiro de Reels (ex: "0-3s:", "3-10s:", "10-18s:", "18-22s:")
+        return txt
+          .replace(/\b\d+\s*[-–a]\s*\d+\s*s\b\s*:?/gi, '')
+          .replace(/\b(?:tela final|gancho forte|cenas r[aá]pidas)\b:?/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 320);
+      };
+
       const nome = product.titulo || product.nome || 'Peça em Impressão 3D';
       const preco = Number(product.preco || 0);
       const pixFmt = preco > 0 ? `R$ ${(preco * 0.95).toFixed(2).replace('.', ',')}` : '';
-      const displayHeadline = String(headline || nome).trim().slice(0, 55);
-      const displaySub = String(subline || 'Produção própria em impressão 3D • aem3d.com.br').trim().slice(0, 80);
+      const displayHeadline = truncateAtWord(headline || nome, 70);
+      const displaySub = truncateAtWord(subline || 'Produção própria em impressão 3D • aem3d.com.br', 125);
+      const safeCustomPrompt = sanitizeVisualCustomPrompt(customPrompt);
 
       const roleInstructions =
         slideRole === 'detalhe'
@@ -431,15 +462,16 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
 
 Use a foto anexa do produto REAL "${nome}" como referência fiel:
 - PRESERVE exatamente o formato, as cores, a textura e os detalhes do produto real da foto. NÃO corte nenhuma parte do produto (mostre a peça inteira!).
-- A imagem final deve preencher 100% da tela (full-bleed), com estética editorial moderna de alta conversão no Instagram (NUNCA coloque a foto dentro de um quadrado/moldura separada).
+- A imagem final deve ser UMA ÚNICA fotografia limpa preenchendo 100% da tela (full-bleed), com estética editorial moderna de alta conversão no Instagram.
+- PROIBIDO desenhar miniaturas, tiras de storyboard no rodapé, colagens, múltiplas fotos/quadros, molduras separadas, barra de player de vídeo ou marcações de tempo (como "0-3s", "3-10s", "10-18s", "18-22s"). Renderize SOMENTE UMA cena principal limpa!
 - ${roleInstructions}
-- Inclua tipografia limpa, bem legível, moderna e sem erros de português com:
+- Inclua tipografia limpa, bem legível, moderna, em português perfeito e SEM CORTAR nenhuma palavra pela metade:
   • Título principal: "${displayHeadline}"
   • Subtítulo/CTA discreto: "${displaySub}"
   • Rodapé sutil: "aem3d.com.br • @aem3d_"
 - ${priceRule}
 - Proporção desejada: ${aspect}.
-${customPrompt ? `- Ajuste específico solicitado pelo lojista: ${customPrompt}` : ''}`;
+${safeCustomPrompt ? `- Inspiração visual de cenário/clima (use APENAS como referência de ambiente para a cena única — NUNCA transforme em storyboard, miniaturas ou texto escrito na arte): ${safeCustomPrompt}` : ''}`;
 
       const modelCandidates = [
         'gemini-3.1-flash-image',
