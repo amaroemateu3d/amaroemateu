@@ -462,6 +462,7 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
 
 Use a foto anexa do produto REAL "${nome}" como referência fiel:
 - PRESERVE exatamente o formato, as cores, a textura e os detalhes do produto real da foto. NÃO corte nenhuma parte do produto (mostre a peça inteira!).
+- FIDELIDADE MECÂNICA E ESTRUTURAL OBRIGATÓRIA: mantenha o produto exatamente na mesma montagem, proporção e funcionamento da foto original. NÃO invente encaixes diferentes, NÃO faça partes saírem de ângulos impossíveis ou de lado se na foto não é assim, NÃO invente mãos puxando/dobrando/forçando a peça, e NÃO desenhe setinhas apontando para o produto.
 - A imagem final deve ser UMA ÚNICA fotografia limpa preenchendo 100% da tela (full-bleed), com estética editorial moderna de alta conversão no Instagram.
 - PROIBIDO desenhar miniaturas, tiras de storyboard no rodapé, colagens, múltiplas fotos/quadros, molduras separadas, barra de player de vídeo ou marcações de tempo (como "0-3s", "3-10s", "10-18s", "18-22s"). Renderize SOMENTE UMA cena principal limpa!
 - ${roleInstructions}
@@ -471,7 +472,7 @@ Use a foto anexa do produto REAL "${nome}" como referência fiel:
   • Rodapé sutil: "aem3d.com.br • @aem3d_"
 - ${priceRule}
 - Proporção desejada: ${aspect}.
-${safeCustomPrompt ? `- Inspiração visual de cenário/clima (use APENAS como referência de ambiente para a cena única — NUNCA transforme em storyboard, miniaturas ou texto escrito na arte): ${safeCustomPrompt}` : ''}`;
+${safeCustomPrompt ? `- Ajuste/correção específica solicitada pelo lojista (obedeça rigorosamente, sem transformar em storyboard ou miniaturas): ${safeCustomPrompt}` : ''}`;
 
       const modelCandidates = [
         'gemini-3.1-flash-image',

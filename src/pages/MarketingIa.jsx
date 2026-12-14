@@ -103,6 +103,7 @@ export default function MarketingIa() {
   const [showManualTextAdjust, setShowManualTextAdjust] = useState(false);
   const [generatingCarousel, setGeneratingCarousel] = useState(false);
   const [generatingAiArt, setGeneratingAiArt] = useState(false);
+  const [regeneratingSlideIdx, setRegeneratingSlideIdx] = useState(null);
   const [carouselSlides, setCarouselSlides] = useState([]); // [{ index, label, filename, dataUrl, blob }]
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [generatingVideo, setGeneratingVideo] = useState(false);
@@ -477,6 +478,65 @@ export default function MarketingIa() {
       alert('Erro ao gerar artes com IA: ' + (err?.message || String(err)));
     } finally {
       setGeneratingAiArt(false);
+    }
+  };
+
+  // Refaz APENAS 1 slide específico com IA (sem perder os outros slides e pagando só 1 imagem!)
+  const handleRegenerateSingleAiSlide = async (slideIdx) => {
+    if (!selectedProduct) return;
+    if (!mktConfig.geminiApiKey) {
+      return alert('Configure sua Chave Gemini API na aba Tráfego Pago & Pixels primeiro.');
+    }
+    const photos = getStudioPhotos();
+    if (photos.length === 0) return;
+
+    const fixHint = window.prompt(
+      `Refazer apenas o Slide ${slideIdx} (mantém os outros 2 intactos).\n\nDeseja escrever uma correção para a IA? (Ex: "sem mão puxando, manter a peça exatamente igual à foto original")\nDeixe em branco para apenas gerar uma nova versão:`,
+      ''
+    );
+    if (fixHint === null) return; // Cancelou
+
+    setRegeneratingSlideIdx(slideIdx);
+    try {
+      const isSlide1 = slideIdx === 1;
+      const slideRole = isSlide1 ? 'capa' : 'detalhe';
+      const imageUrl = isSlide1 ? photos[0] : (photos[1] || photos[0]);
+      const headlineText = isSlide1 ? (draft.story_headline || selectedProduct.titulo) : selectedProduct.titulo;
+      const subText = isSlide1 ? scene1Sub : scene2Text;
+      const combinedCustom = [customInstructions, fixHint.trim()].filter(Boolean).join('. ');
+
+      const resp = await fetch('/api/instagram-publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_ai_image',
+          product: selectedProduct,
+          imageUrl,
+          aspect: '4:5',
+          slideRole,
+          headline: headlineText,
+          subline: subText,
+          showPrice: showPriceInMedia,
+          customPrompt: combinedCustom,
+          geminiApiKey: mktConfig.geminiApiKey,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !data.dataUrl) {
+        throw new Error(data.error || 'A IA não retornou a nova imagem.');
+      }
+      const newBlob = await dataUrlToBlob(data.dataUrl);
+      setCarouselSlides((prev) =>
+        prev.map((sl) =>
+          sl.index === slideIdx
+            ? { ...sl, dataUrl: data.dataUrl, blob: newBlob, isAi: true }
+            : sl
+        )
+      );
+    } catch (err) {
+      alert(`Erro ao refazer Slide ${slideIdx}: ` + (err?.message || String(err)));
+    } finally {
+      setRegeneratingSlideIdx(null);
     }
   };
 
@@ -1414,16 +1474,30 @@ export default function MarketingIa() {
                               alt={sl.label}
                               style={{ width: '100%', aspectRatio: '4 / 5', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border-color)' }}
                             />
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', fontSize: '0.73rem' }}>
-                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>{sl.label}</span>
-                              <button
-                                type="button"
-                                className="btn-outline btn-sm"
-                                style={{ padding: '2px 7px', fontSize: '0.7rem' }}
-                                onClick={() => triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename)}
-                              >
-                                ⬇️ PNG
-                              </button>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '4px', fontSize: '0.73rem' }}>
+                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sl.label}</span>
+                              <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+                                {sl.isAi && (
+                                  <button
+                                    type="button"
+                                    className="btn-outline btn-sm"
+                                    style={{ padding: '2px 7px', fontSize: '0.7rem', borderColor: '#8b5cf6', color: '#7c3aed' }}
+                                    disabled={regeneratingSlideIdx !== null || generatingAiArt}
+                                    onClick={() => handleRegenerateSingleAiSlide(sl.index)}
+                                    title="Refazer apenas este slide com IA sem alterar os outros"
+                                  >
+                                    {regeneratingSlideIdx === sl.index ? '⏳...' : '🔄 Refazer'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  style={{ padding: '2px 7px', fontSize: '0.7rem' }}
+                                  onClick={() => triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename)}
+                                >
+                                  ⬇️ PNG
+                                </button>
+                              </div>
                             </div>
                           </div>
                         ))}

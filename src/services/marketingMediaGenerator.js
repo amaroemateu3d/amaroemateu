@@ -453,6 +453,26 @@ export async function generateBrandClosingSlide({
     const dx = (W - dw) / 2;
     const dy = logoTop;
     ctx.drawImage(logoImg, dx, dy, dw, dh);
+
+    // Esfumaça suavemente as bordas esquerda, direita e base da imagem da logo para fundir 100% com o fundo branco
+    const fadeEdge = 46;
+    const leftG = ctx.createLinearGradient(dx, 0, dx + fadeEdge, 0);
+    leftG.addColorStop(0, '#ffffff');
+    leftG.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = leftG;
+    ctx.fillRect(dx - 2, dy, fadeEdge + 2, dh);
+
+    const rightG = ctx.createLinearGradient(dx + dw - fadeEdge, 0, dx + dw, 0);
+    rightG.addColorStop(0, 'rgba(255,255,255,0)');
+    rightG.addColorStop(1, '#ffffff');
+    ctx.fillStyle = rightG;
+    ctx.fillRect(dx + dw - fadeEdge, dy, fadeEdge + 2, dh);
+
+    const botG = ctx.createLinearGradient(0, dy + dh - fadeEdge, 0, dy + dh);
+    botG.addColorStop(0, 'rgba(255,255,255,0)');
+    botG.addColorStop(1, '#ffffff');
+    ctx.fillStyle = botG;
+    ctx.fillRect(dx - 2, dy + dh - fadeEdge, dw + 4, fadeEdge + 2);
     ctx.restore();
   } else {
     ctx.fillStyle = '#5b3b8c';
