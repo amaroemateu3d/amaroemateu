@@ -1770,6 +1770,7 @@ function getFtStockTotalServer(ftData) {
 async function runAutopilotCycle({
   forceManual = false,
   forceSimulate = false,
+  skipHourCheck = false,
   userAuthHeader = null,
   mlToken = null,
   shopeeToken = null,
@@ -1795,11 +1796,17 @@ async function runAutopilotCycle({
   if (!forceManual && effectiveMode === 'off') {
     return { ran: false, reason: 'autopilot_off' };
   }
-  if (!forceManual) {
-    // No cron automático, roda 1x por dia às 04h BRT
+  if (!forceManual && !skipHourCheck) {
+    // No cron automático horário, roda 1x por dia às 04h BRT
     const brNow = getBrazilNow();
     if (brNow.getUTCHours() !== 4) {
       return { ran: false, reason: 'scheduled_daily_04h' };
+    }
+  }
+  if (!forceManual && savedStore.lastRunAt) {
+    const lastRunMs = new Date(savedStore.lastRunAt).getTime();
+    if (Number.isFinite(lastRunMs) && Date.now() - lastRunMs < 12 * 60 * 60 * 1000) {
+      return { ran: false, reason: 'already_ran_recently', lastRunAt: savedStore.lastRunAt };
     }
   }
   if (effectiveMode === 'off') {
@@ -2213,22 +2220,30 @@ async function runAutopilotCycle({
 
   let persistedOnServer = false;
   try {
-    await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+    await supaFetch('rpc/sync_save_autopilot_store', {
       method: 'POST',
-      headers: {
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-        ...(userAuthHeader ? { Authorization: userAuthHeader } : {})
-      },
-      body: JSON.stringify({
-        channel_id: 'ads_ia_autopilot',
-        nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
-        settings: nextStore,
-        empresa_id: DEFAULT_EMPRESA_ID
-      })
+      body: JSON.stringify({ p_settings: nextStore })
     });
     persistedOnServer = true;
-  } catch (persistErr) {
-    console.warn('[Autopilot] Aviso ao persistir no servidor (RLS):', persistErr?.message || persistErr);
+  } catch (rpcErr) {
+    try {
+      await supaFetch('ecommerce_channel_defaults?on_conflict=channel_id', {
+        method: 'POST',
+        headers: {
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+          ...(userAuthHeader ? { Authorization: userAuthHeader } : {})
+        },
+        body: JSON.stringify({
+          channel_id: 'ads_ia_autopilot',
+          nome: 'Piloto Automático IA de Ads (Parâmetros, Histórico e Relatório)',
+          settings: nextStore,
+          empresa_id: DEFAULT_EMPRESA_ID
+        })
+      });
+      persistedOnServer = true;
+    } catch (persistErr) {
+      console.warn('[Autopilot] Aviso ao persistir no servidor (RLS):', persistErr?.message || rpcErr?.message || persistErr);
+    }
   }
 
   return {
@@ -2380,13 +2395,16 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
     }
 
-    if (mode === 'autopilot' || mode === 'autopilot_simulate') {
+    if (mode === 'autopilot' || mode === 'autopilot_simulate' || mode === 'autopilot_cron') {
       const userAuthHeader = req.headers['authorization'] || null;
+      const isCronAutopilot = mode === 'autopilot_cron';
       const [snapshot, channelDefaultsRows, mlToken, shopeeToken] = await Promise.all([
         supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
-        supaFetch('ecommerce_channel_defaults?select=channel_id,settings', {
-          headers: userAuthHeader ? { Authorization: userAuthHeader } : {}
-        }).catch(() => []),
+        supaFetch('rpc/sync_get_channel_defaults', { method: 'POST', body: '{}' }).catch(() =>
+          supaFetch('ecommerce_channel_defaults?select=channel_id,settings', {
+            headers: userAuthHeader ? { Authorization: userAuthHeader } : {}
+          }).catch(() => [])
+        ),
         getValidMlToken().catch(() => null),
         getValidShopeeToken().catch(() => null)
       ]);
@@ -2406,8 +2424,9 @@ export default async function handler(req, res) {
         else mlOverridesByFt.set(o.ft_id, o);
       });
       const apRes = await runAutopilotCycle({
-        forceManual: true,
+        forceManual: !isCronAutopilot,
         forceSimulate: mode === 'autopilot_simulate',
+        skipHourCheck: isCronAutopilot,
         userAuthHeader,
         mlToken,
         shopeeToken,
@@ -2425,11 +2444,13 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, mode: 'publish_instagram', ...igRes });
     }
 
-    // 1. Carrega FTs, Listings, Overrides (via RPC seguro), Channel Defaults e Pedidos já sincronizados do mês
+    // 1. Carrega FTs, Listings, Overrides e Channel Defaults (via RPCs seguros) e Pedidos já sincronizados do mês
     const [snapshot, existingSynced, channelDefaultsRows] = await Promise.all([
       supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' }),
       supaFetch(`marketplace_orders_synced?month=eq.${encodeURIComponent(monthStr)}&select=*`),
-      supaFetch('ecommerce_channel_defaults?select=channel_id,settings').catch(() => [])
+      supaFetch('rpc/sync_get_channel_defaults', { method: 'POST', body: '{}' }).catch(() =>
+        supaFetch('ecommerce_channel_defaults?select=channel_id,settings').catch(() => [])
+      )
     ]);
     const channelDefaultsByCh = new Map();
     (channelDefaultsRows || []).forEach((d) => {
@@ -2619,6 +2640,16 @@ export default async function handler(req, res) {
         details: {
           ml: summary.ml,
           shopee: summary.shopee,
+          autopilot: summary.autopilot
+            ? {
+                ran: !!summary.autopilot.ran,
+                mode: summary.autopilot.mode || null,
+                reason: summary.autopilot.reason || null,
+                actionsCount: summary.autopilot.actionsCount || 0,
+                persistedOnServer: !!summary.autopilot.persistedOnServer,
+                error: summary.autopilot.error || null
+              }
+            : null,
           dirtyFtsCount: dirtyFts.length
         }
       })
