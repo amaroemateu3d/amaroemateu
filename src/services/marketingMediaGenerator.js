@@ -303,14 +303,76 @@ function canvasToBlob(canvas, type = 'image/png', quality = 0.95) {
   });
 }
 
+// Desenha um coração vetorial suave (preenchido ou só contorno)
+function drawHeart(ctx, cx, cy, size, { fill = null, stroke = null, lineWidth = 4 } = {}) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.beginPath();
+  const s = size;
+  ctx.moveTo(0, s * 0.32);
+  ctx.bezierCurveTo(-s * 0.65, -s * 0.25, -s * 0.62, -s * 0.78, 0, -s * 0.34);
+  ctx.bezierCurveTo(s * 0.62, -s * 0.78, s * 0.65, -s * 0.25, 0, s * 0.32);
+  ctx.closePath();
+  if (fill) {
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// Desenha o ícone oficial do Instagram vetorial (alta resolução, sem pixelar)
+function drawInstagramIcon(ctx, x, y, size) {
+  ctx.save();
+  const r = size * 0.24;
+  const igGrad = ctx.createLinearGradient(x, y + size, x + size, y);
+  igGrad.addColorStop(0, '#feda75');
+  igGrad.addColorStop(0.28, '#fa7e1e');
+  igGrad.addColorStop(0.58, '#d62976');
+  igGrad.addColorStop(0.82, '#962fbf');
+  igGrad.addColorStop(1, '#4f5bd5');
+
+  drawRoundRect(ctx, x, y, size, size, r);
+  ctx.fillStyle = igGrad;
+  ctx.fill();
+
+  // Contorno interno branco arredondado
+  const pad = size * 0.16;
+  drawRoundRect(ctx, x + pad, y + pad, size - pad * 2, size - pad * 2, size * 0.16);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = size * 0.085;
+  ctx.stroke();
+
+  // Lente central
+  ctx.beginPath();
+  ctx.arc(x + size / 2, y + size / 2, size * 0.17, 0, Math.PI * 2);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = size * 0.085;
+  ctx.stroke();
+
+  // Pontinho flash superior direito
+  ctx.beginPath();
+  ctx.arc(x + size * 0.71, y + size * 0.29, size * 0.048, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.restore();
+}
+
 // ============================================================================
-// SLIDE 3 REUTILIZÁVEL: ENCERRAMENTO DE MARCA COM LOGO OFICIAL + CORES A&M 3D
-// (Paleta oficial da logo: Menta -> Azul Celeste -> Lilás sobre fundo estúdio clean)
-// (Usado tanto no Carrossel Rápido quanto como Slide 3 do Carrossel IA — R$ 0,00!)
+// SLIDE 3 REUTILIZÁVEL: IDENTIDADE OFICIAL A&M 3D (ESTILO CARTÃO DA MARCA)
+// - Fundo branco clean + moldura degradê (lilás -> azul -> menta) + tracejado
+// - Logo A&M 3D grande no topo + título roxo com raios + fita rosa pastel
+// - Ícone Instagram + @aem3d_ + coraçãozinho no rodapé (100% GRÁTIS — R$ 0,00!)
 // ============================================================================
 export async function generateBrandClosingSlide({
   product,
-  scene3Text = 'Conheça esse e outros modelos no nosso site!',
+  scene3Text = 'Garanta o seu!',
   logoUrl = '/logo.png',
   igUsername = 'aem3d_',
   width = 1080,
@@ -325,161 +387,237 @@ export async function generateBrandClosingSlide({
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  // 1) Fundo estúdio clean que se funde 100% com o fundo branco da logo no topo
-  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-  bgGrad.addColorStop(0, '#ffffff');
-  bgGrad.addColorStop(0.44, '#ffffff');
-  bgGrad.addColorStop(0.72, '#f8faff');
-  bgGrad.addColorStop(1, '#f3e8ff');
-  ctx.fillStyle = bgGrad;
+  // 1) Fundo branco puro clean
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, W, H);
 
-  // Halos suaves nas cores exatas do filamento da logo (menta, azul celeste, lilás) na metade inferior
-  const drawSoftOrb = (cx, cy, r, rgbaCenter) => {
-    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-    g.addColorStop(0, rgbaCenter);
-    g.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fill();
-  };
-  drawSoftOrb(W * 0.12, H * 0.74, W * 0.44, 'rgba(94, 234, 212, 0.22)');  // Menta
-  drawSoftOrb(W * 0.88, H * 0.68, W * 0.42, 'rgba(167, 139, 250, 0.22)'); // Lilás
-  drawSoftOrb(W * 0.50, H * 0.96, W * 0.50, 'rgba(96, 165, 250, 0.18)');  // Azul celeste
+  // 2) Moldura externa degradê pastel (lilás -> azul celeste -> menta)
+  const outerMargin = 26;
+  const outerBorderW = 14;
+  const borderGrad = ctx.createLinearGradient(0, 0, W, H);
+  borderGrad.addColorStop(0, '#c084fc');     // Lilás
+  borderGrad.addColorStop(0.35, '#a78bfa');  // Roxo suave
+  borderGrad.addColorStop(0.68, '#7dd3fc');  // Azul celeste
+  borderGrad.addColorStop(1, '#5eead4');     // Menta
 
-  // 2) Logo A&M 3D em destaque no topo (bico da impressora 3D saindo direto da borda superior, ZERO retângulo!)
-  const logoAreaTop = 0;
-  const logoAreaH = Math.round(H * 0.42);
+  ctx.save();
+  drawRoundRect(
+    ctx,
+    outerMargin,
+    outerMargin,
+    W - outerMargin * 2,
+    H - outerMargin * 2,
+    46
+  );
+  ctx.strokeStyle = borderGrad;
+  ctx.lineWidth = outerBorderW;
+  ctx.stroke();
+  ctx.restore();
+
+  // 3) Moldura interna tracejada delicada
+  const innerMargin = outerMargin + 26;
+  ctx.save();
+  drawRoundRect(
+    ctx,
+    innerMargin,
+    innerMargin,
+    W - innerMargin * 2,
+    H - innerMargin * 2,
+    30
+  );
+  ctx.setLineDash([16, 12]);
+  ctx.strokeStyle = 'rgba(139, 92, 246, 0.36)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // 4) Logo oficial A&M 3D grande no topo (clipada dentro da moldura interna)
+  const logoTop = innerMargin + 10;
+  const logoMaxW = W - innerMargin * 2 - 36;
+  const logoMaxH = Math.round(H * 0.42);
   if (logoImg) {
-    // Encaixa a logo larga no topo preservando 100% da imagem sem corte
-    const targetW = W * 0.92;
-    const scale = Math.min(targetW / logoImg.width, logoAreaH / logoImg.height);
+    ctx.save();
+    drawRoundRect(
+      ctx,
+      innerMargin + 8,
+      innerMargin + 8,
+      W - (innerMargin + 8) * 2,
+      H - (innerMargin + 8) * 2,
+      26
+    );
+    ctx.clip();
+    const scale = Math.min(logoMaxW / logoImg.width, logoMaxH / logoImg.height);
     const dw = logoImg.width * scale;
     const dh = logoImg.height * scale;
     const dx = (W - dw) / 2;
-    const dy = logoAreaTop;
+    const dy = logoTop;
     ctx.drawImage(logoImg, dx, dy, dw, dh);
-
-    // Suaviza discretamente a transição da base da foto da logo para o fundo
-    const fadeH = 44;
-    const fadeGrad = ctx.createLinearGradient(0, dy + dh - fadeH, 0, dy + dh + 6);
-    fadeGrad.addColorStop(0, 'rgba(255,255,255,0)');
-    fadeGrad.addColorStop(1, 'rgba(255,255,255,1)');
-    ctx.fillStyle = fadeGrad;
-    ctx.fillRect(0, dy + dh - fadeH, W, fadeH + 6);
+    ctx.restore();
   } else {
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = '#5b3b8c';
     ctx.font = '900 84px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('A&M 3D', W / 2, Math.round(H * 0.24));
+    ctx.fillText('A&M 3D', W / 2, Math.round(H * 0.25));
   }
 
-  // 3) Filete degradê oficial da marca (menta -> azul -> lilás)
-  const dividerY = Math.round(H * 0.445);
-  const divW = 260;
-  const divGrad = ctx.createLinearGradient((W - divW) / 2, dividerY, (W + divW) / 2, dividerY);
-  divGrad.addColorStop(0, '#34d399');
-  divGrad.addColorStop(0.5, '#38bdf8');
-  divGrad.addColorStop(1, '#a855f7');
-  drawRoundRect(ctx, (W - divW) / 2, dividerY, divW, 8, 4);
-  ctx.fillStyle = divGrad;
-  ctx.fill();
-
-  // 4) Chamada principal editorial (alto contraste)
-  const ctaTitle = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
-  ctx.fillStyle = '#0f172a';
-  ctx.font = '900 48px Inter, sans-serif';
+  // 5) Título principal em roxo profundo com 3 raios/risquinhos decorativos de cada lado
+  const rawTitle = String(scene3Text || 'Garanta o seu!').trim();
+  const shortTitle = rawTitle.length <= 24 ? rawTitle : 'Garanta o seu!';
+  const titleY = Math.round(H * 0.525);
+  ctx.save();
+  ctx.fillStyle = '#5b3b8c';
+  ctx.font = '900 76px "Segoe UI", "Trebuchet MS", Inter, sans-serif';
   ctx.textAlign = 'center';
-  const c3Lines = wrapTextLines(ctx, ctaTitle, W - 130, 2);
-  let cy = dividerY + 86;
-  c3Lines.forEach((ln) => {
-    ctx.fillText(ln, W / 2, cy);
-    cy += 60;
-  });
-
-  ctx.fillStyle = '#475569';
-  ctx.font = '600 28px Inter, sans-serif';
-  ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, cy + 20);
-
-  // 5) Botão pílula oficial com degradê da logo (Menta -> Azul -> Lilás)
-  const btnW = 740;
-  const btnH = 116;
-  const btnX = (W - btnW) / 2;
-  const btnY = cy + 56;
-  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
-  btnGrad.addColorStop(0, '#14b8a6');
-  btnGrad.addColorStop(0.48, '#3b82f6');
-  btnGrad.addColorStop(1, '#8b5cf6');
-
-  ctx.save();
-  ctx.shadowColor = 'rgba(59, 130, 246, 0.34)';
-  ctx.shadowBlur = 34;
-  ctx.shadowOffsetY = 12;
-  drawRoundRect(ctx, btnX, btnY, btnW, btnH, 58);
-  ctx.fillStyle = btnGrad;
-  ctx.fill();
-  ctx.restore();
-
-  // Brilho sutil interno na borda do botão
-  ctx.save();
-  drawRoundRect(ctx, btnX + 2, btnY + 2, btnW - 4, btnH - 4, 56);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.restore();
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '900 46px Inter, sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.fillText('aem3d.com.br', W / 2, btnY + btnH / 2);
+  ctx.fillText(shortTitle, W / 2, titleY);
+
+  // Raios roxos de destaque dos dois lados (estilo cartão da marca)
+  const titleHalfW = Math.min(ctx.measureText(shortTitle).width / 2, W * 0.34);
+  const drawSideRays = (side) => {
+    const bx = W / 2 + side * (titleHalfW + 34);
+    ctx.strokeStyle = '#6d44a6';
+    ctx.lineWidth = 9;
+    ctx.lineCap = 'round';
+    const rays = [
+      { dx1: 0, dy1: -34, dx2: 26, dy2: -50 },
+      { dx1: 4, dy1: 0, dx2: 34, dy2: 0 },
+      { dx1: 0, dy1: 34, dx2: 26, dy2: 50 },
+    ];
+    rays.forEach((r) => {
+      ctx.beginPath();
+      ctx.moveTo(bx + side * r.dx1, titleY + r.dy1);
+      ctx.lineTo(bx + side * r.dx2, titleY + r.dy2);
+      ctx.stroke();
+    });
+  };
+  drawSideRays(-1);
+  drawSideRays(1);
+  ctx.restore();
+
+  // 6) Fita/Ribbon rosa pastel com pontinhas em "V" + corações (CTA do site!)
+  const ribW = 680;
+  const ribH = 96;
+  const ribCx = W / 2;
+  const ribCy = titleY + 106;
+  ctx.save();
+  ctx.translate(ribCx, ribCy);
+  ctx.rotate(-0.022); // Leve inclinação artesanal charmosa
+
+  const ribGrad = ctx.createLinearGradient(-ribW / 2, 0, ribW / 2, 0);
+  ribGrad.addColorStop(0, '#f9a8d4');
+  ribGrad.addColorStop(0.5, '#f472b6');
+  ribGrad.addColorStop(1, '#f9a8d4');
+
+  const hw = ribW / 2;
+  const hh = ribH / 2;
+  const notch = 26;
+  ctx.beginPath();
+  ctx.moveTo(-hw, -hh);
+  ctx.lineTo(hw, -hh);
+  ctx.lineTo(hw - notch, 0);
+  ctx.lineTo(hw, hh);
+  ctx.lineTo(-hw, hh);
+  ctx.lineTo(-hw + notch, 0);
+  ctx.closePath();
+  ctx.fillStyle = ribGrad;
+  ctx.fill();
+
+  // Texto branco bold na fita
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 46px "Segoe UI", Inter, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('aem3d.com.br', 0, 2);
+
+  // Dois coraçõezinhos rosa no canto direito da fita
+  drawHeart(ctx, hw - 18, 16, 46, { fill: '#f472b6' });
+  drawHeart(ctx, hw + 10, -10, 30, { fill: '#ec4899' });
+  ctx.restore();
+
+  // 7) Mensagem carinhosa / diferenciais em roxo escuro
+  const msgY = ribCy + 114;
+  ctx.fillStyle = '#4c2c7a';
+  ctx.font = '600 32px "Segoe UI", Inter, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText('Produção própria em impressão 3D', W / 2, msgY);
+
+  const line2Text = 'feita com muito amor e dedicação';
+  ctx.fillText(line2Text, W / 2 - 20, msgY + 46);
+  const line2W = ctx.measureText(line2Text).width;
+  drawHeart(ctx, W / 2 - 20 + line2W / 2 + 26, msgY + 38, 34, { fill: '#7c3aed' });
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '600 25px Inter, sans-serif';
+  ctx.fillText('5% OFF no Pix  •  Envio seguro para todo o Brasil', W / 2, msgY + 94);
+
+  // 8) Linha de engajamento com coraçãozinho degradê (menta -> lilás)
+  const shareY = msgY + 160;
+  ctx.font = '600 30px "Segoe UI", Inter, sans-serif';
+  const part1 = 'Siga a gente e confira as ';
+  const part2 = 'novidades';
+  const part3 = '!';
+  const w1 = ctx.measureText(part1).width;
+  const w2 = ctx.measureText(part2).width;
+  const w3 = ctx.measureText(part3).width;
+  const heartGap = 54;
+  const totalShareW = heartGap + w1 + w2 + w3;
+  const startX = (W - totalShareW) / 2;
+
+  const heartGrad = ctx.createLinearGradient(startX, shareY - 26, startX + 36, shareY + 14);
+  heartGrad.addColorStop(0, '#5eead4');
+  heartGrad.addColorStop(0.5, '#60a5fa');
+  heartGrad.addColorStop(1, '#c084fc');
+  drawHeart(ctx, startX + 20, shareY - 4, 42, { stroke: heartGrad, lineWidth: 5 });
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#4c2c7a';
+  ctx.fillText(part1, startX + heartGap, shareY);
+  ctx.fillStyle = '#ec4899';
+  ctx.font = '800 30px "Segoe UI", Inter, sans-serif';
+  ctx.fillText(part2, startX + heartGap + w1, shareY);
+  ctx.fillStyle = '#4c2c7a';
+  ctx.font = '600 30px "Segoe UI", Inter, sans-serif';
+  ctx.fillText(part3, startX + heartGap + w1 + w2, shareY);
+
+  // 9) Ícone oficial do Instagram + @aem3d_ grande e centralizado
+  const igY = shareY + 72;
+  const igHandle = `@${igUsername || 'aem3d_'}`;
+  ctx.font = '800 54px "Segoe UI", Inter, sans-serif';
+  const handleW = ctx.measureText(igHandle).width;
+  const iconSize = 64;
+  const igGap = 20;
+  const igTotalW = iconSize + igGap + handleW;
+  const igStartX = (W - igTotalW) / 2;
+
+  drawInstagramIcon(ctx, igStartX, igY - iconSize / 2, iconSize);
+  ctx.fillStyle = '#4c2c7a';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(igHandle, igStartX + iconSize + igGap, igY + 2);
   ctx.textBaseline = 'alphabetic';
 
-  // 6) Card glass limpo com os 3 diferenciais da A&M 3D
-  const cardW = 820;
-  const cardH = 210;
-  const cardX = (W - cardW) / 2;
-  const cardY = btnY + btnH + 56;
+  // 10) Coraçãozinho rosa vazado no rodapé com risquinhos menta dos lados (igual ao cartão!)
+  const footHeartY = H - innerMargin - 48;
+  drawHeart(ctx, W / 2, footHeartY + 4, 52, { stroke: '#f472b6', lineWidth: 5.5 });
 
   ctx.save();
-  ctx.shadowColor = 'rgba(15, 23, 42, 0.07)';
-  ctx.shadowBlur = 28;
-  ctx.shadowOffsetY = 8;
-  drawRoundRect(ctx, cardX, cardY, cardW, cardH, 30);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(139, 92, 246, 0.18)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.restore();
-
-  const perks = [
-    '✨  Produção própria em Impressão 3D',
-    '📦  Envio seguro para todo o Brasil',
-    '💳  5% OFF no Pix  •  Mercado Pago',
-  ];
-  let py = cardY + 62;
-  ctx.font = '700 27px Inter, sans-serif';
-  ctx.fillStyle = '#1e293b';
-  perks.forEach((pk) => {
-    ctx.fillText(pk, W / 2, py);
-    py += 54;
-  });
-
-  // 7) Rodapé institucional + indicadores do carrossel nas cores da marca
-  ctx.fillStyle = '#475569';
-  ctx.font = '700 26px Inter, sans-serif';
-  ctx.fillText(`@${igUsername || 'aem3d_'}  •  Atendimento via WhatsApp`, W / 2, H - 88);
-
-  // Pontinhos do carrossel (versão clara com destaque lilás)
-  const dotGap = 20;
-  const dotStartX = W / 2 - dotGap;
-  for (let i = 0; i < 3; i++) {
+  ctx.strokeStyle = '#5eead4';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  [-1, 1].forEach((side) => {
     ctx.beginPath();
-    ctx.arc(dotStartX + i * dotGap, H - 44, i === 2 ? 7 : 5, 0, Math.PI * 2);
-    ctx.fillStyle = i === 2 ? '#8b5cf6' : 'rgba(100, 116, 139, 0.30)';
-    ctx.fill();
-  }
+    ctx.moveTo(W / 2 + side * 48, footHeartY - 8);
+    ctx.lineTo(W / 2 + side * 66, footHeartY - 14);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + side * 48, footHeartY + 10);
+    ctx.lineTo(W / 2 + side * 64, footHeartY + 14);
+    ctx.stroke();
+  });
+  ctx.restore();
 
   const blob = await canvasToBlob(canvas);
   return {
