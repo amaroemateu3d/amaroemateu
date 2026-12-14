@@ -68,6 +68,21 @@ Antes de continuar no escritório, abra o projeto **`am3d`** no Antigravity e pe
 
 ---
 
-## 5. Chave Gemini API (Opcional)
-- Mesmo **sem** chave Gemini, o Estúdio IA já gera legendas, hashtags, roteiros de Reels e artes PNG usando o gerador inteligente local.
-- Se quiser textos ainda mais criativos gerados pelo **Google Gemini 2.0 Flash**, crie uma chave gratuita em `aistudio.google.com/apikey` e cole no campo **Chave Gemini API** na aba de configurações.
+## 5. Status Atual da IA & Estúdio Visual (Atualizado em 14/12/2026)
+
+### ✅ Já está pronto, testado e publicado no ar
+- **Chave Gemini API (`AQ.Ab...`)**: já está **salva no Supabase** (`marketing_config`), validada ao vivo via cabeçalho `x-goog-api-key` com **`gemini-3.5-flash-lite` (HTTP 200 OK — 100% grátis)** para gerar legendas, hashtags e roteiros de Reels.
+- **Modo Divulgação Limpa (SEM preço) ativado por padrão**: foco em levar o cliente para `aem3d.com.br` (com checkbox opcional caso queira exibir preço + 5% OFF no Pix).
+- **Estúdio Visual Tela Cheia (sem quadradinho e sem cortar o produto)**:
+  - **⚡ Carrossel Rápido Grátis (3 Slides • 1080×1350 • 4:5 Full-Bleed)**: Slide 1 Capa + Slide 2 Destaque + Slide 3 **Logo oficial A&M 3D + `aem3d.com.br`** — com prévia, download dos 3 PNGs e upload 1-clique para o post/agendamento.
+  - **🎬 Vídeo Reels Animado Grátis (12s • 9:16 Full-Bleed)**: 3 cenas animadas com zoom suave + encerramento com **Logo A&M 3D + `aem3d.com.br`**, player na tela, download (`.mp4`/`.webm`) e upload para o post.
+  - **✨ Carrossel com IA (`gemini-3.1-flash-image` / `nano-banana-3`)**: já está 100% programado usando a foto real do produto para gerar cenários fotográficos reais nos Slides 1 e 2 + Logo oficial no Slide 3 (e o Reels anima essas próprias artes IA!).
+  - **Ajustes manuais recolhidos**: tela limpa; campos de edição manual de texto/tema ficam dentro de `✏️ Ajustar tema ou textos manualmente (opcional)`.
+
+### ⏭️ Próximos passos para fazer no PC do escritório
+1. **Testar o Carrossel Rápido Grátis (Tela Cheia 4:5)** e o **Vídeo Reels Animado** no painel **📣 Marketing & Insta IA** (ver se quer ajustar fontes, cores ou posição da logo).
+2. **(Opcional — se quiser liberar criação de cenários fotográficos reais por IA)**: ativar o **Faturamento (Billing)** na mesma chave `AQ.Ab...` em `https://aistudio.google.com/apikey` (definir alerta de orçamento baixo, ex.: R$ 20–30/mês; ~R$ 0,20/imagem). **Não precisa gerar nova chave nem alterar código** — o botão `✨ Gerar Carrossel com IA` libera automaticamente!
+3. **Ativar Google Merchant Center + Google Tag** (seção 2 acima) com o feed `https://aem3d.com.br/feed-produtos.xml`.
+4. **Ativar Meta Pixel + Catálogo da Meta** (seção 3 acima).
+5. **Conectar `@aem3d_`** (seção 4 acima) para publicar/agendar direto pelo sistema 24h.
+
