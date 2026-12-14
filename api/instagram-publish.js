@@ -148,6 +148,18 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
     });
     creationId = container.id;
     await waitContainerReady(creationId, token, 25000);
+  } else if (postType === 'story') {
+    const isVideo = /\.(mp4|mov|webm)(\?|$)/i.test(urls[0]);
+    const container = await graphFetch(`/${accountId}/media`, {
+      method: 'POST',
+      params: {
+        media_type: 'STORIES',
+        ...(isVideo ? { video_url: urls[0] } : { image_url: urls[0] }),
+        access_token: token,
+      },
+    });
+    creationId = container.id;
+    await waitContainerReady(creationId, token, isVideo ? 25000 : 12000);
   } else if (postType === 'carousel' && urls.length >= 2) {
     const childIds = [];
     for (const imgUrl of urls.slice(0, 10)) {
@@ -159,6 +171,7 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
           access_token: token,
         },
       });
+      await waitContainerReady(child.id, token, 12000);
       childIds.push(child.id);
     }
     const parent = await graphFetch(`/${accountId}/media`, {

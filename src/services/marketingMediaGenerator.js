@@ -1749,11 +1749,20 @@ export async function generateReelsVideo({
 }
 
 // ============================================================================
-// OTIMIZADOR JPEG 88% (REDUZ ~1.5 MB PNG -> ~180 KB JPEG SEM PERDA VISÍVEL)
+// OTIMIZADOR JPEG 88% + NORMALIZADOR DE PROPORÇÃO INSTAGRAM
+// - Converte .webp / .png -> JPEG puro (obrigatório na Graph API do Instagram!)
+// - Reduz ~1.5 MB PNG -> ~180 KB JPEG sem perda visível
+// - Garante proporção 100% aceita pelo Instagram (4:5 = 0.80 até 1.91:1)
 // ============================================================================
 export async function convertImageToOptimizedJpegBlob(
   source,
-  { maxWidth = 1080, maxHeight = 1920, quality = 0.88 } = {}
+  {
+    maxWidth = 1080,
+    maxHeight = 1920,
+    quality = 0.88,
+    exactSize = null, // ex: { width: 1080, height: 1350 } para todos os slides do carrossel terem exatamente 4:5
+    enforceInstagramFeedRatio = false,
+  } = {}
 ) {
   let objUrl = null;
   try {
@@ -1772,6 +1781,67 @@ export async function convertImageToOptimizedJpegBlob(
 
     const natW = img.naturalWidth || img.width || 1080;
     const natH = img.naturalHeight || img.height || 1350;
+
+    if (exactSize && exactSize.width > 0 && exactSize.height > 0) {
+      const outW = Math.round(exactSize.width);
+      const outH = Math.round(exactSize.height);
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+
+      // Center-cover suave (mantém a imagem em tela cheia sem distorcer)
+      const coverScale = Math.max(outW / natW, outH / natH);
+      const drawW = natW * coverScale;
+      const drawH = natH * coverScale;
+      const dx = (outW - drawW) / 2;
+      const dy = (outH - drawH) / 2;
+      ctx.drawImage(img, dx, dy, drawW, drawH);
+
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => (blob ? resolve(blob) : reject(new Error('Falha ao converter imagem para JPEG.'))),
+          'image/jpeg',
+          quality
+        );
+      });
+    }
+
+    const ratio = natW / natH;
+    // Instagram Feed/Carousel exige estritamente entre 0.80 (4:5) e 1.91 (1.91:1)
+    if (enforceInstagramFeedRatio && (ratio < 0.801 || ratio > 1.905)) {
+      const targetRatio = ratio < 0.801 ? 0.8 : 1.9;
+      const outW = 1080;
+      const outH = Math.round(outW / targetRatio);
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      // Fundo suavizado com a própria imagem desfocada + imagem inteira centralizada (zero corte!)
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.save();
+      ctx.filter = 'blur(26px) brightness(0.75)';
+      const bgScale = Math.max(outW / natW, outH / natH) * 1.08;
+      ctx.drawImage(img, (outW - natW * bgScale) / 2, (outH - natH * bgScale) / 2, natW * bgScale, natH * bgScale);
+      ctx.restore();
+
+      const fitScale = Math.min(outW / natW, outH / natH);
+      const fw = natW * fitScale;
+      const fh = natH * fitScale;
+      ctx.drawImage(img, (outW - fw) / 2, (outH - fh) / 2, fw, fh);
+
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => (blob ? resolve(blob) : reject(new Error('Falha ao converter imagem para JPEG.'))),
+          'image/jpeg',
+          quality
+        );
+      });
+    }
+
     const scale = Math.min(1, maxWidth / natW, maxHeight / natH);
     const outW = Math.max(1, Math.round(natW * scale));
     const outH = Math.max(1, Math.round(natH * scale));

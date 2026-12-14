@@ -619,14 +619,24 @@ export default function MarketingIa() {
 
       setCarouselSlides(rawSlides);
 
-      // Salvamento automático na nuvem (JPEG 88% ~180 KB) para nunca perder artes criadas por IA!
+      // Salvamento automático na nuvem (JPEG 88% ~180 KB em 1080x1350 exato 4:5) e preenchimento automático no Post!
       persistSlidesToGallery(rawSlides, {
         product: selectedProduct,
         source: 'ai_carousel',
         batchId,
       })
         .then((enriched) => {
-          if (enriched?.length) setCarouselSlides(enriched);
+          if (enriched?.length) {
+            setCarouselSlides(enriched);
+            const savedUrls = enriched.map((s) => s.savedPublicUrl).filter(Boolean);
+            if (savedUrls.length > 0) {
+              setPostType('carousel');
+              setDraft((prev) => ({
+                ...prev,
+                mediaUrlsText: savedUrls.join('\n'),
+              }));
+            }
+          }
         })
         .catch((e) => console.warn('[Galeria] Aviso ao salvar automaticamente:', e));
     } catch (err) {
@@ -700,7 +710,7 @@ export default function MarketingIa() {
         prev.map((sl) => (sl.index === slideIdx ? updatedSlide : sl))
       );
 
-      // Salva automaticamente a nova versão na Galeria!
+      // Salva automaticamente a nova versão na Galeria e atualiza a URL no Post!
       persistSlidesToGallery([updatedSlide], {
         product: selectedProduct,
         source: 'ai_carousel',
@@ -709,9 +719,14 @@ export default function MarketingIa() {
         .then((enriched) => {
           const saved = enriched?.[0];
           if (saved) {
-            setCarouselSlides((prev) =>
-              prev.map((sl) => (sl.index === slideIdx ? saved : sl))
-            );
+            setCarouselSlides((prev) => {
+              const next = prev.map((sl) => (sl.index === slideIdx ? saved : sl));
+              const savedUrls = next.map((s) => s.savedPublicUrl).filter(Boolean);
+              if (savedUrls.length > 0) {
+                setDraft((dPrev) => ({ ...dPrev, mediaUrlsText: savedUrls.join('\n') }));
+              }
+              return next;
+            });
           }
         })
         .catch((e) => console.warn('[Galeria] Aviso ao salvar slide refeito:', e));
@@ -744,8 +759,7 @@ export default function MarketingIa() {
         let uploadBlob = sl.blob;
         try {
           uploadBlob = await convertImageToOptimizedJpegBlob(sl.blob || sl.dataUrl, {
-            maxWidth: 1080,
-            maxHeight: 1350,
+            exactSize: { width: 1080, height: 1350 },
             quality: 0.88,
           });
         } catch (convErr) {
@@ -1100,9 +1114,78 @@ export default function MarketingIa() {
     }
   };
 
+  // Garante que TODA imagem enviada à Graph API do Instagram seja JPEG puro e com proporção válida (nunca .webp!)
+  const ensureInstagramReadyMediaUrls = async (rawUrls, targetType = 'feed') => {
+    const clean = (Array.isArray(rawUrls) ? rawUrls : []).map((u) => String(u || '').trim()).filter(Boolean);
+    if (clean.length === 0 || targetType === 'reels') return clean;
+
+    const isCarousel = targetType === 'carousel' && clean.length >= 2;
+    const isStory = targetType === 'story';
+    const readyUrls = [];
+
+    for (let i = 0; i < clean.length; i++) {
+      const url = clean[i];
+      if (/\.(mp4|mov|webm)(\?|$)/i.test(url)) {
+        readyUrls.push(url);
+        continue;
+      }
+
+      const isAlreadyGalleryJpg = url.includes('/marketing/galeria/') && /\.jpe?g(\?|$)/i.test(url);
+      const isAlreadyIgReadyJpg = url.includes('/marketing/ig_ready/') && /\.jpe?g(\?|$)/i.test(url);
+      const isWebpOrPng = /\.(webp|png|avif)(\?|$)/i.test(url);
+
+      if (isAlreadyIgReadyJpg || (isAlreadyGalleryJpg && !isStory && !isCarousel)) {
+        readyUrls.push(url);
+        continue;
+      }
+
+      try {
+        const needsProxy = !url.includes(window.location.host) && !url.startsWith('data:');
+        const fetchSrc = needsProxy
+          ? `/api/instagram-publish?img_proxy=${encodeURIComponent(url)}`
+          : url;
+
+        const resp = await fetch(fetchSrc);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const origBlob = await resp.blob();
+
+        const jpegBlob = await convertImageToOptimizedJpegBlob(origBlob, {
+          exactSize: isCarousel
+            ? { width: 1080, height: 1350 }
+            : isStory
+            ? { width: 1080, height: 1920 }
+            : null,
+          enforceInstagramFeedRatio: !isCarousel && !isStory,
+          maxWidth: 1080,
+          maxHeight: isStory ? 1920 : 1350,
+          quality: 0.89,
+        });
+
+        const path = `marketing/ig_ready/${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}.jpg`;
+        const { error: upErr } = await supabase.storage
+          .from('produtos')
+          .upload(path, jpegBlob, { contentType: 'image/jpeg', upsert: true });
+        if (upErr) throw upErr;
+
+        const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+        readyUrls.push(pubData?.publicUrl || url);
+      } catch (convErr) {
+        console.warn('[IG Sanitizer] Falha ao converter imagem, tentando original:', convErr);
+        if (isWebpOrPng) {
+          throw new Error(
+            'Uma das imagens está em formato .webp (que o Instagram não aceita) e não pôde ser convertida automaticamente. Gere o Carrossel ou escolha uma foto .jpg.'
+          );
+        }
+        readyUrls.push(url);
+      }
+    }
+
+    return readyUrls;
+  };
+
   const handleSavePost = async (targetStatus = 'draft') => {
     if (!draft.caption.trim()) return alert('Gere ou escreva uma legenda antes de salvar.');
-    const mediaUrls = draft.mediaUrlsText
+    const rawMediaUrls = draft.mediaUrlsText
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -1110,12 +1193,17 @@ export default function MarketingIa() {
     if (targetStatus === 'scheduled' && !draft.scheduledAt) {
       return alert('Escolha a data e hora para agendar o post.');
     }
-    if (targetStatus === 'scheduled' && mediaUrls.length === 0) {
+    if (targetStatus === 'scheduled' && rawMediaUrls.length === 0) {
       return alert('Para agendar publicação automática no Instagram, informe pelo menos 1 URL de imagem (ou vídeo para Reels).');
     }
 
     setSavingPost(true);
     try {
+      const mediaUrls =
+        targetStatus === 'scheduled'
+          ? await ensureInstagramReadyMediaUrls(rawMediaUrls, postType)
+          : rawMediaUrls;
+
       const payload = {
         empresa_id: empresaId,
         ft_id: selectedProduct?.ft_id || null,
@@ -1171,6 +1259,12 @@ export default function MarketingIa() {
 
     setPublishingNow(true);
     try {
+      const targetPostType = postObj.post_type || postType;
+      const rawUrls = Array.isArray(postObj.media_urls)
+        ? postObj.media_urls
+        : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean);
+      const readyMediaUrls = await ensureInstagramReadyMediaUrls(rawUrls, targetPostType);
+
       const resp = await fetch('/api/instagram-publish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1179,12 +1273,10 @@ export default function MarketingIa() {
           postId: postObj.id || null,
           igAccountId: mktConfig.igAccountId,
           igAccessToken: mktConfig.igAccessToken,
-          postType: postObj.post_type || postType,
+          postType: targetPostType,
           caption: postObj.caption,
           hashtags: postObj.hashtags,
-          mediaUrls: Array.isArray(postObj.media_urls)
-            ? postObj.media_urls
-            : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean),
+          mediaUrls: readyMediaUrls,
         }),
       });
       const data = await resp.json();
