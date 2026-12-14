@@ -95,6 +95,10 @@ export default function MarketingIa() {
   // Motor Criativo Gratuito (Carrossel 3 Slides + Arte Story/Feed + Vídeo Reels Animado)
   const [creativeTheme, setCreativeTheme] = useState('dark_premium');
   const [creativeBadge, setCreativeBadge] = useState('✨ IMPRESSÃO 3D EXCLUSIVA');
+  const [showPriceInMedia, setShowPriceInMedia] = useState(false); // padrão: divulgação limpa levando ao site (sem preço!)
+  const [scene1Sub, setScene1Sub] = useState('Design exclusivo em impressão 3D • A&M 3D');
+  const [scene2Text, setScene2Text] = useState('Peça produzida camada por camada com acabamento fino para destacar o seu ambiente.');
+  const [scene3Text, setScene3Text] = useState('Conheça esse e outros modelos no nosso site!');
   const [generatingCarousel, setGeneratingCarousel] = useState(false);
   const [carouselSlides, setCarouselSlides] = useState([]); // [{ index, label, filename, dataUrl, blob }]
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -284,6 +288,7 @@ export default function MarketingIa() {
           product: selectedProduct,
           postType,
           tone,
+          includePrice: showPriceInMedia,
           geminiApiKey: mktConfig.geminiApiKey || '',
           customInstructions,
         }),
@@ -302,6 +307,9 @@ export default function MarketingIa() {
         story_cta: data.story_cta || prev.story_cta,
         mediaUrlsText: prev.mediaUrlsText || (selectedProduct.fotos || []).slice(0, 5).join('\n'),
       }));
+      if (data.scene1_sub) setScene1Sub(data.scene1_sub);
+      if (data.scene2_text) setScene2Text(data.scene2_text);
+      if (data.scene3_text) setScene3Text(data.scene3_text);
       if (data.aiWarning) {
         console.warn('[MarketingIa]', data.aiWarning);
       }
@@ -351,6 +359,8 @@ export default function MarketingIa() {
       const art = await generateSingleArt({
         product: selectedProduct,
         headline: draft.story_headline || selectedProduct.titulo,
+        scene2Text,
+        showPrice: showPriceInMedia,
         format,
         photos: getStudioPhotos(),
         logoUrl: '/logo.png',
@@ -363,7 +373,7 @@ export default function MarketingIa() {
     }
   };
 
-  // Gerador de Carrossel (3 imagens 1080x1080: Capa + Detalhes/Oferta + Logo/Site)
+  // Gerador de Carrossel (3 imagens 1080x1080: Capa + Detalhes/Texto + Logo/Site)
   const handleGenerateCarousel = async () => {
     if (!selectedProduct) return alert('Selecione um produto para gerar o carrossel.');
     setGeneratingCarousel(true);
@@ -371,6 +381,10 @@ export default function MarketingIa() {
       const slides = await generateCarouselSlides({
         product: selectedProduct,
         headline: draft.story_headline || selectedProduct.titulo,
+        scene1Sub,
+        scene2Text,
+        scene3Text,
+        showPrice: showPriceInMedia,
         badgeTop: creativeBadge,
         photos: getStudioPhotos(),
         logoUrl: '/logo.png',
@@ -436,6 +450,11 @@ export default function MarketingIa() {
       const res = await generateReelsVideo({
         product: selectedProduct,
         headline: draft.story_headline || selectedProduct.titulo,
+        scene1Sub,
+        scene2Text,
+        scene3Text,
+        showPrice: showPriceInMedia,
+        badgeTop: creativeBadge,
         photos: getStudioPhotos(),
         logoUrl: '/logo.png',
         themeKey: creativeTheme,
@@ -1063,13 +1082,84 @@ export default function MarketingIa() {
                       </div>
                     </div>
 
-                    <input
-                      type="text"
-                      placeholder="Título curto na arte/vídeo..."
-                      value={draft.story_headline}
-                      onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
-                      style={{ ...inputStyle, padding: '0.45rem 0.65rem', fontSize: '0.8rem' }}
-                    />
+                    {/* Modo: Divulgação Limpa (sem preço) vs Oferta com Preço */}
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontSize: '0.76rem',
+                        fontWeight: 700,
+                        padding: '7px 10px',
+                        borderRadius: '8px',
+                        background: showPriceInMedia ? 'rgba(16,185,129,0.12)' : 'rgba(124,58,237,0.10)',
+                        color: showPriceInMedia ? '#059669' : '#7c3aed',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={showPriceInMedia}
+                        onChange={(e) => setShowPriceInMedia(e.target.checked)}
+                      />
+                      {showPriceInMedia
+                        ? '💰 Exibir preço + 5% OFF no Pix nas artes/vídeo'
+                        : '✨ Modo Divulgação (SEM preço — leva o cliente ao site)'}
+                    </label>
+
+                    <div>
+                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                        Cena 1 / Capa — Título principal
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Olha esse detalhe em impressão 3D!"
+                        value={draft.story_headline}
+                        onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
+                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
+                      />
+                    </div>
+
+                    <div>
+                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                        Cena 1 — Subtítulo curto
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Produção própria com acabamento fino"
+                        value={scene1Sub}
+                        onChange={(e) => setScene1Sub(e.target.value)}
+                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
+                      />
+                    </div>
+
+                    {!showPriceInMedia && (
+                      <div>
+                        <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                          Cena 2 / Slide 2 — Escreva o texto que deseja no vídeo/carrossel
+                        </label>
+                        <textarea
+                          rows={2}
+                          placeholder="Escreva a frase de divulgação que vai aparecer na Cena 2 do vídeo e no Slide 2 do carrossel..."
+                          value={scene2Text}
+                          onChange={(e) => setScene2Text(e.target.value)}
+                          style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem', fontFamily: 'inherit', resize: 'vertical' }}
+                        />
+                      </div>
+                    )}
+
+                    <div>
+                      <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                        Cena 3 / Slide 3 — Chamada final (antes da logo e site aem3d.com.br)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Conheça esse e outros modelos no nosso site!"
+                        value={scene3Text}
+                        onChange={(e) => setScene3Text(e.target.value)}
+                        style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.79rem' }}
+                      />
+                    </div>
 
                     {/* Botão Carrossel 3 Slides */}
                     <button

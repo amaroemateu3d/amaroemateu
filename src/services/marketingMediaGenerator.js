@@ -179,6 +179,10 @@ function canvasToBlob(canvas, type = 'image/png', quality = 0.95) {
 export async function generateCarouselSlides({
   product,
   headline,
+  scene1Sub = '',
+  scene2Text = '',
+  scene3Text = '',
+  showPrice = false,
   badgeTop = '✨ IMPRESSÃO 3D EXCLUSIVA',
   photos = [],
   logoUrl = '/logo.png',
@@ -203,6 +207,11 @@ export async function generateCarouselSlides({
   const variacoes = Array.isArray(product?.variacoes)
     ? product.variacoes.map((v) => v.nome).filter(Boolean)
     : [];
+  const customScene2 = (
+    scene2Text ||
+    'Produção própria em impressão 3D com acabamento fino e design exclusivo para destacar o seu espaço.'
+  ).trim();
+  const customScene3 = (scene3Text || 'Conheça esse e outros modelos no nosso site!').trim();
 
   const slides = [];
 
@@ -268,16 +277,15 @@ export async function generateCarouselSlides({
       ty += 56;
     });
 
-    // Subtítulo + Preço rápido
+    // Subtítulo (com preço só se showPrice=true; caso contrário, divulgação limpa)
     ctx.fillStyle = theme.textSub;
     ctx.font = '600 28px Inter, sans-serif';
-    ctx.fillText(
-      preco > 0
+    const subLine1 =
+      scene1Sub.trim() ||
+      (showPrice && preco > 0
         ? `A partir de ${fmtBRL(pixPrice)} no Pix (5% OFF) • Pronta entrega`
-        : 'Produção própria em impressão 3D • Envio para todo o Brasil',
-      W / 2,
-      ty + 18
-    );
+        : 'Design exclusivo em impressão 3D • Conheça no nosso site');
+    ctx.fillText(subLine1, W / 2, ty + 18);
 
     // Rodapé: indicadores + arraste
     drawDotsIndicator(ctx, W, H - 56, 0, 3, theme);
@@ -312,7 +320,7 @@ export async function generateCarouselSlides({
     ctx.fillStyle = theme.textMain;
     ctx.font = '900 40px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('DETALHES & CONDIÇÃO ESPECIAL', W / 2, 86);
+    ctx.fillText(showPrice ? 'DETALHES & CONDIÇÃO ESPECIAL' : 'FEITO NOS MÍNIMOS DETALHES', W / 2, 86);
 
     // Grade de 2 fotos (ou foto 2 ampliada se só houver 1)
     if (photoList.length >= 2 && img2) {
@@ -368,19 +376,19 @@ export async function generateCarouselSlides({
       infoY += 46;
     }
 
-    // Card de Preço & Pix
-    const offerW = 860;
-    const offerH = 210;
+    // Card central do Slide 2: com Preço (se showPrice=true) OU Texto Personalizado de Divulgação (se showPrice=false)
+    const offerW = 880;
+    const offerH = 215;
     const offerX = (W - offerW) / 2;
-    const offerY = infoY + 12;
+    const offerY = infoY + 10;
 
-    drawRoundRect(ctx, offerX, offerY, offerW, offerH, 30);
-    ctx.fillStyle = theme.pixBg;
-    ctx.fill();
+    if (showPrice && preco > 0) {
+      drawRoundRect(ctx, offerX, offerY, offerW, offerH, 30);
+      ctx.fillStyle = theme.pixBg;
+      ctx.fill();
 
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    if (preco > 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
       ctx.font = '700 26px Inter, sans-serif';
       ctx.fillText('OFERTA DIRETO NO NOSSO SITE (5% OFF NO PIX)', W / 2, offerY + 52);
 
@@ -391,17 +399,30 @@ export async function generateCarouselSlides({
       ctx.fillStyle = '#ecfdf5';
       ctx.fillText(`ou ${fmtBRL(preco)} no cartão via Mercado Pago • Envio p/ todo o Brasil`, W / 2, offerY + 180);
     } else {
-      ctx.font = '900 44px Inter, sans-serif';
-      ctx.fillText('5% OFF NO PIX NO SITE!', W / 2, offerY + 95);
-      ctx.font = '600 28px Inter, sans-serif';
-      ctx.fillText('Consulte valores e prazos em aem3d.com.br', W / 2, offerY + 150);
+      drawRoundRect(ctx, offerX, offerY, offerW, offerH, 30);
+      ctx.fillStyle = theme.pillBg;
+      ctx.fill();
+      ctx.strokeStyle = theme.pillBorder;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = theme.textMain;
+      ctx.font = '700 32px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      const s2Lines = wrapTextLines(ctx, customScene2, offerW - 84, 3);
+      const lineH = 46;
+      let sy = offerY + (offerH - (s2Lines.length - 1) * lineH) / 2 + 10;
+      s2Lines.forEach((ln) => {
+        ctx.fillText(ln, W / 2, sy);
+        sy += lineH;
+      });
     }
 
     drawDotsIndicator(ctx, W, H - 56, 1, 3, theme);
     ctx.fillStyle = theme.textSub;
     ctx.font = '700 24px Inter, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('Onde comprar 👉', W - 54, H - 48);
+    ctx.fillText(showPrice ? 'Onde comprar 👉' : 'Acesse o site 👉', W - 54, H - 48);
 
     const blob = await canvasToBlob(canvas);
     slides.push({
@@ -445,15 +466,20 @@ export async function generateCarouselSlides({
       ctx.fillText('A&M 3D', W / 2, logoCardY + 155);
     }
 
-    // Chamada principal
+    // Chamada principal personalizável (Cena 3)
     ctx.fillStyle = theme.textMain;
-    ctx.font = '900 50px Inter, sans-serif';
+    ctx.font = '900 46px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Garanta o seu agora!', W / 2, 470);
+    const c3Lines = wrapTextLines(ctx, customScene3, W - 120, 2);
+    let c3y = c3Lines.length > 1 ? 448 : 470;
+    c3Lines.forEach((ln) => {
+      ctx.fillText(ln, W / 2, c3y);
+      c3y += 52;
+    });
 
     ctx.fillStyle = theme.textSub;
-    ctx.font = '600 30px Inter, sans-serif';
-    ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 526);
+    ctx.font = '600 28px Inter, sans-serif';
+    ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 548);
 
     // Botão visual chamativo do site
     const btnW = 700;
@@ -514,6 +540,8 @@ export async function generateCarouselSlides({
 export async function generateSingleArt({
   product,
   headline,
+  scene2Text = '',
+  showPrice = false,
   format = 'story',
   photos = [],
   logoUrl = '/logo.png',
@@ -579,15 +607,15 @@ export async function generateSingleArt({
     textY += isStory ? 66 : 50;
   });
 
-  // Preço
+  // Bloco inferior: com Preço (se showPrice=true) ou Divulgação p/ o site (se showPrice=false)
   const preco = Number(product?.preco || 0);
-  if (preco > 0) {
-    const pixVal = preco * 0.95;
-    const pillW = isStory ? 780 : 680;
-    const pillH = isStory ? 132 : 102;
-    const pillX = (W - pillW) / 2;
-    const pillY = textY + (isStory ? 34 : 14);
+  const pillW = isStory ? 820 : 740;
+  const pillH = isStory ? 142 : 108;
+  const pillX = (W - pillW) / 2;
+  const pillY = textY + (isStory ? 30 : 12);
 
+  if (showPrice && preco > 0) {
+    const pixVal = preco * 0.95;
     drawRoundRect(ctx, pillX, pillY, pillW, pillH, 30);
     ctx.fillStyle = theme.pixBg;
     ctx.fill();
@@ -598,7 +626,25 @@ export async function generateSingleArt({
 
     ctx.fillStyle = '#ecfdf5';
     ctx.font = `600 ${isStory ? 28 : 24}px Inter, sans-serif`;
-    ctx.fillText(`ou ${fmtBRL(preco)} no cartão  •  Pronta entrega`, W / 2, pillY + (isStory ? 106 : 84));
+    ctx.fillText(`ou ${fmtBRL(preco)} no cartão  •  Pronta entrega`, W / 2, pillY + (isStory ? 108 : 86));
+  } else {
+    drawRoundRect(ctx, pillX, pillY, pillW, pillH, 30);
+    ctx.fillStyle = theme.pillBg;
+    ctx.fill();
+    ctx.strokeStyle = theme.pillBorder;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const customLine = (scene2Text || 'Conheça esse e outros modelos exclusivos no nosso site!').trim();
+    ctx.fillStyle = theme.textMain;
+    ctx.font = `700 ${isStory ? 34 : 28}px Inter, sans-serif`;
+    const sLines = wrapTextLines(ctx, customLine, pillW - 60, 2);
+    const lh = isStory ? 44 : 36;
+    let sy = pillY + (pillH - (sLines.length - 1) * lh) / 2 + 10;
+    sLines.forEach((ln) => {
+      ctx.fillText(ln, W / 2, sy);
+      sy += lh;
+    });
   }
 
   // Rodapé
@@ -626,6 +672,11 @@ export async function generateSingleArt({
 export async function generateReelsVideo({
   product,
   headline,
+  scene1Sub = '',
+  scene2Text = '',
+  scene3Text = '',
+  showPrice = false,
+  badgeTop = '✨ IMPRESSÃO 3D  •  A&M 3D',
   photos = [],
   logoUrl = '/logo.png',
   themeKey = 'dark_premium',
@@ -650,6 +701,12 @@ export async function generateReelsVideo({
   ]);
 
   const title = (headline || product?.titulo || 'Peça Exclusiva 3D').trim();
+  const sub1 = (scene1Sub || 'Produção própria com acabamento premium 🖨️').trim();
+  const customScene2 = (
+    scene2Text ||
+    'Design exclusivo feito em impressão 3D para dar um toque especial no seu ambiente.'
+  ).trim();
+  const customScene3 = (scene3Text || 'Conheça esse e outros modelos no site!').trim();
   const preco = Number(product?.preco || 0);
   const pixPrice = preco * 0.95;
   const variacoes = Array.isArray(product?.variacoes)
@@ -705,13 +762,15 @@ export async function generateReelsVideo({
       ctx.globalAlpha = Math.max(0, Math.min(1, enter * fadeOut));
 
       // Badge topo
-      drawRoundRect(ctx, (W - 430) / 2, 74, 430, 46, 23);
+      ctx.font = '800 20px Inter, sans-serif';
+      const badgeLabel = (badgeTop || '✨ IMPRESSÃO 3D  •  A&M 3D').trim();
+      const bW = Math.min(W - 80, Math.max(360, ctx.measureText(badgeLabel).width + 52));
+      drawRoundRect(ctx, (W - bW) / 2, 74, bW, 46, 23);
       ctx.fillStyle = theme.pillBg;
       ctx.fill();
       ctx.fillStyle = theme.textMain;
-      ctx.font = '800 20px Inter, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('✨ IMPRESSÃO 3D  •  A&M 3D', W / 2, 104);
+      ctx.fillText(badgeLabel, W / 2, 104);
 
       // Foto 1 com zoom suave (1.0 -> 1.14)
       const boxS = 560;
@@ -741,10 +800,13 @@ export async function generateReelsVideo({
 
       ctx.fillStyle = theme.textSub;
       ctx.font = '700 23px Inter, sans-serif';
-      ctx.fillText('Produção própria com acabamento premium 🖨️', W / 2, ty + 24);
+      const s1Lines = wrapTextLines(ctx, sub1, W - 90, 2);
+      s1Lines.forEach((ln, idx) => {
+        ctx.fillText(ln, W / 2, ty + 24 + idx * 32);
+      });
       ctx.restore();
     } else if (elapsedMs < 8000) {
-      // ── CENA 2 (4–8s): DETALHE + CORES + OFERTA PIX 5% OFF ──────────────
+      // ── CENA 2 (4–8s): DETALHE + TEXTO LIVRE DE DIVULGAÇÃO (OU PREÇO OPCIONAL) ──
       const p = (elapsedMs - 4000) / 4000;
       const enter = easeOutCubic(Math.min(1, p * 3));
       const fadeOut = p > 0.88 ? 1 - (p - 0.88) / 0.12 : 1;
@@ -772,44 +834,56 @@ export async function generateReelsVideo({
       ctx.fillText(
         variacoes.length > 0
           ? `🎨 Cores: ${variacoes.slice(0, 4).join(' • ')}`
-          : '📦 Estoque pronto • Envio rápido para todo o Brasil',
+          : '✨ Peça exclusiva A&M 3D • Envio para todo o Brasil',
         W / 2,
-        705
+        702
       );
 
-      // Card Oferta Pix com leve pulso
-      const pulse = 1 + Math.sin(p * Math.PI * 4) * 0.015;
-      const pillW = 600 * pulse;
-      const pillH = 175 * pulse;
+      // Card central: com preço (se showPrice=true) OU com a mensagem personalizada do usuário
+      const pulse = 1 + Math.sin(p * Math.PI * 3) * 0.012;
+      const pillW = 620 * pulse;
+      const pillH = 210 * pulse;
       const pillX = (W - pillW) / 2;
-      const pillY = 750 + (1 - enter) * 35;
+      const pillY = 740 + (1 - enter) * 35;
 
-      drawRoundRect(ctx, pillX, pillY, pillW, pillH, 26);
-      ctx.fillStyle = theme.pixBg;
-      ctx.fill();
+      if (showPrice && preco > 0) {
+        drawRoundRect(ctx, pillX, pillY, pillW, pillH, 26);
+        ctx.fillStyle = theme.pixBg;
+        ctx.fill();
 
-      ctx.fillStyle = '#ffffff';
-      if (preco > 0) {
+        ctx.fillStyle = '#ffffff';
         ctx.font = '700 20px Inter, sans-serif';
-        ctx.fillText('CONDIÇÃO ESPECIAL NO SITE (5% OFF NO PIX)', W / 2, pillY + 42);
-        ctx.font = '900 54px Inter, sans-serif';
-        ctx.fillText(fmtBRL(pixPrice), W / 2, pillY + 108);
+        ctx.fillText('CONDIÇÃO ESPECIAL NO SITE (5% OFF NO PIX)', W / 2, pillY + 46);
+        ctx.font = '900 56px Inter, sans-serif';
+        ctx.fillText(fmtBRL(pixPrice), W / 2, pillY + 120);
         ctx.font = '600 21px Inter, sans-serif';
         ctx.fillStyle = '#ecfdf5';
-        ctx.fillText(`ou ${fmtBRL(preco)} no cartão via Mercado Pago`, W / 2, pillY + 148);
+        ctx.fillText(`ou ${fmtBRL(preco)} no cartão via Mercado Pago`, W / 2, pillY + 166);
       } else {
-        ctx.font = '900 36px Inter, sans-serif';
-        ctx.fillText('5% OFF NO PIX!', W / 2, pillY + 84);
-        ctx.font = '600 22px Inter, sans-serif';
-        ctx.fillText('Confira em aem3d.com.br', W / 2, pillY + 132);
+        drawRoundRect(ctx, pillX, pillY, pillW, pillH, 26);
+        ctx.fillStyle = theme.pillBg;
+        ctx.fill();
+        ctx.strokeStyle = theme.pillBorder;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = theme.textMain;
+        ctx.font = '700 27px Inter, sans-serif';
+        const s2Lines = wrapTextLines(ctx, customScene2, pillW - 60, 4);
+        const lh = 38;
+        let sy = pillY + (pillH - (s2Lines.length - 1) * lh) / 2 + 10;
+        s2Lines.forEach((ln) => {
+          ctx.fillText(ln, W / 2, sy);
+          sy += lh;
+        });
       }
 
       ctx.fillStyle = theme.textMain;
       ctx.font = '700 22px Inter, sans-serif';
-      ctx.fillText('🔒 Compra segura • 🚚 Envio para todo o Brasil', W / 2, 1020);
+      ctx.fillText('🌐 Confira detalhes e fotos em aem3d.com.br', W / 2, 1025);
       ctx.restore();
     } else {
-      // ── CENA 3 (8–12s): LOGO OFICIAL + SITE aem3d.com.br ────────────────
+      // ── CENA 3 (8–12s): LOGO OFICIAL + CHAMADA PERSONALIZADA + SITE aem3d.com.br ──
       const p = (elapsedMs - 8000) / 4000;
       const enter = easeOutCubic(Math.min(1, p * 2.8));
       ctx.save();
@@ -819,7 +893,7 @@ export async function generateReelsVideo({
       const cardW = 360 * scaleLogo;
       const cardH = 210 * scaleLogo;
       const cardX = (W - cardW) / 2;
-      const cardY = 230 + (210 - cardH) / 2;
+      const cardY = 215 + (210 - cardH) / 2;
 
       drawRoundRect(ctx, cardX, cardY, cardW, cardH, 30);
       ctx.fillStyle = '#ffffff';
@@ -834,19 +908,24 @@ export async function generateReelsVideo({
       }
 
       ctx.fillStyle = theme.textMain;
-      ctx.font = '900 42px Inter, sans-serif';
+      ctx.font = '900 38px Inter, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Garanta o seu hoje!', W / 2, 540);
+      const c3Lines = wrapTextLines(ctx, customScene3, W - 90, 2);
+      let c3y = c3Lines.length > 1 ? 505 : 535;
+      c3Lines.forEach((ln) => {
+        ctx.fillText(ln, W / 2, c3y);
+        c3y += 46;
+      });
 
       ctx.fillStyle = theme.textSub;
       ctx.font = '600 24px Inter, sans-serif';
-      ctx.fillText('Acesse nosso site oficial no link da bio:', W / 2, 594);
+      ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 608);
 
       // Botão chamativo site
       const btnW = 540;
       const btnH = 92;
       const btnX = (W - btnW) / 2;
-      const btnY = 640;
+      const btnY = 648;
       const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
       btnGrad.addColorStop(0, '#7c3aed');
       btnGrad.addColorStop(1, '#ec4899');

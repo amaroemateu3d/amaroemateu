@@ -8,7 +8,7 @@
 
 const GRAPH_BASE = 'https://graph.facebook.com/v21.0';
 
-function buildSmartFallbackCopy({ product = {}, postType = 'feed', tone = 'venda_direta' }) {
+function buildSmartFallbackCopy({ product = {}, postType = 'feed', tone = 'venda_direta', includePrice = false }) {
   const nome = product.titulo || product.nome || product.ft_id || 'Peça Exclusiva em Impressão 3D';
   const preco = Number(product.preco || 0);
   const precoPix = preco > 0 ? (preco * 0.95).toFixed(2).replace('.', ',') : null;
@@ -19,13 +19,13 @@ function buildSmartFallbackCopy({ product = {}, postType = 'feed', tone = 'venda
     : '';
 
   const hooks = {
-    venda_direta: `✨ Acabou de sair da impressora e já está disponível pronta-entrega: ${nome}!`,
+    venda_direta: `✨ Acabou de sair da impressora e já está disponível no nosso site: ${nome}!`,
     presente_emocional: `🎁 Procurando um presente criativo e diferente de tudo que tem nas lojas? Conheça ${nome}!`,
     bastidores_3d: `🖨️ Você já viu como nasce uma peça em impressão 3D de alta precisão? Olha o acabamento de ${nome}!`,
   };
 
   const hook = hooks[tone] || hooks.venda_direta;
-  const precoBloco = precoFmt
+  const precoBloco = includePrice && precoFmt
     ? `\n💰 R$ ${precoFmt} (ou R$ ${precoPix} com 5% OFF no Pix!)`
     : '';
   const varBloco = vars ? `\n🎨 Cores/variações disponíveis: ${vars}` : '';
@@ -35,7 +35,7 @@ function buildSmartFallbackCopy({ product = {}, postType = 'feed', tone = 'venda
 Produzida camada por camada com acabamento impecável aqui na A&M 3D.${varBloco}${precoBloco}
 📦 Estoque pronto e envio para todo o Brasil!
 
-👉 Garanta o seu direto no site (link na bio) ou chame no WhatsApp:
+👉 Veja mais fotos, detalhes e todos os modelos disponíveis no nosso site (link na bio):
 🔗 ${link}`;
 
   const hashtags = '#impressao3d #aem3d #decoracao3d #presentecriativo #arte3d #impressora3d #presentespersonalizados #decoracaomoderna #lojaonline';
@@ -52,19 +52,28 @@ Produzida camada por camada com acabamento impecável aqui na A&M 3D.${varBloco}
 
 [10–18s • USO REAL / BENEFÍCIO]
 • Cena: Mostrar ${nome} no ambiente real (mesa, estante, chaveiro ou presente embalado)${vars ? ` alternando entre as cores (${vars})` : ''}.
-• Texto na tela: "${precoFmt ? `A partir de R$ ${precoPix} no Pix 🔥` : 'Pronta entrega para todo o Brasil 📦'}"
+• Texto na tela: "${includePrice && precoFmt ? `A partir de R$ ${precoPix} no Pix 🔥` : 'Design exclusivo para transformar seu ambiente ✨'}"
 
 [18–23s • CHAMADA PARA AÇÃO]
-• Cena: Sorriso/entrega ou destaque final da peça.
-• Texto na tela: "Link na bio 👉 aem3d.com.br ou comente EU QUERO!"`;
+• Cena: Destaque final da peça + logo A&M 3D.
+• Texto na tela: "Conheça mais no nosso site 👉 aem3d.com.br (link na bio!)"`;
+
+  const scene2ByTone = {
+    venda_direta: 'Design exclusivo em impressão 3D com acabamento fino e pronta entrega para todo o Brasil.',
+    presente_emocional: 'Um presente criativo, diferente e cheio de personalidade que surpreende quem recebe.',
+    bastidores_3d: 'Cada peça é impressa camada por camada com precisão e carinho aqui na A&M 3D.',
+  };
 
   return {
     title: `${postType.toUpperCase()} — ${nome}`,
     caption,
     hashtags,
     reels_script,
-    story_headline: nome,
-    story_cta: precoPix ? `R$ ${precoPix} no Pix (5% OFF) • Link aqui 👇` : 'Pronta entrega em aem3d.com.br 👇',
+    story_headline: nome.slice(0, 44),
+    scene1_sub: 'Design exclusivo em impressão 3D • A&M 3D',
+    scene2_text: scene2ByTone[tone] || scene2ByTone.venda_direta,
+    scene3_text: 'Conheça esse e outros modelos no nosso site!',
+    story_cta: includePrice && precoPix ? `R$ ${precoPix} no Pix (5% OFF) • Link aqui 👇` : 'Conheça no site aem3d.com.br 👇',
     source: 'template_inteligente',
   };
 }
@@ -262,13 +271,13 @@ export default async function handler(req, res) {
     }
 
     if (action === 'generate_ai') {
-      const { product = {}, postType = 'feed', tone = 'venda_direta', geminiApiKey = '', customInstructions = '' } = body;
+      const { product = {}, postType = 'feed', tone = 'venda_direta', includePrice = false, geminiApiKey = '', customInstructions = '' } = body;
       const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
 
       if (!apiKey) {
         return res.status(200).json({
           ok: true,
-          ...buildSmartFallbackCopy({ product, postType, tone }),
+          ...buildSmartFallbackCopy({ product, postType, tone, includePrice }),
         });
       }
 
@@ -278,11 +287,10 @@ export default async function handler(req, res) {
       const link = product.url || `https://aem3d.com.br/?produto=${encodeURIComponent(product.ft_id || '')}`;
       const vars = Array.isArray(product.variacoes) ? product.variacoes.map((v) => v.nome).join(', ') : '';
 
-      const prompt = `Você é especialista em marketing para e-commerce de impressão 3D no Brasil (loja A&M 3D, @aem3d_, site aem3d.com.br, 5% OFF no Pix, envio para todo o Brasil).
+      const prompt = `Você é especialista em marketing para e-commerce de impressão 3D no Brasil (loja A&M 3D, @aem3d_, site aem3d.com.br, envio para todo o Brasil).
 Crie um kit de postagem para Instagram em português do Brasil para o produto:
 - Produto: ${nome} (${product.ft_id || ''})
-- Preço: ${preco > 0 ? `R$ ${preco.toFixed(2)} (Pix: R$ ${precoPix})` : 'Sob consulta'}
-- Estoque disponível: ${product.estoque || 'Pronta entrega'}
+- Mostrar preço no post/vídeo?: ${includePrice ? `SIM (R$ ${preco.toFixed(2)} ou Pix R$ ${precoPix})` : 'NÃO! Foco 100% em divulgação, desejo e curiosidade levando o cliente a visitar o site aem3d.com.br — NÃO cite valores em R$.'}
 - Variações/Cores: ${vars || 'Padrão'}
 - Link direto: ${link}
 - Formato desejado: ${postType}
@@ -292,11 +300,14 @@ ${customInstructions ? `- Instruções extras do lojista: ${customInstructions}`
 Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
 {
   "title": "título curto interno do post",
-  "caption": "legenda persuasiva com emojis na medida certa, gancho forte nas 2 primeiras linhas e CTA claro para o link na bio/site aem3d.com.br",
+  "caption": "legenda envolvente com emojis na medida certa, gancho forte e CTA levando para o site aem3d.com.br",
   "hashtags": "8 a 12 hashtags relevantes separadas por espaço",
-  "reels_script": "roteiro passo a passo de 20 segundos (0-3s gancho, 3-10s bastidores impressão 3D, 10-18s peça em uso, 18-22s CTA)",
-  "story_headline": "frase curta de impacto (máx 45 caracteres) para arte do Story",
-  "story_cta": "chamada curta de preço/oferta para colocar na arte do Story"
+  "reels_script": "roteiro passo a passo de 20 segundos (0-3s gancho, 3-10s bastidores 3D, 10-18s peça em uso, 18-22s CTA pro site)",
+  "story_headline": "título curto de impacto para a Cena 1 / Capa (máx 45 caracteres)",
+  "scene1_sub": "subtítulo curto da Cena 1 (máx 60 caracteres)",
+  "scene2_text": "frase envolvente de divulgação para a Cena 2 / Slide 2 do vídeo e carrossel (máx 125 caracteres)",
+  "scene3_text": "chamada final antes do botão do site aem3d.com.br na Cena 3 / Slide 3 (máx 55 caracteres)",
+  "story_cta": "chamada curta para Story"
 }`;
 
       try {
@@ -325,14 +336,14 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
 
         return res.status(200).json({
           ok: true,
-          ...buildSmartFallbackCopy({ product, postType, tone }),
+          ...buildSmartFallbackCopy({ product, postType, tone, includePrice }),
           ...parsed,
           source: 'gemini_ai',
         });
       } catch (aiErr) {
         return res.status(200).json({
           ok: true,
-          ...buildSmartFallbackCopy({ product, postType, tone }),
+          ...buildSmartFallbackCopy({ product, postType, tone, includePrice }),
           aiWarning: `Gemini indisponível (${aiErr.message}); usado gerador inteligente local.`,
         });
       }
