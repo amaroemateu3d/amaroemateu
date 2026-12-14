@@ -1,18 +1,21 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Sparkles, Calendar, Target, Copy, Download, Send, Trash2,
   RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Image as ImageIcon,
-  TrendingUp, Settings, Plus, Check, Film, Layers, UploadCloud
+  TrendingUp, Settings, Plus, Check, Film, Layers, UploadCloud,
+  Music, Play, Square
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import { useAuth } from '../contexts/AuthContext';
 import { getResultados } from '../utils/financeCalculators';
 import {
   CREATIVE_THEMES,
+  REELS_AUDIO_TRACKS,
   generateCarouselSlides,
   generateBrandClosingSlide,
   generateSingleArt,
   generateReelsVideo,
+  startAudioPreview,
 } from '../services/marketingMediaGenerator';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -109,7 +112,20 @@ export default function MarketingIa() {
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [generatingVideo, setGeneratingVideo] = useState(false);
   const [videoProgress, setVideoProgress] = useState(0);
-  const [generatedVideo, setGeneratedVideo] = useState(null); // { blob, url, filename, ext, durationSec }
+  const [generatedVideo, setGeneratedVideo] = useState(null); // { blob, url, filename, ext, durationSec, hasAudio, audioTrackLabel }
+  const [reelsAudioTrack, setReelsAudioTrack] = useState('pop_vitrine');
+  const [customAudioFile, setCustomAudioFile] = useState(null);
+  const [previewingAudio, setPreviewingAudio] = useState(false);
+  const audioPreviewRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (audioPreviewRef.current) {
+        audioPreviewRef.current.stop();
+        audioPreviewRef.current = null;
+      }
+    };
+  }, []);
 
   // Calendário
   const [calendarFilter, setCalendarFilter] = useState('all');
@@ -712,9 +728,50 @@ export default function MarketingIa() {
     }
   };
 
+  const stopAudioPreview = () => {
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.stop();
+      audioPreviewRef.current = null;
+    }
+    setPreviewingAudio(false);
+  };
+
+  const handleToggleAudioPreview = async () => {
+    if (previewingAudio) {
+      stopAudioPreview();
+      return;
+    }
+    if (!reelsAudioTrack || reelsAudioTrack === 'none') return;
+    if (reelsAudioTrack === 'custom' && !customAudioFile) {
+      alert('Escolha primeiro um arquivo de áudio (.mp3 / .wav) para ouvir a prévia.');
+      return;
+    }
+    try {
+      setPreviewingAudio(true);
+      const ctrl = await startAudioPreview({
+        trackKey: reelsAudioTrack,
+        customAudioFile,
+        volume: 0.78,
+        durationSec: 8,
+        onEnded: () => {
+          audioPreviewRef.current = null;
+          setPreviewingAudio(false);
+        },
+      });
+      audioPreviewRef.current = ctrl;
+    } catch (err) {
+      setPreviewingAudio(false);
+      alert('Não foi possível reproduzir o áudio: ' + (err?.message || String(err)));
+    }
+  };
+
   // Gerador de Vídeo Reels Animado gratuito (9:16 • 12 segundos)
   const handleGenerateReelsVideo = async () => {
     if (!selectedProduct) return alert('Selecione um produto para gerar o vídeo Reels.');
+    if (reelsAudioTrack === 'custom' && !customAudioFile) {
+      return alert('Selecione um arquivo de áudio (.mp3 / .wav) ou mude a opção de áudio do Reels.');
+    }
+    stopAudioPreview();
     setGeneratingVideo(true);
     setVideoProgress(1);
     if (generatedVideo?.url) {
@@ -738,6 +795,8 @@ export default function MarketingIa() {
         logoUrl: '/logo.png',
         themeKey: creativeTheme,
         igUsername: mktConfig.igUsername || 'aem3d_',
+        audioTrackKey: reelsAudioTrack,
+        customAudioFile,
         onProgress: (pct) => setVideoProgress(pct),
       });
       setGeneratedVideo(res);
@@ -1482,6 +1541,81 @@ export default function MarketingIa() {
                       {generatingCarousel ? 'Montando 3 slides...' : '⚡ Carrossel Rápido Grátis (Tela Cheia 4:5)'}
                     </button>
 
+                    {/* Seletor de Trilha / Áudio do Vídeo Reels */}
+                    <div
+                      style={{
+                        padding: '9px 10px',
+                        borderRadius: '10px',
+                        background: 'var(--bg-secondary)',
+                        border: '1px solid var(--border-color)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                        <label style={{ fontSize: '0.73rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px', color: 'var(--text-primary)' }}>
+                          <Music size={13} color="#ec4899" /> Áudio do Vídeo Reels
+                        </label>
+                        {reelsAudioTrack !== 'none' && (
+                          <button
+                            type="button"
+                            className="btn-outline btn-sm"
+                            onClick={handleToggleAudioPreview}
+                            disabled={reelsAudioTrack === 'custom' && !customAudioFile}
+                            style={{
+                              padding: '2px 8px',
+                              fontSize: '0.71rem',
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              borderColor: previewingAudio ? '#ec4899' : undefined,
+                              color: previewingAudio ? '#ec4899' : undefined,
+                            }}
+                          >
+                            {previewingAudio ? <><Square size={10} /> Parar</> : <><Play size={10} /> Ouvir</>}
+                          </button>
+                        )}
+                      </div>
+
+                      <select
+                        value={reelsAudioTrack}
+                        onChange={(e) => {
+                          stopAudioPreview();
+                          setReelsAudioTrack(e.target.value);
+                        }}
+                        style={{ ...inputStyle, padding: '0.42rem 0.55rem', fontSize: '0.77rem' }}
+                      >
+                        {Object.entries(REELS_AUDIO_TRACKS).map(([k, info]) => (
+                          <option key={k} value={k}>{info.label}</option>
+                        ))}
+                      </select>
+
+                      {reelsAudioTrack === 'custom' && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          <input
+                            type="file"
+                            accept="audio/*"
+                            onChange={(e) => {
+                              stopAudioPreview();
+                              setCustomAudioFile(e.target.files?.[0] || null);
+                            }}
+                            style={{ fontSize: '0.74rem' }}
+                          />
+                          {customAudioFile && (
+                            <span style={{ fontSize: '0.7rem', color: '#059669', fontWeight: 700 }}>
+                              ✅ Selecionado: {customAudioFile.name}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                        {REELS_AUDIO_TRACKS[reelsAudioTrack]?.vibe}
+                      </div>
+                    </div>
+
                     {/* Botão Vídeo Reels Animado */}
                     <button
                       type="button"
@@ -1695,8 +1829,20 @@ export default function MarketingIa() {
                   {generatedVideo && (
                     <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(236, 72, 153, 0.35)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
-                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                           <Film size={16} color="#ec4899" /> Vídeo Reels Animado Pronto ({generatedVideo.durationSec}s • .{generatedVideo.ext})
+                          <span
+                            style={{
+                              fontSize: '0.7rem',
+                              padding: '2px 8px',
+                              borderRadius: '999px',
+                              background: generatedVideo.hasAudio ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.14)',
+                              color: generatedVideo.hasAudio ? '#059669' : '#d97706',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {generatedVideo.hasAudio ? `🎶 ${generatedVideo.audioTrackLabel}` : '🔇 Sem áudio (p/ Áudio Viral)'}
+                          </span>
                         </h3>
                         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                           <button
@@ -1717,6 +1863,22 @@ export default function MarketingIa() {
                           </button>
                         </div>
                       </div>
+                      {!generatedVideo.hasAudio && (
+                        <div
+                          style={{
+                            marginBottom: '0.75rem',
+                            padding: '8px 10px',
+                            borderRadius: '8px',
+                            background: 'rgba(245, 158, 11, 0.10)',
+                            border: '1px solid rgba(245, 158, 11, 0.28)',
+                            fontSize: '0.74rem',
+                            color: 'var(--text-primary)',
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          🔥 <strong>Para usar Áudio Viral:</strong> baixe o vídeo acima → envie p/ seu celular → no app do Instagram toque em <strong>+ → Reel</strong> → selecione o vídeo → toque em <strong>🎵 Áudio → Em Alta</strong> e escolha uma música com a setinha <strong>↗</strong>!
+                        </div>
+                      )}
                       <div style={{ display: 'flex', justifyContent: 'center', background: '#0f172a', borderRadius: '12px', padding: '10px' }}>
                         <video
                           src={generatedVideo.url}

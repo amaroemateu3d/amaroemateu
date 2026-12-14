@@ -51,6 +51,473 @@ export const CREATIVE_THEMES = {
   },
 };
 
+// ============================================================================
+// MOTOR DE TRILHAS SONORAS (WEB AUDIO API — 100% LIVRE DE DIREITOS + MP3)
+// ============================================================================
+export const REELS_AUDIO_TRACKS = {
+  none: {
+    label: '🔇 Sem áudio (p/ colocar Áudio Viral no Instagram)',
+    shortLabel: 'Sem áudio (p/ Áudio Viral)',
+    vibe: 'Ideal para subir no app do Instagram e escolher uma música com setinha ↗ (Em Alta).',
+  },
+  pop_vitrine: {
+    label: '🛍️ Pop Vitrine & Moderno (112 BPM • Animado)',
+    shortLabel: 'Pop Vitrine & Moderno',
+    vibe: 'Batida leve e moderna para lançamentos, presentes, porta-batom e acessórios.',
+  },
+  lofi_chic: {
+    label: '✨ Lo-Fi Estético & Elegante (82 BPM • Calmo)',
+    shortLabel: 'Lo-Fi Estético & Elegante',
+    vibe: 'Piano elétrico suave e aconchegante para decoração e peças minimalistas.',
+  },
+  tech_3d: {
+    label: '🚀 Tech 3D & Inovação (118 BPM • Futurista)',
+    shortLabel: 'Tech 3D & Inovação',
+    vibe: 'Arpejo eletrônico limpo destacando detalhes e precisão da impressão 3D.',
+  },
+  upbeat_presente: {
+    label: '🎉 Alegre & Alto-Astral (108 BPM • Presentes)',
+    shortLabel: 'Alegre & Alto-Astral',
+    vibe: 'Melodia solar tipo marimba para lembrancinhas, kits e datas comemorativas.',
+  },
+  suave_emocional: {
+    label: '💜 Suave & Emocional (76 BPM • Delicado)',
+    shortLabel: 'Suave & Emocional',
+    vibe: 'Piano suave e pad quente para peças religiosas e presentes afetivos.',
+  },
+  custom: {
+    label: '📂 Meu próprio áudio (.mp3 / .wav / .m4a)',
+    shortLabel: 'Áudio próprio',
+    vibe: 'Envie uma narração ou música livre de direitos do seu computador.',
+  },
+};
+
+function midiToHz(midi) {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function createNoiseBuffer(audioCtx, durationSec = 0.25) {
+  const sampleRate = audioCtx.sampleRate;
+  const len = Math.max(1, Math.floor(sampleRate * durationSec));
+  const buffer = audioCtx.createBuffer(1, len, sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < len; i++) {
+    data[i] = Math.random() * 2 - 1;
+  }
+  return buffer;
+}
+
+function playWarmChord(audioCtx, dest, startTime, duration, midiNotes, { wave = 'triangle', gain = 0.12, filterHz = 1800, attack = 0.06 } = {}) {
+  const chordGain = audioCtx.createGain();
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(filterHz, startTime);
+
+  const perNote = gain / Math.max(1, midiNotes.length);
+  chordGain.gain.setValueAtTime(0.0001, startTime);
+  chordGain.gain.linearRampToValueAtTime(perNote, startTime + attack);
+  chordGain.gain.exponentialRampToValueAtTime(Math.max(0.0001, perNote * 0.55), startTime + duration * 0.72);
+  chordGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+  filter.connect(chordGain);
+  chordGain.connect(dest);
+
+  midiNotes.forEach((m, idx) => {
+    const osc = audioCtx.createOscillator();
+    osc.type = wave;
+    osc.frequency.setValueAtTime(midiToHz(m), startTime);
+    osc.detune.setValueAtTime((idx % 2 === 0 ? -4 : 4), startTime);
+    osc.connect(filter);
+    osc.start(startTime);
+    osc.stop(startTime + duration + 0.04);
+  });
+}
+
+function playPluckNote(audioCtx, dest, startTime, duration, midi, { wave = 'sine', gain = 0.14, filterHz = 3200 } = {}) {
+  const osc = audioCtx.createOscillator();
+  const osc2 = audioCtx.createOscillator();
+  const filter = audioCtx.createBiquadFilter();
+  const g = audioCtx.createGain();
+
+  osc.type = wave;
+  osc.frequency.setValueAtTime(midiToHz(midi), startTime);
+  osc2.type = 'sine';
+  osc2.frequency.setValueAtTime(midiToHz(midi + 12), startTime);
+
+  const g2 = audioCtx.createGain();
+  g2.gain.setValueAtTime(0.18, startTime);
+
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(filterHz, startTime);
+  filter.frequency.exponentialRampToValueAtTime(Math.max(400, filterHz * 0.28), startTime + duration);
+
+  g.gain.setValueAtTime(0.0001, startTime);
+  g.gain.linearRampToValueAtTime(gain, startTime + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+  osc.connect(filter);
+  osc2.connect(g2);
+  g2.connect(filter);
+  filter.connect(g);
+  g.connect(dest);
+
+  osc.start(startTime);
+  osc2.start(startTime);
+  osc.stop(startTime + duration + 0.03);
+  osc2.stop(startTime + duration + 0.03);
+}
+
+function playSubBass(audioCtx, dest, startTime, duration, midi, gain = 0.18) {
+  const osc = audioCtx.createOscillator();
+  const filter = audioCtx.createBiquadFilter();
+  const g = audioCtx.createGain();
+
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(midiToHz(midi), startTime);
+
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(240, startTime);
+
+  g.gain.setValueAtTime(0.0001, startTime);
+  g.gain.linearRampToValueAtTime(gain, startTime + 0.025);
+  g.gain.exponentialRampToValueAtTime(Math.max(0.0001, gain * 0.65), startTime + duration * 0.8);
+  g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+  osc.connect(filter);
+  filter.connect(g);
+  g.connect(dest);
+
+  osc.start(startTime);
+  osc.stop(startTime + duration + 0.03);
+}
+
+function playKick(audioCtx, dest, startTime, gain = 0.24) {
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(140, startTime);
+  osc.frequency.exponentialRampToValueAtTime(45, startTime + 0.11);
+
+  g.gain.setValueAtTime(0.0001, startTime);
+  g.gain.linearRampToValueAtTime(gain, startTime + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.22);
+
+  osc.connect(g);
+  g.connect(dest);
+  osc.start(startTime);
+  osc.stop(startTime + 0.25);
+}
+
+function playSnare(audioCtx, dest, noiseBuf, startTime, gain = 0.10) {
+  const src = audioCtx.createBufferSource();
+  src.buffer = noiseBuf;
+  const bp = audioCtx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(1600, startTime);
+  bp.Q.setValueAtTime(1.1, startTime);
+
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.0001, startTime);
+  g.gain.linearRampToValueAtTime(gain, startTime + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.14);
+
+  src.connect(bp);
+  bp.connect(g);
+  g.connect(dest);
+  src.start(startTime);
+  src.stop(startTime + 0.16);
+}
+
+function playHat(audioCtx, dest, noiseBuf, startTime, gain = 0.045, open = false) {
+  const src = audioCtx.createBufferSource();
+  src.buffer = noiseBuf;
+  const hp = audioCtx.createBiquadFilter();
+  hp.type = 'highpass';
+  hp.frequency.setValueAtTime(6500, startTime);
+
+  const dur = open ? 0.12 : 0.045;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.0001, startTime);
+  g.gain.linearRampToValueAtTime(gain, startTime + 0.003);
+  g.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+  src.connect(hp);
+  hp.connect(g);
+  g.connect(dest);
+  src.start(startTime);
+  src.stop(startTime + dur + 0.02);
+}
+
+function scheduleProceduralTrack(audioCtx, outputNode, trackKey, durationSec = 12, volume = 0.78) {
+  const t0 = audioCtx.currentTime + 0.04;
+  const endTime = t0 + durationSec;
+
+  // Master bus com compressor suave + leve eco espacial para som comercial agradável
+  const master = audioCtx.createGain();
+  const compressor = audioCtx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-14, t0);
+  compressor.ratio.setValueAtTime(3.5, t0);
+
+  const delay = audioCtx.createDelay(0.6);
+  delay.delayTime.setValueAtTime(0.26, t0);
+  const delayFb = audioCtx.createGain();
+  delayFb.gain.setValueAtTime(0.22, t0);
+  const delayWet = audioCtx.createGain();
+  delayWet.gain.setValueAtTime(0.20, t0);
+  const delayFilter = audioCtx.createBiquadFilter();
+  delayFilter.type = 'lowpass';
+  delayFilter.frequency.setValueAtTime(2200, t0);
+
+  const dryBus = audioCtx.createGain();
+  dryBus.gain.setValueAtTime(1.0, t0);
+
+  dryBus.connect(compressor);
+  dryBus.connect(delay);
+  delay.connect(delayFilter);
+  delayFilter.connect(delayFb);
+  delayFb.connect(delay);
+  delayFilter.connect(delayWet);
+  delayWet.connect(compressor);
+
+  compressor.connect(master);
+  master.connect(outputNode);
+
+  // Fade-in inicial suave + fade-out limpo no encerramento do vídeo
+  master.gain.setValueAtTime(0.0001, t0);
+  master.gain.linearRampToValueAtTime(volume, t0 + 0.35);
+  master.gain.setValueAtTime(volume, Math.max(t0 + 0.4, endTime - 1.15));
+  master.gain.linearRampToValueAtTime(0.0001, endTime);
+
+  const noiseBuf = createNoiseBuffer(audioCtx, 0.25);
+
+  if (trackKey === 'lofi_chic') {
+    // 82 BPM — Fmaj7 -> Em7 -> Dm9 -> Cmaj7 (Rhodes quente + batida Lo-Fi relaxante)
+    const beat = 60 / 82;
+    const bar = beat * 4;
+    const chords = [
+      { root: 41, notes: [53, 57, 60, 64, 67] }, // Fmaj9
+      { root: 40, notes: [52, 55, 59, 62, 67] }, // Em7
+      { root: 38, notes: [50, 53, 57, 60, 64] }, // Dm9
+      { root: 36, notes: [48, 52, 55, 59, 64] }, // Cmaj7
+    ];
+    const mel = [72, 74, 76, 72, 71, 69, 67, 69];
+    for (let barIdx = 0; barIdx * bar < durationSec + 0.2; barIdx++) {
+      const bt = t0 + barIdx * bar;
+      if (bt >= endTime) break;
+      const ch = chords[barIdx % chords.length];
+      playWarmChord(audioCtx, dryBus, bt, bar * 0.96, ch.notes, { wave: 'triangle', gain: 0.24, filterHz: 1450, attack: 0.08 });
+      playSubBass(audioCtx, dryBus, bt, bar * 0.92, ch.root, 0.20);
+      // Groove lo-fi suave
+      playKick(audioCtx, dryBus, bt, 0.22);
+      playKick(audioCtx, dryBus, bt + beat * 2.5, 0.16);
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 1, 0.09);
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 3, 0.09);
+      for (let i = 0; i < 8; i++) {
+        playHat(audioCtx, dryBus, noiseBuf, bt + i * (beat / 2), i % 2 === 0 ? 0.032 : 0.02, false);
+      }
+      // Notas delicadas de melodia
+      playPluckNote(audioCtx, dryBus, bt + beat * 0.5, beat * 1.4, mel[(barIdx * 2) % mel.length], { wave: 'sine', gain: 0.09, filterHz: 2000 });
+      playPluckNote(audioCtx, dryBus, bt + beat * 2.75, beat * 1.1, mel[(barIdx * 2 + 1) % mel.length], { wave: 'sine', gain: 0.08, filterHz: 1900 });
+    }
+    return;
+  }
+
+  if (trackKey === 'tech_3d') {
+    // 118 BPM — Am -> F -> C -> G (Arpejo eletrônico elegante + pulso moderno)
+    const beat = 60 / 118;
+    const bar = beat * 4;
+    const chords = [
+      { root: 45, notes: [57, 60, 64, 67], arp: [69, 72, 76, 72, 79, 76, 72, 69] },
+      { root: 41, notes: [53, 57, 60, 64], arp: [65, 69, 72, 69, 76, 72, 69, 65] },
+      { root: 48, notes: [60, 64, 67, 71], arp: [72, 76, 79, 76, 83, 79, 76, 72] },
+      { root: 43, notes: [55, 59, 62, 67], arp: [67, 71, 74, 71, 79, 74, 71, 67] },
+    ];
+    for (let barIdx = 0; barIdx * bar < durationSec + 0.2; barIdx++) {
+      const bt = t0 + barIdx * bar;
+      if (bt >= endTime) break;
+      const ch = chords[barIdx % chords.length];
+      playWarmChord(audioCtx, dryBus, bt, bar * 0.94, ch.notes, { wave: 'sawtooth', gain: 0.10, filterHz: 1100, attack: 0.05 });
+      for (let b = 0; b < 4; b++) {
+        playKick(audioCtx, dryBus, bt + b * beat, 0.24);
+        playSubBass(audioCtx, dryBus, bt + b * beat + beat * 0.5, beat * 0.45, ch.root, 0.19);
+        playHat(audioCtx, dryBus, noiseBuf, bt + b * beat + beat * 0.5, 0.04, true);
+      }
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 1, 0.10);
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 3, 0.10);
+      ch.arp.forEach((note, idx) => {
+        const nt = bt + idx * (beat / 2);
+        if (nt < endTime) {
+          playPluckNote(audioCtx, dryBus, nt, beat * 0.55, note, { wave: 'triangle', gain: 0.10, filterHz: 3200 });
+        }
+      });
+    }
+    return;
+  }
+
+  if (trackKey === 'upbeat_presente') {
+    // 108 BPM — C -> G -> Am -> F (Solar, alegre, marimba/kalimba)
+    const beat = 60 / 108;
+    const bar = beat * 4;
+    const chords = [
+      { root: 48, notes: [60, 64, 67, 72], riff: [72, 76, 79, 76, 84, 79] },
+      { root: 43, notes: [55, 59, 62, 67], riff: [71, 74, 79, 74, 83, 79] },
+      { root: 45, notes: [57, 60, 64, 69], riff: [72, 76, 81, 76, 84, 81] },
+      { root: 41, notes: [53, 57, 60, 65], riff: [69, 72, 77, 72, 81, 77] },
+    ];
+    const riffBeats = [0, 0.5, 1.25, 2, 2.5, 3.25];
+    for (let barIdx = 0; barIdx * bar < durationSec + 0.2; barIdx++) {
+      const bt = t0 + barIdx * bar;
+      if (bt >= endTime) break;
+      const ch = chords[barIdx % chords.length];
+      playWarmChord(audioCtx, dryBus, bt, bar * 0.9, ch.notes, { wave: 'triangle', gain: 0.18, filterHz: 2200, attack: 0.03 });
+      playSubBass(audioCtx, dryBus, bt, beat * 1.8, ch.root, 0.19);
+      playSubBass(audioCtx, dryBus, bt + beat * 2, beat * 1.8, ch.root, 0.16);
+      playKick(audioCtx, dryBus, bt, 0.22);
+      playKick(audioCtx, dryBus, bt + beat * 2, 0.20);
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 1, 0.08);
+      playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 3, 0.08);
+      for (let i = 0; i < 8; i++) {
+        playHat(audioCtx, dryBus, noiseBuf, bt + i * (beat / 2), 0.028, false);
+      }
+      riffBeats.forEach((rb, idx) => {
+        const nt = bt + rb * beat;
+        if (nt < endTime) {
+          playPluckNote(audioCtx, dryBus, nt, beat * 0.7, ch.riff[idx], { wave: 'sine', gain: 0.13, filterHz: 3400 });
+        }
+      });
+    }
+    return;
+  }
+
+  if (trackKey === 'suave_emocional') {
+    // 76 BPM — Gmaj7 -> D/F# -> Em7 -> Cmaj9 (Delicado, piano/pad afetivo sem bateria forte)
+    const beat = 60 / 76;
+    const bar = beat * 4;
+    const chords = [
+      { root: 43, notes: [55, 59, 62, 66], arp: [67, 71, 74, 78, 74, 71] },
+      { root: 42, notes: [54, 57, 62, 66], arp: [66, 69, 74, 78, 74, 69] },
+      { root: 40, notes: [52, 55, 59, 62], arp: [64, 67, 71, 74, 71, 67] },
+      { root: 36, notes: [48, 55, 59, 62, 64], arp: [64, 67, 71, 74, 76, 74] },
+    ];
+    for (let barIdx = 0; barIdx * bar < durationSec + 0.2; barIdx++) {
+      const bt = t0 + barIdx * bar;
+      if (bt >= endTime) break;
+      const ch = chords[barIdx % chords.length];
+      playWarmChord(audioCtx, dryBus, bt, bar * 0.98, ch.notes, { wave: 'sine', gain: 0.24, filterHz: 1500, attack: 0.16 });
+      playSubBass(audioCtx, dryBus, bt, bar * 0.95, ch.root, 0.16);
+      ch.arp.forEach((note, idx) => {
+        const nt = bt + idx * (bar / ch.arp.length);
+        if (nt < endTime) {
+          playPluckNote(audioCtx, dryBus, nt, beat * 1.4, note, { wave: 'sine', gain: 0.10, filterHz: 2200 });
+        }
+      });
+    }
+    return;
+  }
+
+  // Padrão: 'pop_vitrine' (112 BPM — Dmaj7 -> Bm7 -> Gmaj7 -> A6 — moderno, comercial, vitrine Reels)
+  const beat = 60 / 112;
+  const bar = beat * 4;
+  const chords = [
+    { root: 50, notes: [62, 66, 69, 73], mel: [78, 76, 73, 74] },
+    { root: 47, notes: [59, 62, 66, 69], mel: [74, 73, 71, 73] },
+    { root: 43, notes: [55, 59, 62, 66], mel: [74, 76, 78, 76] },
+    { root: 45, notes: [57, 61, 64, 66], mel: [76, 74, 73, 71] },
+  ];
+  for (let barIdx = 0; barIdx * bar < durationSec + 0.2; barIdx++) {
+    const bt = t0 + barIdx * bar;
+    if (bt >= endTime) break;
+    const ch = chords[barIdx % chords.length];
+    // Acordes rítmicos estilo pop vitrine
+    playWarmChord(audioCtx, dryBus, bt, beat * 1.4, ch.notes, { wave: 'triangle', gain: 0.20, filterHz: 2400, attack: 0.025 });
+    playWarmChord(audioCtx, dryBus, bt + beat * 1.5, beat * 1.1, ch.notes, { wave: 'triangle', gain: 0.16, filterHz: 2200, attack: 0.025 });
+    playWarmChord(audioCtx, dryBus, bt + beat * 3.0, beat * 0.95, ch.notes, { wave: 'triangle', gain: 0.16, filterHz: 2200, attack: 0.025 });
+    // Baixo groovy
+    playSubBass(audioCtx, dryBus, bt, beat * 1.4, ch.root, 0.21);
+    playSubBass(audioCtx, dryBus, bt + beat * 1.5, beat * 1.2, ch.root, 0.18);
+    playSubBass(audioCtx, dryBus, bt + beat * 3.0, beat * 0.9, ch.root + 2, 0.16);
+    // Bateria pop limpa
+    playKick(audioCtx, dryBus, bt, 0.24);
+    playKick(audioCtx, dryBus, bt + beat * 1.5, 0.18);
+    playKick(audioCtx, dryBus, bt + beat * 2.5, 0.18);
+    playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 1, 0.11);
+    playSnare(audioCtx, dryBus, noiseBuf, bt + beat * 3, 0.11);
+    for (let i = 0; i < 8; i++) {
+      playHat(audioCtx, dryBus, noiseBuf, bt + i * (beat / 2), i % 2 === 1 ? 0.045 : 0.025, i === 7);
+    }
+    // Hook cintilante
+    ch.mel.forEach((m, idx) => {
+      const nt = bt + idx * beat;
+      if (nt < endTime) {
+        playPluckNote(audioCtx, dryBus, nt, beat * 0.75, m, { wave: 'sine', gain: 0.11, filterHz: 3500 });
+      }
+    });
+  }
+}
+
+async function scheduleCustomAudioFile(audioCtx, outputNode, file, durationSec = 12, volume = 0.82) {
+  const arrayBuf = await file.arrayBuffer();
+  const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+  const src = audioCtx.createBufferSource();
+  src.buffer = decoded;
+  src.loop = decoded.duration < durationSec;
+
+  const t0 = audioCtx.currentTime + 0.04;
+  const endTime = t0 + durationSec;
+  const master = audioCtx.createGain();
+  master.gain.setValueAtTime(0.0001, t0);
+  master.gain.linearRampToValueAtTime(volume, t0 + 0.35);
+  master.gain.setValueAtTime(volume, Math.max(t0 + 0.4, endTime - 1.1));
+  master.gain.linearRampToValueAtTime(0.0001, endTime);
+
+  src.connect(master);
+  master.connect(outputNode);
+  src.start(t0);
+  src.stop(endTime + 0.05);
+  return src;
+}
+
+export async function startAudioPreview({
+  trackKey = 'pop_vitrine',
+  customAudioFile = null,
+  volume = 0.75,
+  durationSec = 8,
+  onEnded = () => {},
+} = {}) {
+  if (!trackKey || trackKey === 'none') {
+    onEnded();
+    return { stop: () => {} };
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('Seu navegador não suporta reprodução Web Audio.');
+  }
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+  if (trackKey === 'custom') {
+    if (!customAudioFile) {
+      await audioCtx.close().catch(() => {});
+      throw new Error('Escolha primeiro um arquivo .mp3 ou .wav.');
+    }
+    await scheduleCustomAudioFile(audioCtx, audioCtx.destination, customAudioFile, durationSec, volume);
+  } else {
+    scheduleProceduralTrack(audioCtx, audioCtx.destination, trackKey, durationSec, volume);
+  }
+
+  let closed = false;
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    audioCtx.close().catch(() => {});
+    onEnded();
+  };
+  const timer = setTimeout(stop, durationSec * 1000 + 180);
+  return { stop };
+}
+
 function drawRoundRect(ctx, x, y, w, h, r) {
   const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
@@ -949,6 +1416,9 @@ export async function generateReelsVideo({
   logoUrl = '/logo.png',
   themeKey = 'dark_premium',
   igUsername = 'aem3d_',
+  audioTrackKey = 'none',
+  customAudioFile = null,
+  audioVolume = 0.78,
   onProgress = () => {},
 }) {
   if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
@@ -960,6 +1430,25 @@ export async function generateReelsVideo({
   const H = 1280;
   const FPS = 30;
   const DURATION_MS = 12000;
+
+  // Abre AudioContext logo no clique do usuário (antes dos awaits) para o navegador não bloquear
+  const wantsAudio = Boolean(audioTrackKey && audioTrackKey !== 'none' && (audioTrackKey !== 'custom' || customAudioFile));
+  const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+  let audioCtx = null;
+  let audioDest = null;
+  if (wantsAudio && AudioCtx) {
+    try {
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+      audioDest = audioCtx.createMediaStreamDestination();
+    } catch (e) {
+      console.warn('[ReelsAudio] Falha ao iniciar AudioContext:', e);
+      audioCtx = null;
+      audioDest = null;
+    }
+  }
 
   const photoList = (photos.length > 0 ? photos : product?.fotos || []).filter(Boolean);
   const [img1, img2, logoImg] = await Promise.all([
@@ -983,22 +1472,56 @@ export async function generateReelsVideo({
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  const mimeCandidates = [
-    { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
-    { mime: 'video/mp4', ext: 'mp4' },
-    { mime: 'video/webm;codecs=vp9', ext: 'webm' },
-    { mime: 'video/webm;codecs=vp8', ext: 'webm' },
-    { mime: 'video/webm', ext: 'webm' },
-  ];
+  // Pré-decodifica áudio customizado (se escolhido) antes de iniciar o gravador
+  let hasActiveAudio = false;
+  if (audioCtx && audioDest) {
+    try {
+      if (audioTrackKey === 'custom' && customAudioFile) {
+        await scheduleCustomAudioFile(audioCtx, audioDest, customAudioFile, DURATION_MS / 1000, audioVolume);
+        hasActiveAudio = true;
+      } else if (audioTrackKey && audioTrackKey !== 'none') {
+        scheduleProceduralTrack(audioCtx, audioDest, audioTrackKey, DURATION_MS / 1000, audioVolume);
+        hasActiveAudio = true;
+      }
+    } catch (e) {
+      console.warn('[ReelsAudio] Falha ao preparar trilha, seguindo mudo:', e);
+      hasActiveAudio = false;
+    }
+  }
+
+  const mimeCandidates = hasActiveAudio
+    ? [
+        { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+        { mime: 'video/mp4', ext: 'mp4' },
+        { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+        { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+        { mime: 'video/webm', ext: 'webm' },
+      ]
+    : [
+        { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+        { mime: 'video/mp4', ext: 'mp4' },
+        { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+        { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+        { mime: 'video/webm', ext: 'webm' },
+      ];
   const chosen = mimeCandidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) || {
     mime: '',
     ext: 'webm',
   };
 
-  const stream = canvas.captureStream(FPS);
-  const recorder = chosen.mime
-    ? new MediaRecorder(stream, { mimeType: chosen.mime, videoBitsPerSecond: 4_500_000 })
-    : new MediaRecorder(stream);
+  const canvasStream = canvas.captureStream(FPS);
+  const stream = hasActiveAudio && audioDest
+    ? new MediaStream([...canvasStream.getVideoTracks(), ...audioDest.stream.getAudioTracks()])
+    : canvasStream;
+
+  const recorderOpts = chosen.mime
+    ? {
+        mimeType: chosen.mime,
+        videoBitsPerSecond: 4_500_000,
+        ...(hasActiveAudio ? { audioBitsPerSecond: 128_000 } : {}),
+      }
+    : undefined;
+  const recorder = recorderOpts ? new MediaRecorder(stream, recorderOpts) : new MediaRecorder(stream);
 
   const chunks = [];
   recorder.ondataavailable = (ev) => {
@@ -1172,18 +1695,35 @@ export async function generateReelsVideo({
     ctx.fillRect(36, 18, (W - 72) * totalProgress, 4);
   };
 
+  const cleanupAudio = () => {
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+  };
+
   return await new Promise((resolve, reject) => {
-    recorder.onerror = (err) => reject(err?.error || new Error('Erro durante a gravação do vídeo.'));
+    recorder.onerror = (err) => {
+      cleanupAudio();
+      reject(err?.error || new Error('Erro durante a gravação do vídeo.'));
+    };
     recorder.onstop = () => {
+      cleanupAudio();
       const blob = new Blob(chunks, { type: chosen.mime || 'video/webm' });
       const url = URL.createObjectURL(blob);
       onProgress(100);
+      const trackInfo = REELS_AUDIO_TRACKS[audioTrackKey] || REELS_AUDIO_TRACKS.none;
       resolve({
         blob,
         url,
         mimeType: blob.type,
         ext: chosen.ext,
         durationSec: Math.round(DURATION_MS / 1000),
+        hasAudio: hasActiveAudio,
+        audioTrackKey: hasActiveAudio ? audioTrackKey : 'none',
+        audioTrackLabel: hasActiveAudio
+          ? (audioTrackKey === 'custom' && customAudioFile?.name ? customAudioFile.name : trackInfo.shortLabel)
+          : trackInfo.shortLabel,
         filename: `AM3D_${product?.ft_id || 'reels'}_reels.${chosen.ext}`,
       });
     };
