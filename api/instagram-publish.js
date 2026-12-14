@@ -310,29 +310,50 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
   "story_cta": "chamada curta para Story"
 }`;
 
-      try {
-        const gemResp = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: {
-                temperature: 0.8,
-                responseMimeType: 'application/json',
-              },
-            }),
-          }
-        );
+      const textModelCandidates = [
+        'gemini-3.5-flash-lite',
+        'gemini-flash-lite-latest',
+        'gemini-flash-latest',
+        'gemini-3.1-flash-lite',
+      ];
 
-        if (!gemResp.ok) {
-          throw new Error(`Gemini HTTP ${gemResp.status}`);
+      try {
+        let parsed = null;
+        let lastTextErr = '';
+        for (const textModel of textModelCandidates) {
+          const gemResp = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${textModel}:generateContent`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                  temperature: 0.8,
+                  responseMimeType: 'application/json',
+                },
+              }),
+            }
+          );
+
+          if (!gemResp.ok) {
+            const errJ = await gemResp.json().catch(() => ({}));
+            lastTextErr = errJ?.error?.message || `HTTP ${gemResp.status} (${textModel})`;
+            continue;
+          }
+          const gemData = await gemResp.json();
+          const rawText = gemData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+          parsed = JSON.parse(cleaned);
+          break;
         }
-        const gemData = await gemResp.json();
-        const rawText = gemData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-        const parsed = JSON.parse(cleaned);
+
+        if (!parsed) {
+          throw new Error(lastTextErr || 'Nenhum modelo Gemini respondeu.');
+        }
 
         return res.status(200).json({
           ok: true,
@@ -421,22 +442,28 @@ Use a foto anexa do produto REAL "${nome}" como referência fiel:
 ${customPrompt ? `- Ajuste específico solicitado pelo lojista: ${customPrompt}` : ''}`;
 
       const modelCandidates = [
+        'gemini-3.1-flash-image',
+        'gemini-3.1-flash-lite-image',
+        'gemini-nano-banana-3',
         'gemini-2.5-flash-image',
-        'gemini-2.0-flash-exp-image-generation',
       ];
 
       let generatedBase64 = null;
       let generatedMime = 'image/png';
       let lastErrMsg = '';
+      let lastStatus = 500;
       let usedModel = '';
 
       for (const modelName of modelCandidates) {
         try {
           const gemResp = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
             {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
               body: JSON.stringify({
                 contents: [
                   {
@@ -452,6 +479,7 @@ ${customPrompt ? `- Ajuste específico solicitado pelo lojista: ${customPrompt}`
               }),
             }
           );
+          lastStatus = gemResp.status;
           const gemJson = await gemResp.json().catch(() => ({}));
           if (!gemResp.ok) {
             lastErrMsg = gemJson?.error?.message || `HTTP ${gemResp.status} (${modelName})`;
@@ -472,6 +500,13 @@ ${customPrompt ? `- Ajuste específico solicitado pelo lojista: ${customPrompt}`
       }
 
       if (!generatedBase64) {
+        if (lastStatus === 429 || String(lastErrMsg).toLowerCase().includes('quota')) {
+          return res.status(429).json({
+            ok: false,
+            error:
+              'Sua chave Gemini está ativa para textos/roteiros (grátis!), mas o Google bloqueia geração de imagens via API na conta gratuita (cota = 0). Para liberar cenários por IA (~R$ 0,20/imagem), ative o Faturamento (Billing) no Google AI Studio — ou use o botão "⚡ Carrossel Rápido Grátis (Tela Cheia 4:5)" que já funciona sem custo!',
+          });
+        }
         return res.status(500).json({
           ok: false,
           error: `Não foi possível gerar imagem com IA: ${lastErrMsg || 'tente novamente em alguns instantes.'}`,

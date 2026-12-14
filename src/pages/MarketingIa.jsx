@@ -1988,7 +1988,7 @@ export default function MarketingIa() {
                     </label>
                     <input
                       type="password"
-                      placeholder="AIza..."
+                      placeholder="AQ.Ab... ou AIza..."
                       value={mktConfig.geminiApiKey}
                       onChange={(e) => setMktConfig((p) => ({ ...p, geminiApiKey: e.target.value }))}
                       style={inputStyle}
