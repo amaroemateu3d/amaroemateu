@@ -316,16 +316,22 @@ export function evaluateAiRecommendation(item, rules) {
     promoInfo,
     dynamicMargin,
     channel = 'ml',
+    adStatus = null,
   } = item;
 
   const {
     precoPraticado,
     precoPiso,
     margemPosAdsPerc,
+    margemSemAdsPerc,
     gastoAdsMes,
     acosRealPerc,
     descMaxSobrePraticadoPerc,
   } = metrics;
+
+  const isAdsActive = adStatus === 'active';
+  // Quando o Ads já está pausado, o gasto passado não vai comer as próximas vendas: avalia pela margem real sem Ads
+  const effectiveMarginPerc = isAdsActive ? margemPosAdsPerc : (margemSemAdsPerc ?? margemPosAdsPerc);
 
   const minMargin = parseNumber(rules.margemMinimaPerc);
   const healthyMargin = Math.max(minMargin, parseNumber(rules.margemSaudavelPerc ?? minMargin));
@@ -355,9 +361,9 @@ export function evaluateAiRecommendation(item, rules) {
     };
   }
 
-  // 2. Corta-Sangria: Ads gastando sem vendas (considera vendas do mês E vendas atribuídas no período de Ads para evitar falso alerta na virada de mês)
+  // 2. Corta-Sangria: Ads ATIVO gastando sem vendas (se já está pausado, não dispara alarme falso!)
   const effectiveVendasPeriodo = Math.max(Number(vendasMes || 0), Number(adsUnits || 0));
-  if (gastoAdsMes >= Math.max(8, metrics.lucroLiquidoSemAds) && effectiveVendasPeriodo === 0) {
+  if (isAdsActive && gastoAdsMes >= Math.max(8, metrics.lucroLiquidoSemAds) && effectiveVendasPeriodo === 0) {
     return {
       severity: 'critico',
       badge: '🔴 Corta-Sangria Ads',
@@ -369,24 +375,24 @@ export function evaluateAiRecommendation(item, rules) {
   }
 
   // 3. Abaixo do Preço Piso (Margem líquida menor que a mínima exigida)
-  if (precoPraticado < precoPiso - 0.05 || margemPosAdsPerc < minMargin - 0.2) {
+  if (precoPraticado < precoPiso - 0.05 || effectiveMarginPerc < minMargin - 0.2) {
     return {
       severity: 'critico',
       badge: '🔴 Abaixo do Piso',
       title: `Subir preço para proteger sua margem de ${minMargin}%`,
-      explanation: `Hoje está sobrando ${margemPosAdsPerc.toFixed(1)}% de margem líquida${acosRealPerc > 0 ? ` (ACOS de ${acosRealPerc.toFixed(1)}%)` : ''}, abaixo da sua trava mínima de ${minMargin}%. Suba para pelo menos R$ ${precoPiso.toFixed(2)}.`,
+      explanation: `Hoje está sobrando ${effectiveMarginPerc.toFixed(1)}% de margem líquida${isAdsActive && acosRealPerc > 0 ? ` (ACOS de ${acosRealPerc.toFixed(1)}%)` : ''}, abaixo da sua trava mínima de ${minMargin}%. Suba para pelo menos R$ ${precoPiso.toFixed(2)}.`,
       suggestedPrice: Number(precoPiso.toFixed(2)),
       actionLabel: `Corrigir p/ Piso R$ ${precoPiso.toFixed(2)}`,
     };
   }
 
   // 3.5. Entre a Margem Mínima e a Margem Saudável (Fica em Amarelo — Atenção)
-  if (healthyMargin > minMargin && (precoPraticado < precoSaudavel - 0.05 || margemPosAdsPerc < healthyMargin - 0.2)) {
+  if (healthyMargin > minMargin && (precoPraticado < precoSaudavel - 0.05 || effectiveMarginPerc < healthyMargin - 0.2)) {
     return {
       severity: 'atencao',
       badge: '🟡 Abaixo da Saudável',
       title: `Dentro do Piso (${minMargin}%), mas abaixo da Saudável (${healthyMargin}%)`,
-      explanation: `Margem atual de ${margemPosAdsPerc.toFixed(1)}% (entre a Mínima de ${minMargin}% e a Saudável de ${healthyMargin}%). Para atingir a margem saudável, ajuste para R$ ${precoSaudavel.toFixed(2)}.`,
+      explanation: `Margem atual de ${effectiveMarginPerc.toFixed(1)}% (entre a Mínima de ${minMargin}% e a Saudável de ${healthyMargin}%). Para atingir a margem saudável, ajuste para R$ ${precoSaudavel.toFixed(2)}.`,
       suggestedPrice: Number(precoSaudavel.toFixed(2)),
       actionLabel: `Subir p/ Saudável R$ ${precoSaudavel.toFixed(2)}`,
     };
@@ -2444,6 +2450,21 @@ export function evaluateAdsChoice({
       reason: `Gasto de R$ ${metrics.gastoAdsMes.toFixed(2)} (ACOS ${metrics.acosRealPerc.toFixed(1)}%) está comendo sua margem mínima.`,
       buttonLabel: '⏸️ Pausar Ads',
       color: '#DC2626',
+    };
+  }
+
+  // 2.5. Ads já pausado após sangria recente (0 vendas no período) -> NÃO sugerir religar Ads!
+  const hadRecentBleed =
+    !isActive &&
+    metrics.gastoAdsMes >= Math.max(8, metrics.lucroLiquidoSemAds) &&
+    vendasMes === 0;
+  if (hadRecentBleed) {
+    return {
+      action: 'wait',
+      badge: '⏸️ Ads Pausado (Custo Absorvido)',
+      reason: `Ads já pausado após R$ ${metrics.gastoAdsMes.toFixed(2)} sem vendas no período. Foque em vendas orgânicas/promoção (${metrics.margemSemAdsPerc.toFixed(1)}% por venda) antes de testar Ads novamente.`,
+      buttonLabel: null,
+      color: '#64748B',
     };
   }
 

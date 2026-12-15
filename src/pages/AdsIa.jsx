@@ -947,6 +947,7 @@ export default function AdsIa() {
               promoInfo,
               dynamicMargin,
               channel: activeChannel,
+              adStatus: adsPeriodStats?.adStatus || null,
             },
             rowRules
           );
@@ -1049,6 +1050,7 @@ export default function AdsIa() {
               promoInfo,
               dynamicMargin,
               channel: activeChannel,
+              adStatus: adsPeriodStats?.adStatus || null,
             },
             rowRules
           );
@@ -1198,6 +1200,7 @@ export default function AdsIa() {
           promoInfo,
           dynamicMargin,
           channel: activeChannel,
+          adStatus: adsPeriodStats?.adStatus || null,
         },
         rowRules
       );
@@ -3891,6 +3894,8 @@ export default function AdsIa() {
                           const hasAdsImpact =
                             metrics.precoPraticado > 0 &&
                             Math.abs((metrics.margemSemAdsPerc || 0) - (metrics.margemPosAdsPerc || 0)) >= 0.1;
+                          const isAdsPaused = row.adsPeriodStats?.adStatus !== 'active';
+                          const showCleanFirst = hasAdsImpact && isAdsPaused;
                           const healthyMin = parseNumber(rules.margemSaudavelPerc ?? rules.margemMinimaPerc);
                           const minFloor = parseNumber(rules.margemMinimaPerc);
                           const colorFor = (mPerc) =>
@@ -3899,6 +3904,47 @@ export default function AdsIa() {
                               : mPerc >= minFloor - 0.2
                               ? '#D97706'
                               : '#DC2626';
+
+                          if (showCleanFirst) {
+                            return (
+                              <>
+                                <div
+                                  style={{
+                                    fontWeight: 800,
+                                    fontSize: '0.9rem',
+                                    color: colorFor(metrics.margemSemAdsPerc),
+                                  }}
+                                  title={`Ads pausado: cada próxima venda rende ${metrics.margemSemAdsPerc.toFixed(1)}% (${formatBRL(metrics.lucroLiquidoSemAds)}) livres.`}
+                                >
+                                  {metrics.margemSemAdsPerc.toFixed(1)}%
+                                </div>
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                                  {formatBRL(metrics.lucroLiquidoSemAds)}
+                                </div>
+                                <div
+                                  style={{
+                                    marginTop: '4px',
+                                    padding: '2px 6px',
+                                    borderRadius: '6px',
+                                    background: 'rgba(100, 116, 139, 0.08)',
+                                    border: '1px solid var(--border-color)',
+                                    display: 'inline-block',
+                                  }}
+                                  title={`Gasto histórico de Ads já pausado (${adsPeriod}d): ${formatBRL(metrics.gastoAdsMes)}. Não afeta mais o lucro das próximas vendas.`}
+                                >
+                                  <div
+                                    style={{
+                                      fontSize: '0.66rem',
+                                      fontWeight: 700,
+                                      color: '#64748B',
+                                    }}
+                                  >
+                                    Hist. Ads ({adsPeriod}d): {metrics.margemPosAdsPerc.toFixed(1)}%
+                                  </div>
+                                </div>
+                              </>
+                            );
+                          }
 
                           return (
                             <>
