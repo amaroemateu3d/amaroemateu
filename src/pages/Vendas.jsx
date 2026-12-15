@@ -4,11 +4,13 @@ import { Settings, Save, X, Printer, CheckCircle2, RefreshCw, Loader, ShoppingBa
 import { fetchMlPaidOrdersForMonth, parseFtTargetKey, fetchStoredMlListings, syncListingsFromML } from '../services/mercadolivre';
 import {
   fetchShopeePaidOrdersForMonth,
+  fetchStoredShopeeListings,
   getShopeeAuthUrl,
   extractShopeeCodeAndShopId,
   exchangeShopeeCodeForToken,
   fetchStoredShopeeToken,
 } from '../services/shopee';
+import { loadPromosAdsCache } from '../services/adsIntelligence';
 import {
   fetchLojaCategorias,
   createLojaCategoria,
@@ -352,6 +354,7 @@ export default function Vendas() {
   const [showCategoriasModal, setShowCategoriasModal] = useState(false);
   const [newCategoriaName, setNewCategoriaName] = useState('');
   const [mlListings, setMlListings] = useState([]);
+  const [shopeeListings, setShopeeListings] = useState([]);
   const [uploadingSiteFotos, setUploadingSiteFotos] = useState(false);
   const [importingSiteMl, setImportingSiteMl] = useState(false);
   const [batchSiteImportStatus, setBatchSiteImportStatus] = useState(null);
@@ -371,6 +374,7 @@ export default function Vendas() {
   useEffect(() => {
     loadLojaCategorias();
     fetchStoredMlListings(profile?.empresa_id).then(setMlListings).catch(() => {});
+    fetchStoredShopeeListings(profile?.empresa_id).then(setShopeeListings).catch(() => {});
   }, [profile?.empresa_id]);
 
   const buildMlSalesPreview = (result) => {
@@ -1863,7 +1867,7 @@ export default function Vendas() {
             whiteSpace: 'nowrap'
           }}
         >
-          ⚡ Automação de Preços
+          📊 Consulta de Preços
         </button>
       </div>
 
@@ -3180,7 +3184,8 @@ export default function Vendas() {
           setAutoFiltro={setAutoFiltro}
           apenasComPreco={apenasComPreco}
           setApenasComPreco={setApenasComPreco}
-          onPriceChange={handleAutoPriceChange}
+          mlListings={mlListings}
+          shopeeListings={shopeeListings}
           onClose={() => setShowAutoPrecos(false)}
           getFtWithOverridesForChannel={getFtWithOverridesForChannel}
         />
@@ -3231,8 +3236,95 @@ export default function Vendas() {
   );
 }
 
-function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, setAutoCanais, autoFiltro, setAutoFiltro, apenasComPreco, setApenasComPreco, onPriceChange, onClose, getFtWithOverridesForChannel }) {
+function AutoPrecosOverlay({
+  savedFts,
+  overrides,
+  channelDefaults,
+  autoCanais,
+  setAutoCanais,
+  autoFiltro,
+  setAutoFiltro,
+  apenasComPreco,
+  setApenasComPreco,
+  mlListings = [],
+  shopeeListings = [],
+  onClose,
+  getFtWithOverridesForChannel,
+}) {
   const [sortCfg, setSortCfg] = useState({ key: null, channelId: null, dir: 'desc' });
+  const promosAdsCache = loadPromosAdsCache();
+
+  // Resolve o preço real de venda ativo no canal (mesma fonte da aba IA de Ads & Promoções!)
+  const getResolvedChannelData = (ft, chId) => {
+    const baseMerged = getFtWithOverridesForChannel(ft, chId);
+    const ftCode = String(ft.indiceFt || '').trim();
+    let livePrice = 0;
+    let originalPrice = 0;
+    let sourceLabel = '';
+
+    if (chId === 'ml' && mlListings.length > 0) {
+      const linked = mlListings.filter((l) => {
+        if (String(l.ft_id || '').split('__var__')[0] === ftCode) return true;
+        if (Array.isArray(l.variations)) {
+          return l.variations.some((v) => String(v.ft_id || '').split('__var__')[0] === ftCode);
+        }
+        return false;
+      });
+      // Prioriza anúncios ativos
+      const activeFirst = [...linked].sort((a, b) => (a.status === 'active' ? -1 : 1) - (b.status === 'active' ? -1 : 1));
+      const primary = activeFirst[0];
+      if (primary) {
+        const mlId = primary.ml_item_id || '';
+        const promoInfo = mlId ? promosAdsCache?.promosByItem?.[mlId] : null;
+        const matchedVar = Array.isArray(primary.variations)
+          ? primary.variations.find((v) => String(v.ft_id || '').split('__var__')[0] === ftCode)
+          : null;
+        const pLive = parseNumber(promoInfo?.price) || parseNumber(matchedVar?.price_promo) || parseNumber(matchedVar?.price) || parseNumber(primary.price_promo) || parseNumber(primary.price);
+        const pOrig = parseNumber(promoInfo?.originalPrice) || parseNumber(matchedVar?.original_price) || parseNumber(primary.price);
+        if (pLive > 0) {
+          livePrice = pLive;
+          originalPrice = pOrig > pLive + 0.01 ? pOrig : 0;
+          sourceLabel = originalPrice > 0 ? 'Promo ML' : 'Ao vivo ML';
+        }
+      }
+    } else if (chId === 'shopee' && shopeeListings.length > 0) {
+      const linked = shopeeListings.filter((l) => {
+        if (String(l.ft_id || '').split('__var__')[0] === ftCode) return true;
+        if (Array.isArray(l.variations)) {
+          return l.variations.some((v) => String(v.ft_id || '').split('__var__')[0] === ftCode);
+        }
+        return false;
+      });
+      const activeFirst = [...linked].sort((a, b) => (a.status === 'active' ? -1 : 1) - (b.status === 'active' ? -1 : 1));
+      const primary = activeFirst[0];
+      if (primary) {
+        const matchedVar = Array.isArray(primary.variations)
+          ? primary.variations.find((v) => String(v.ft_id || '').split('__var__')[0] === ftCode)
+          : null;
+        const pLive = parseNumber(matchedVar?.price_promo) || parseNumber(matchedVar?.price) || parseNumber(primary.price_promo) || parseNumber(primary.price);
+        const pOrig = parseNumber(matchedVar?.original_price) || (parseNumber(matchedVar?.price_promo) > 0 ? parseNumber(matchedVar?.price) : 0) || parseNumber(primary.price);
+        if (pLive > 0) {
+          livePrice = pLive;
+          originalPrice = pOrig > pLive + 0.01 ? pOrig : 0;
+          sourceLabel = originalPrice > 0 ? 'Promo SHP' : 'Ao vivo SHP';
+        }
+      }
+    }
+
+    const effectiveMerged = livePrice > 0
+      ? { ...baseMerged, precoVendaManual: String(livePrice.toFixed(2)) }
+      : baseMerged;
+    const preco = parseNumber(effectiveMerged.precoVendaManual);
+    const res = getResultados(effectiveMerged);
+    return {
+      merged: effectiveMerged,
+      res,
+      preco,
+      originalPrice,
+      sourceLabel: sourceLabel || (preco > 0 ? 'Cadastro' : ''),
+      isLive: livePrice > 0,
+    };
+  };
 
   const handleSort = (key, channelId = null) => {
     setSortCfg(prev => {
@@ -3256,21 +3348,17 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
   const activeChannelList = CHANNELS.filter(c => autoCanais.includes(c.id));
 
   const filteredFts = savedFts.filter(ft => {
-    // Filtro: apenas com preço cadastrado em pelo menos um dos canais selecionados
+    // Filtro: apenas com preço ativo/cadastrado em pelo menos um dos canais selecionados
     if (apenasComPreco) {
-      const temPreco = autoCanais.some(chId => {
-        const merged = getFtWithOverridesForChannel(ft, chId);
-        return parseNumber(merged.precoVendaManual) > 0;
-      });
+      const temPreco = autoCanais.some(chId => getResolvedChannelData(ft, chId).preco > 0);
       if (!temPreco) return false;
     }
 
     if (!autoFiltro) return true;
     const q = autoFiltro.toLowerCase();
-    const ftRes0 = getFtWithOverridesForChannel(ft, autoCanais[0] || 'ml');
-    const res0 = getResultados(ftRes0);
-    const preco = parseNumber(ftRes0.precoVendaManual);
-    const margem = res0.margemContribuicaoPerc;
+    const d0 = getResolvedChannelData(ft, autoCanais[0] || 'ml');
+    const preco = d0.preco;
+    const margem = d0.res.margemContribuicaoPerc;
     return (
       ft.nomePeca.toLowerCase().includes(q) ||
       ft.indiceFt.toLowerCase().includes(q) ||
@@ -3278,8 +3366,8 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
       (String(margem.toFixed(1)).includes(q))
     );
   }).sort((a, b) => {
-    const cadA = autoCanais.some(chId => overrides[chId]?.[a.indiceFt]?.cadastrado) ? 1 : 0;
-    const cadB = autoCanais.some(chId => overrides[chId]?.[b.indiceFt]?.cadastrado) ? 1 : 0;
+    const cadA = autoCanais.some(chId => overrides[chId]?.[a.indiceFt]?.cadastrado || getResolvedChannelData(a, chId).isLive) ? 1 : 0;
+    const cadB = autoCanais.some(chId => overrides[chId]?.[b.indiceFt]?.cadastrado || getResolvedChannelData(b, chId).isLive) ? 1 : 0;
     if (cadA !== cadB) return cadB - cadA;
 
     if (sortCfg.key) {
@@ -3289,12 +3377,12 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
       if (sortCfg.key === 'tempo') return mult * (getUnitProductionTime(a) - getUnitProductionTime(b));
 
       const chId = sortCfg.channelId || autoCanais[0] || 'ml';
-      const mA = getFtWithOverridesForChannel(a, chId);
-      const mB = getFtWithOverridesForChannel(b, chId);
-      const rA = getResultados(mA);
-      const rB = getResultados(mB);
-      const pA = parseNumber(mA.precoVendaManual);
-      const pB = parseNumber(mB.precoVendaManual);
+      const dA = getResolvedChannelData(a, chId);
+      const dB = getResolvedChannelData(b, chId);
+      const rA = dA.res;
+      const rB = dB.res;
+      const pA = dA.preco;
+      const pB = dB.preco;
       const tA = getUnitProductionTime(a);
       const tB = getUnitProductionTime(b);
       const u24A = tA > 0 ? Math.floor(24 / tA) : 0;
@@ -3317,8 +3405,10 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
       {/* Header */}
       <div style={{ background: 'linear-gradient(135deg, #7C3AED, #4F46E5)', padding: '1rem 1.5rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
         <div>
-          <h2 style={{ margin: 0, color: 'white', fontSize: '1.2rem' }}>⚡ Automação de Preços</h2>
-          <p style={{ margin: 0, color: 'rgba(255,255,255,0.75)', fontSize: '0.82rem' }}>Edite preços inline e veja margens em todos os canais simultaneamente</p>
+          <h2 style={{ margin: 0, color: 'white', fontSize: '1.2rem' }}>📊 Consulta de Preços & Margens (Somente Leitura)</h2>
+          <p style={{ margin: 0, color: 'rgba(255,255,255,0.82)', fontSize: '0.82rem' }}>
+            Exibe os preços reais ativos no Mercado Livre, Shopee e Site. Para alterar preços ou promoções, use exclusivamente a aba <strong>IA de Ads & Promoções</strong>.
+          </p>
         </div>
         <button onClick={onClose} style={{ background: 'rgba(255,255,255,0.15)', border: 'none', color: 'white', borderRadius: '8px', padding: '0.5rem 0.9rem', cursor: 'pointer', fontWeight: 700, fontSize: '1.1rem' }}>✕</button>
       </div>
@@ -3418,30 +3508,57 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
                     <td style={{ padding: '0.55rem 0.8rem', textAlign: 'center', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>{formatTime(unitTimeHours)}</td>
 
                     {activeChannelList.map(ch => {
-                      const merged = getFtWithOverridesForChannel(ft, ch.id);
-                      const res = getResultados(merged);
-                      const preco = parseNumber(merged.precoVendaManual);
+                      const resolved = getResolvedChannelData(ft, ch.id);
+                      const { res, preco, originalPrice, sourceLabel, isLive } = resolved;
                       const marg = res.margemContribuicaoPerc;
                       const lucro = res.lucroLiquido;
                       const lucro24h = lucro * unidades24h;
                       const lucroMes = lucro * unidadesMes;
-                      const margColor = marg > 20 ? 'var(--success)' : marg > 0 ? '#F59E0B' : 'var(--danger)';
+                      const margColor = marg >= 20 ? 'var(--success)' : marg >= 15 ? '#F59E0B' : 'var(--danger)';
 
                       return (
-                        <>
-                          <td key={ch.id + '_p'} style={{ padding: '0.4rem 0.6rem', borderLeft: '2px solid var(--border-color)', textAlign: 'center', minWidth: '110px' }}>
-                            <AutoPriceInput
-                              initialValue={merged.precoVendaManual}
-                              onSave={(val) => onPriceChange(ft.indiceFt, ch.id, val)}
-                            />
+                        <Fragment key={`${ft.indiceFt}_${ch.id}`}>
+                          <td style={{ padding: '0.45rem 0.6rem', borderLeft: '2px solid var(--border-color)', textAlign: 'center', minWidth: '115px', whiteSpace: 'nowrap' }}>
+                            {preco > 0 ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
+                                <span style={{ fontWeight: 800, color: isLive ? 'var(--text-primary)' : 'var(--accent-primary)', fontSize: '0.88rem' }}>
+                                  R$ {fmt(preco)}
+                                </span>
+                                {originalPrice > 0 && (
+                                  <span style={{ fontSize: '0.67rem', color: 'var(--text-secondary)', textDecoration: 'line-through' }}>
+                                    R$ {fmt(originalPrice)}
+                                  </span>
+                                )}
+                                {sourceLabel && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.63rem',
+                                      fontWeight: 700,
+                                      padding: '1px 6px',
+                                      borderRadius: '999px',
+                                      background: isLive
+                                        ? (ch.id === 'ml' ? 'rgba(234, 179, 8, 0.16)' : 'rgba(249, 115, 22, 0.16)')
+                                        : 'rgba(100, 116, 139, 0.12)',
+                                      color: isLive
+                                        ? (ch.id === 'ml' ? '#a16207' : '#c2410c')
+                                        : 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    {sourceLabel}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ color: 'var(--text-secondary)' }}>—</span>
+                            )}
                           </td>
-                          <td key={ch.id + '_m'} style={{ padding: '0.4rem 0.6rem', textAlign: 'center', fontWeight: 700, color: margColor, whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '0.4rem 0.6rem', textAlign: 'center', fontWeight: 700, color: margColor, whiteSpace: 'nowrap' }}>
                             {preco > 0 ? `${marg.toFixed(1)}%` : <span style={{ color: 'var(--text-secondary)' }}>—</span>}
                           </td>
-                          <td key={ch.id + '_l'} style={{ padding: '0.4rem 0.6rem', textAlign: 'center', fontWeight: 700, color: lucro >= 0 ? 'var(--success)' : 'var(--danger)', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '0.4rem 0.6rem', textAlign: 'center', fontWeight: 700, color: lucro >= 0 ? 'var(--success)' : 'var(--danger)', whiteSpace: 'nowrap' }}>
                             {preco > 0 ? `R$ ${fmt(lucro)}` : <span style={{ color: 'var(--text-secondary)' }}>—</span>}
                           </td>
-                          <td key={ch.id + '_24'} style={{ padding: '0.4rem 0.6rem', textAlign: 'center', background: 'rgba(245,158,11,0.06)', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '0.4rem 0.6rem', textAlign: 'center', background: 'rgba(245,158,11,0.06)', whiteSpace: 'nowrap' }}>
                             {preco > 0 && unidades24h > 0 ? (
                               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1px' }}>
                                 <span style={{ fontWeight: 700, color: lucro24h >= 0 ? '#F59E0B' : 'var(--danger)', fontSize: '0.88rem' }}>R$ {fmt(lucro24h)}</span>
@@ -3449,7 +3566,7 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
                               </div>
                             ) : <span style={{ color: 'var(--text-secondary)' }}>—</span>}
                           </td>
-                          <td key={ch.id + '_mes'} style={{ padding: '0.4rem 0.6rem', textAlign: 'center', background: 'rgba(139,92,246,0.06)', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '0.4rem 0.6rem', textAlign: 'center', background: 'rgba(139,92,246,0.06)', whiteSpace: 'nowrap' }}>
                             {preco > 0 && unidadesMes > 0 ? (
                               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1px' }}>
                                 <span style={{ fontWeight: 700, color: lucroMes >= 0 ? '#8B5CF6' : 'var(--danger)', fontSize: '0.88rem' }}>R$ {fmt(lucroMes)}</span>
@@ -3457,7 +3574,7 @@ function AutoPrecosOverlay({ savedFts, overrides, channelDefaults, autoCanais, s
                               </div>
                             ) : <span style={{ color: 'var(--text-secondary)' }}>—</span>}
                           </td>
-                        </>
+                        </Fragment>
                       );
                     })}
                   </tr>
