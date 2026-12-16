@@ -1950,25 +1950,155 @@ async function runAutopilotCycle({
     (l) => l && (!l.status || l.status === 'active') && l.ml_item_id
   );
 
+  // 2.1. Consulta preços AO VIVO do Mercado Livre em lote (20 por chamada) para NUNCA decidir com cache velho do banco!
+  const liveMlItemMap = new Map();
+  if (cfg.channels.ml && mlToken?.access_token) {
+    const mlIds = activeListings
+      .filter((l) => l.platform !== 'shopee' && l.ml_item_id)
+      .map((l) => String(l.ml_item_id));
+    const mlHeadersLive = { Authorization: `Bearer ${mlToken.access_token}` };
+    for (let i = 0; i < mlIds.length; i += 20) {
+      const batch = mlIds.slice(i, i + 20);
+      try {
+        const resp = await fetch(
+          `${ML_API_BASE}/items?ids=${encodeURIComponent(batch.join(','))}&attributes=id,price,original_price,status,available_quantity`,
+          { headers: mlHeadersLive }
+        );
+        if (resp.ok) {
+          const arr = await resp.json().catch(() => []);
+          (Array.isArray(arr) ? arr : []).forEach((entry) => {
+            if (entry?.code === 200 && entry?.body?.id) {
+              liveMlItemMap.set(String(entry.body.id), entry.body);
+            }
+          });
+        }
+      } catch {
+        // ignora erro de lote pontual
+      }
+    }
+  }
+
+  // Helper: sincroniza preço atualizado em marketplace_listings imediatamente para manter tela e robô sempre alinhados
+  const syncListingPriceInDb = async (platform, itemId, patchFields) => {
+    try {
+      await supaFetch(
+        `marketplace_listings?platform=eq.${encodeURIComponent(platform)}&ml_item_id=eq.${encodeURIComponent(String(itemId))}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({ ...patchFields, updated_at: nowIso })
+        }
+      );
+    } catch {
+      // silencioso
+    }
+  };
+
+  // 2.2. Expande anúncios em alvos de avaliação:
+  // - Shopee com variações (ex: 25 peças FT-111 vs 50 peças FT-112): avalia CADA variação pela sua própria FT e custo!
+  // - ML e Shopee simples: 1 alvo por anúncio (no ML, se houver variações com FTs diferentes, usa a FT de maior piso!)
+  const evalTargets = [];
   for (const listing of activeListings) {
-    if (effectiveMode === 'auto' && Date.now() >= loopDeadlineMs) break;
     const ch = listing.platform === 'shopee' ? 'shopee' : 'ml';
     if (!cfg.channels[ch]) continue;
+    const vars = Array.isArray(listing.variations) ? listing.variations : [];
+
+    if (ch === 'shopee' && vars.length > 0) {
+      vars.forEach((v) => {
+        const varFtId = String(v.ft_id || listing.ft_id || '').split('__var__')[0];
+        const modelId = Number(v.model_id || v.id || 0);
+        if (!varFtId || varFtId === '__IGNORED__' || !modelId) return;
+        evalTargets.push({
+          ch,
+          listing,
+          variation: v,
+          modelId,
+          ftId: varFtId,
+          displayTitle: `${listing.title || varFtId} (${v.name || v.label || varFtId})`,
+          origPrice: Number(v.price || listing.price || 0),
+          currentPrice: Number(v.price_promo || v.price || listing.price_promo || listing.price || 0),
+          stock: Number(v.stock_ml ?? v.stock ?? listing.stock_ml ?? 0),
+          itemActionKey: `shopee__${listing.ml_item_id}__${modelId}`,
+          historySuffix: `${listing.ml_item_id}_${modelId}`
+        });
+      });
+    } else {
+      const parentFtId = listing.ft_id ? String(listing.ft_id).split('__var__')[0] : null;
+      if (!parentFtId || parentFtId === '__IGNORED__') continue;
+      // No ML, coleta também FTs de variações se existirem para proteger pelo maior piso
+      const candidateFtIds = Array.from(
+        new Set([
+          parentFtId,
+          ...vars.map((v) => String(v.ft_id || '').split('__var__')[0]).filter((x) => x && x !== '__IGNORED__')
+        ])
+      );
+      evalTargets.push({
+        ch,
+        listing,
+        variation: null,
+        modelId: null,
+        ftId: parentFtId,
+        candidateFtIds,
+        displayTitle: listing.title || parentFtId,
+        origPrice: Number(listing.price || 0),
+        currentPrice: Number(listing.price_promo || listing.price || 0),
+        stock: Number(listing.stock_ml ?? 0),
+        itemActionKey: `${ch}__${listing.ml_item_id}`,
+        historySuffix: String(listing.ml_item_id)
+      });
+    }
+  }
+
+  for (const target of evalTargets) {
+    if (effectiveMode === 'auto' && Date.now() >= loopDeadlineMs) break;
+    const { ch, listing, variation, modelId, itemActionKey, historySuffix } = target;
     if (actionsByChannel[ch] >= maxItems) continue;
 
-    const ftId = listing.ft_id ? String(listing.ft_id).split('__var__')[0] : null;
-    if (!ftId || ftId === '__IGNORED__') continue;
+    let ftId = target.ftId;
     if (excludedSet.has(ftId.toUpperCase()) || excludedSet.has(String(listing.ml_item_id).toUpperCase())) continue;
 
-    const ftData = ftsDataMap.get(ftId);
+    let ftData = ftsDataMap.get(ftId);
     if (!ftData) continue;
 
     const chDef = channelDefaultsByCh.get(ch) || null;
-    const ov = (ch === 'shopee' ? shopeeOverridesByFt : mlOverridesByFt).get(ftId)?.settings || null;
-    const currentPrice = Number(listing.price_promo || listing.price || 0);
+    let ov = (ch === 'shopee' ? shopeeOverridesByFt : mlOverridesByFt).get(ftId)?.settings || null;
+    let currentPrice = target.currentPrice;
+    let liveOrigPrice = target.origPrice;
+    let liveActiveMlPromo = null;
+    let liveCandMlPromo = null;
+
+    // Para ML: exige preço AO VIVO do Mercado Livre antes de qualquer decisão!
+    if (ch === 'ml' && mlToken?.access_token) {
+      const liveItem = liveMlItemMap.get(String(listing.ml_item_id));
+      if (!liveItem) continue; // Sem leitura ao vivo: NUNCA agir em cima de cache antigo!
+      if (liveItem.status && liveItem.status !== 'active') continue;
+      const mlLivePrice = Number(liveItem.price || 0);
+      const mlLiveOrig = Number(liveItem.original_price || mlLivePrice || 0);
+      if (!(mlLivePrice > 0)) continue;
+
+      currentPrice = mlLivePrice;
+      liveOrigPrice = mlLiveOrig > mlLivePrice ? mlLiveOrig : mlLivePrice;
+
+      // Mantém marketplace_listings atualizado se o preço no ML mudou desde a última sincronização
+      const dbPrice = Number(listing.price || 0);
+      const dbPromo = listing.price_promo ? Number(listing.price_promo) : null;
+      const expectedDbPrice = liveOrigPrice;
+      const expectedDbPromo = liveOrigPrice > mlLivePrice + 0.01 ? mlLivePrice : null;
+      if (Math.abs(dbPrice - expectedDbPrice) > 0.02 || (dbPromo || 0) !== (expectedDbPromo || 0)) {
+        listing.price = expectedDbPrice;
+        listing.price_promo = expectedDbPromo;
+        await syncListingPriceInDb('ml', listing.ml_item_id, {
+          price: expectedDbPrice,
+          price_promo: expectedDbPromo,
+          stock_ml: liveItem.available_quantity ?? listing.stock_ml
+        });
+      }
+    }
+
     if (!(currentPrice > 0)) continue;
 
-    const metrics = computeChannelPriceMetrics(
+    // Se ML tiver múltiplas FTs nas variações, calcula pelo maior Preço Piso para nunca furar nenhuma variação
+    let metrics = computeChannelPriceMetrics(
       ftData,
       chDef,
       ov,
@@ -1977,22 +2107,35 @@ async function runAutopilotCycle({
       cfg.minMarginPerc,
       cfg.targetHealthyMarginPerc
     );
+    if (ch === 'ml' && Array.isArray(target.candidateFtIds) && target.candidateFtIds.length > 1) {
+      for (const altFtId of target.candidateFtIds) {
+        const altFt = ftsDataMap.get(altFtId);
+        if (!altFt) continue;
+        const altOv = mlOverridesByFt.get(altFtId)?.settings || null;
+        const altM = computeChannelPriceMetrics(altFt, chDef, altOv, ch, currentPrice, cfg.minMarginPerc, cfg.targetHealthyMarginPerc);
+        if (altM && (!metrics || altM.precoPiso > metrics.precoPiso)) {
+          metrics = altM;
+          ftId = altFtId;
+          ftData = altFt;
+          ov = altOv;
+        }
+      }
+    }
     if (!metrics || !(metrics.precoPiso > 0)) continue;
 
-    const stock = Number(listing.stock_ml ?? getFtStockTotalServer(ftData) ?? 0);
+    const stock = Number(target.stock ?? getFtStockTotalServer(ftData) ?? 0);
     const lastSaleMs =
-      lastSaleByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
       lastSaleByKey.get(`${ch}__ft__${ftId}`) ||
+      lastSaleByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
       null;
     const daysSinceLastSale = lastSaleMs
       ? Math.floor((nowMs - lastSaleMs) / (24 * 60 * 60 * 1000))
       : 999;
     const sales15d =
-      sales15dByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
       sales15dByKey.get(`${ch}__ft__${ftId}`) ||
+      sales15dByKey.get(`${ch}__id__${listing.ml_item_id}`) ||
       0;
 
-    const itemActionKey = `${ch}__${listing.ml_item_id}`;
     const lastActMs = lastActionByItem[itemActionKey] ? new Date(lastActionByItem[itemActionKey]).getTime() : 0;
     const inCooldown = lastActMs > 0 && nowMs - lastActMs < cooldownMs;
 
@@ -2058,13 +2201,13 @@ async function runAutopilotCycle({
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
           const itemUrlEnc = encodeURIComponent(listing.ml_item_id);
 
-          // 1. Consulta estado atual das promoções ANTES de qualquer DELETE
+          // 1. Consulta estado atual das promoções ANTES de qualquer alteração
           const prResp = await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?app_version=v2`, { headers: mlHeaders });
           const prData = prResp.ok ? await prResp.json().catch(() => []) : [];
           const promos = Array.isArray(prData) ? prData : (prData?.results || []);
-          const activePd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started');
-          const candPd = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
-          const origPrice = Number(activePd?.original_price || listing.price || 0);
+          liveActiveMlPromo = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started');
+          liveCandMlPromo = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
+          const origPrice = Number(liveActiveMlPromo?.original_price || liveOrigPrice || currentPrice || 0);
           const discOffOrigPerc = origPrice > 0 ? ((origPrice - proposedPrice) / origPrice) * 100 : 0;
 
           const postPriceDiscount = async (dealPrice) =>
@@ -2079,9 +2222,9 @@ async function runAutopilotCycle({
               })
             });
 
-          if (!activePd) {
+          if (!liveActiveMlPromo) {
             // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 5.5% (ou subindo preço), altera preço normal direto via PUT /items/{id}
-            if (!candPd || discOffOrigPerc < 5.5 || (candPd.max_discounted_price && proposedPrice > Number(candPd.max_discounted_price) + 0.01)) {
+            if (!liveCandMlPromo || discOffOrigPerc < 5.5 || (liveCandMlPromo.max_discounted_price && proposedPrice > Number(liveCandMlPromo.max_discounted_price) + 0.01)) {
               const putResp = await fetch(`${ML_API_BASE}/items/${itemUrlEnc}`, {
                 method: 'PUT',
                 headers: mlHeaders,
@@ -2091,16 +2234,22 @@ async function runAutopilotCycle({
                 const errTxt = await putResp.text().catch(() => '');
                 throw new Error(`ML recusou preço direto (${putResp.status}): ${errTxt.slice(0, 160)}`);
               }
+              listing.price = proposedPrice;
+              listing.price_promo = null;
+              await syncListingPriceInDb('ml', listing.ml_item_id, { price: proposedPrice, price_promo: null });
             } else {
               const postResp = await postPriceDiscount(proposedPrice);
               if (!postResp.ok) {
                 const errTxt = await postResp.text().catch(() => '');
                 throw new Error(`ML recusou promoção (${postResp.status}): ${errTxt.slice(0, 160)}`);
               }
+              listing.price = origPrice;
+              listing.price_promo = proposedPrice;
+              await syncListingPriceInDb('ml', listing.ml_item_id, { price: origPrice, price_promo: proposedPrice });
             }
           } else {
             // Já existe PRICE_DISCOUNT ativa: só substitui se desconto >= 5.5% e com ROLLBACK automático se falhar
-            const prevPromoPrice = Number(activePd.price || listing.price_promo || 0);
+            const prevPromoPrice = Number(liveActiveMlPromo.price || currentPrice || 0);
             if (discOffOrigPerc < 5.5) {
               throw new Error(
                 `Desconto resultante (${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML para manter o preço riscado.`
@@ -2131,24 +2280,29 @@ async function runAutopilotCycle({
               }
               throw new Error(`ML recusou promoção (${postResp.status}, promo anterior restaurada): ${errTxt.slice(0, 160)}`);
             }
+            listing.price = origPrice;
+            listing.price_promo = proposedPrice;
+            await syncListingPriceInDb('ml', listing.ml_item_id, { price: origPrice, price_promo: proposedPrice });
           }
         } else if (ch === 'shopee' && shopeeToken?.access_token) {
           if (!activeShopeeDiscountId) {
             throw new Error('Nenhuma campanha de desconto ativa na Shopee para aplicar o novo preço.');
           }
-          const origPrice = Number(listing.price || 0);
+          const origPrice = Number(liveOrigPrice || 0);
           if (origPrice <= proposedPrice) {
             throw new Error(`Preço de cadastro na Shopee (R$ ${origPrice.toFixed(2)}) é menor/igual ao alvo (R$ ${proposedPrice.toFixed(2)}). Ajuste manual necessário.`);
           }
-          const hasVars = Array.isArray(listing.variations) && listing.variations.length > 0;
-          const itemPayload = hasVars
+          // IMPORTANTE: quando for variação específica (modelId), envia SOMENTE aquele model_id — nunca sobrescreve outras variações/FTs!
+          const itemPayload = modelId
             ? {
                 item_id: Number(listing.ml_item_id),
                 purchase_limit: 0,
-                model_list: listing.variations.map((v) => ({
-                  model_id: Number(v.model_id || v.id),
-                  model_promotion_price: proposedPrice
-                }))
+                model_list: [
+                  {
+                    model_id: Number(modelId),
+                    model_promotion_price: proposedPrice
+                  }
+                ]
               }
             : {
                 item_id: Number(listing.ml_item_id),
@@ -2165,17 +2319,30 @@ async function runAutopilotCycle({
           if (Array.isArray(errList) && errList.length > 0) {
             throw new Error(errList.map((e) => e.fail_message || e.fail_error).join(' | '));
           }
+
+          // Atualiza imediatamente o preço promocional em marketplace_listings
+          if (modelId && Array.isArray(listing.variations)) {
+            listing.variations = listing.variations.map((v) =>
+              Number(v.model_id || v.id) === Number(modelId)
+                ? { ...v, price_promo: proposedPrice }
+                : v
+            );
+            await syncListingPriceInDb('shopee', listing.ml_item_id, { variations: listing.variations });
+          } else {
+            listing.price_promo = proposedPrice;
+            await syncListingPriceInDb('shopee', listing.ml_item_id, { price_promo: proposedPrice });
+          }
         }
         lastActionByItem[itemActionKey] = nowIso;
       } catch (applyErr) {
         status = 'blocked_manual';
         errorNote = applyErr?.message || String(applyErr);
         addManualTask({
-          id: `blocked_${ch}_${listing.ml_item_id}`,
+          id: `blocked_${ch}_${historySuffix}`,
           channel: ch,
           ftId,
           mlItemId: listing.ml_item_id,
-          title: listing.title || ftId,
+          title: target.displayTitle || ftId,
           type: 'price_blocked',
           severity: actionType === 'protect_floor' ? 'high' : 'medium',
           description: `Piloto Automático tentou ajustar de R$ ${currentPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)}, mas a plataforma recusou: ${errorNote}`,
@@ -2185,13 +2352,14 @@ async function runAutopilotCycle({
     }
 
     newActions.push({
-      id: `${nowMs}_${ch}_${listing.ml_item_id}`,
+      id: `${nowMs}_${ch}_${historySuffix}`,
       date: nowIso,
       mode: effectiveMode,
       channel: ch,
       ftId,
       mlItemId: listing.ml_item_id,
-      title: listing.title || ftData.nomePeca || ftId,
+      modelId: modelId || null,
+      title: target.displayTitle || ftData.nomePeca || ftId,
       actionType,
       fromPrice: currentPrice,
       toPrice: proposedPrice,
