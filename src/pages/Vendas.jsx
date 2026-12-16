@@ -144,7 +144,7 @@ export default function Vendas() {
     } catch {}
     return {
       noAr: true,
-      statusAtivo: true,
+      destaqueSite: true,
       regras: true,
       id: true,
       produto: true,
@@ -163,7 +163,7 @@ export default function Vendas() {
 
   const toggleColumnVisibility = (colKey) => {
     setVisibleColumns(prev => {
-      const next = { ...prev, [colKey]: !prev[colKey] };
+      const next = { ...prev, [colKey]: prev[colKey] === false ? true : false };
       try {
         localStorage.setItem('vendas_visible_columns', JSON.stringify(next));
       } catch {}
@@ -1221,6 +1221,37 @@ export default function Vendas() {
     setOverrides(nov);
   };
 
+  const handleToggleDestaqueSite = async (ftId) => {
+    const nov = { ...overrides };
+    if (!nov.site) nov.site = {};
+    const currentOps = nov.site[ftId] || {};
+    const newVal = !currentOps.destaqueLoja;
+
+    const finalOps = { ...currentOps };
+    if (newVal) {
+      finalOps.destaqueLoja = true;
+    } else {
+      delete finalOps.destaqueLoja;
+    }
+
+    if (Object.keys(finalOps).length === 0) {
+      delete nov.site[ftId];
+      setOverrides(nov);
+      await supaWrite('ecommerce_overrides', 'DELETE', null, {
+        channel_id: 'site',
+        ft_id: ftId
+      });
+    } else {
+      nov.site[ftId] = finalOps;
+      setOverrides(nov);
+      await supaWrite('ecommerce_overrides', 'POST', {
+        channel_id: 'site',
+        ft_id: ftId,
+        settings: finalOps
+      }, {}, 'channel_id,ft_id');
+    }
+  };
+
   const handleOpenOverride = (ft) => {
     const merged = getFtWithOverrides(ft);
     setEditingOverride({ ftBase: ft, customData: merged });
@@ -2106,7 +2137,7 @@ export default function Vendas() {
                         </div>
                         {[
                           { key: 'noAr', label: 'No Ar' },
-                          { key: 'statusAtivo', label: 'Status (✅)' },
+                          { key: 'destaqueSite', label: 'Destaque Site (⭐)' },
                           { key: 'regras', label: 'Regras (⚙️)' },
                           { key: 'id', label: 'ID' },
                           { key: 'produto', label: 'Produto' },
@@ -2144,7 +2175,15 @@ export default function Vendas() {
                 <tr>
                   <th style={{textAlign: 'center'}}><input type="checkbox" onChange={toggleSelectAll} checked={selectedFts.length === savedFts.length && savedFts.length > 0} /></th>
                   {visibleColumns.noAr !== false && <th style={{textAlign: 'center', width: '50px'}} title="Marcar se o produto está cadastrado à venda nesta plataforma">No Ar</th>}
-                  {visibleColumns.statusAtivo !== false && <th style={{textAlign: 'center', width: '40px'}} title="Status Ativo na Plataforma">✅</th>}
+                  {visibleColumns.destaqueSite !== false && (
+                    <th
+                      onClick={() => handleMainSort('destaqueSite')}
+                      style={{ textAlign: 'center', width: '64px', cursor: 'pointer', userSelect: 'none', color: '#D97706' }}
+                      title="Marcar produto como Destaque na página inicial do Site (aem3d.com.br) — clique para ordenar"
+                    >
+                      ⭐ Dest.{renderMainSortArrow('destaqueSite')}
+                    </th>
+                  )}
                   {visibleColumns.regras !== false && <th style={{textAlign: 'center', width: '40px'}} title="Regras Customizadas no Canal">⚙️</th>}
                   {visibleColumns.id !== false && <th className="col-id" onClick={() => handleMainSort('id')} style={{cursor: 'pointer', userSelect: 'none'}} title="Clique para ordenar por ID">ID{renderMainSortArrow('id')}</th>}
                   {visibleColumns.produto !== false && <th className="col-product" onClick={() => handleMainSort('nome')} style={{cursor: 'pointer', userSelect: 'none'}} title="Clique para ordenar por Produto">Produto{renderMainSortArrow('nome')}</th>}
@@ -2182,6 +2221,12 @@ export default function Vendas() {
 
                   if (mainSort.key) {
                     const mult = mainSort.dir === 'desc' ? -1 : 1;
+                    if (mainSort.key === 'destaqueSite') {
+                      const dA = overrides.site?.[a.indiceFt]?.destaqueLoja ? 1 : 0;
+                      const dB = overrides.site?.[b.indiceFt]?.destaqueLoja ? 1 : 0;
+                      if (dA !== dB) return mult * (dA - dB);
+                      return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
+                    }
                     if (mainSort.key === 'id') return mult * (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
                     if (mainSort.key === 'nome') return mult * (a.nomePeca || '').localeCompare(b.nomePeca || '');
                     if (mainSort.key === 'peso') {
@@ -2229,6 +2274,7 @@ export default function Vendas() {
                   const qty = getChannelQty(baseFt.indiceFt);
                   const precoRealVenda = effectiveFt.precoRealAtivo;
                   const isCadastrado = !!overrides[activeChannel]?.[baseFt.indiceFt]?.cadastrado;
+                  const isDestaqueSite = !!overrides.site?.[baseFt.indiceFt]?.destaqueLoja;
                   const customKeys = Object.keys(overrides[activeChannel]?.[baseFt.indiceFt] || {}).filter(k => k !== 'cadastrado');
                   const hasCustom = customKeys.length > 0;
                   const pesoUnit = (parseNumber(baseFt.pesoGramas) / Math.max(1, parseNumber(baseFt.quantidade))).toFixed(1);
@@ -2255,7 +2301,7 @@ export default function Vendas() {
                       : (CHANNELS.find(c => c.id === activeChannel)?.label || 'Canal');
                   const leadingColsCount = 1
                     + (visibleColumns.noAr !== false ? 1 : 0)
-                    + (visibleColumns.statusAtivo !== false ? 1 : 0)
+                    + (visibleColumns.destaqueSite !== false ? 1 : 0)
                     + (visibleColumns.regras !== false ? 1 : 0)
                     + (visibleColumns.id !== false ? 1 : 0);
                   const middleColsCount = (activeChannel === 'site' && visibleColumns.categorias !== false ? 1 : 0)
@@ -2281,9 +2327,15 @@ export default function Vendas() {
                           />
                         </td>
                       )}
-                      {visibleColumns.statusAtivo !== false && (
-                        <td style={{textAlign: 'center', width: '40px'}}>
-                          {isCadastrado ? <span className="override-badge" style={{marginLeft: 0, background: 'rgba(16, 185, 129, 0.15)', color: '#059669', borderColor: '#059669', padding: '2px 5px'}} title="Produto ativo/cadastrado nesta plataforma">✅</span> : <span style={{color: 'var(--border-color)', fontSize: '0.75rem'}}>—</span>}
+                      {visibleColumns.destaqueSite !== false && (
+                        <td style={{ textAlign: 'center', width: '64px' }}>
+                          <input
+                            type="checkbox"
+                            checked={isDestaqueSite}
+                            onChange={() => handleToggleDestaqueSite(baseFt.indiceFt)}
+                            title={isDestaqueSite ? '⭐ Em destaque no Site (clique para remover dos destaques)' : 'Marcar como Destaque no Site (aem3d.com.br)'}
+                            style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: '#F59E0B' }}
+                          />
                         </td>
                       )}
                       {visibleColumns.regras !== false && (
