@@ -1581,8 +1581,9 @@ async function autoRenewMlPromos(mlToken, allListings = [], guardCtx = {}) {
     return { checked: false, reason: 'scheduled_daily_03h' };
   }
 
+  // Varre TODOS os anúncios ativos do ML (não só os que já têm price_promo salvo no banco!)
   const mlRows = (allListings || []).filter(
-    (l) => l.platform === 'ml' && l.status === 'active' && l.ml_item_id && Number(l.price_promo || 0) > 0
+    (l) => l.platform === 'ml' && (!l.status || l.status === 'active') && l.ml_item_id
   );
   if (mlRows.length === 0) return { checked: true, renewed: 0 };
 
