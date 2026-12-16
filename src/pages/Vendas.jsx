@@ -2174,7 +2174,15 @@ export default function Vendas() {
               <thead>
                 <tr>
                   <th style={{textAlign: 'center'}}><input type="checkbox" onChange={toggleSelectAll} checked={selectedFts.length === savedFts.length && savedFts.length > 0} /></th>
-                  {visibleColumns.noAr !== false && <th style={{textAlign: 'center', width: '50px'}} title="Marcar se o produto está cadastrado à venda nesta plataforma">No Ar</th>}
+                  {visibleColumns.noAr !== false && (
+                    <th
+                      onClick={() => handleMainSort('noAr')}
+                      style={{ textAlign: 'center', width: '58px', cursor: 'pointer', userSelect: 'none' }}
+                      title="Clique para ordenar por No Ar (ativos primeiro / inativos primeiro)"
+                    >
+                      No Ar{renderMainSortArrow('noAr')}
+                    </th>
+                  )}
                   {visibleColumns.destaqueSite !== false && (
                     <th
                       onClick={() => handleMainSort('destaqueSite')}
@@ -2184,12 +2192,24 @@ export default function Vendas() {
                       ⭐ Dest.{renderMainSortArrow('destaqueSite')}
                     </th>
                   )}
-                  {visibleColumns.regras !== false && <th style={{textAlign: 'center', width: '40px'}} title="Regras Customizadas no Canal">⚙️</th>}
+                  {visibleColumns.regras !== false && (
+                    <th
+                      onClick={() => handleMainSort('regras')}
+                      style={{ textAlign: 'center', width: '48px', cursor: 'pointer', userSelect: 'none' }}
+                      title="Regras Customizadas no Canal — clique para ordenar"
+                    >
+                      ⚙️{renderMainSortArrow('regras')}
+                    </th>
+                  )}
                   {visibleColumns.id !== false && <th className="col-id" onClick={() => handleMainSort('id')} style={{cursor: 'pointer', userSelect: 'none'}} title="Clique para ordenar por ID">ID{renderMainSortArrow('id')}</th>}
                   {visibleColumns.produto !== false && <th className="col-product" onClick={() => handleMainSort('nome')} style={{cursor: 'pointer', userSelect: 'none'}} title="Clique para ordenar por Produto">Produto{renderMainSortArrow('nome')}</th>}
                   {activeChannel === 'site' && visibleColumns.categorias !== false && (
-                    <th style={{ minWidth: '170px' }} title="Categorias vinculadas na loja virtual">
-                      Categorias no Site
+                    <th
+                      onClick={() => handleMainSort('categorias')}
+                      style={{ minWidth: '170px', cursor: 'pointer', userSelect: 'none' }}
+                      title="Categorias vinculadas na loja virtual — clique para ordenar"
+                    >
+                      Categorias no Site{renderMainSortArrow('categorias')}
                     </th>
                   )}
                   {visibleColumns.peso !== false && <th className="col-time" onClick={() => handleMainSort('peso')} style={{cursor: 'pointer', userSelect: 'none'}} title="Clique para ordenar por Peso">Peso{renderMainSortArrow('peso')}</th>}
@@ -2221,10 +2241,36 @@ export default function Vendas() {
 
                   if (mainSort.key) {
                     const mult = mainSort.dir === 'desc' ? -1 : 1;
+                    if (mainSort.key === 'noAr') {
+                      const nA = overrides[activeChannel]?.[a.indiceFt]?.cadastrado ? 1 : 0;
+                      const nB = overrides[activeChannel]?.[b.indiceFt]?.cadastrado ? 1 : 0;
+                      if (nA !== nB) return mult * (nA - nB);
+                      return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
+                    }
                     if (mainSort.key === 'destaqueSite') {
                       const dA = overrides.site?.[a.indiceFt]?.destaqueLoja ? 1 : 0;
                       const dB = overrides.site?.[b.indiceFt]?.destaqueLoja ? 1 : 0;
                       if (dA !== dB) return mult * (dA - dB);
+                      return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
+                    }
+                    if (mainSort.key === 'regras') {
+                      const rA = Object.keys(overrides[activeChannel]?.[a.indiceFt] || {}).filter(k => k !== 'cadastrado').length > 0 ? 1 : 0;
+                      const rB = Object.keys(overrides[activeChannel]?.[b.indiceFt] || {}).filter(k => k !== 'cadastrado').length > 0 ? 1 : 0;
+                      if (rA !== rB) return mult * (rA - rB);
+                      return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
+                    }
+                    if (mainSort.key === 'categorias') {
+                      const catNameMap = new Map(lojaCategorias.map(c => [c.id, c.nome || c.id]));
+                      const getCatLabel = (ft) => {
+                        const ids = Array.isArray(overrides.site?.[ft.indiceFt]?.categoriasLoja) ? overrides.site[ft.indiceFt].categoriasLoja : [];
+                        return ids.map(id => catNameMap.get(id) || id).sort().join(', ');
+                      };
+                      const cA = getCatLabel(a);
+                      const cB = getCatLabel(b);
+                      const hasA = cA ? 1 : 0;
+                      const hasB = cB ? 1 : 0;
+                      if (hasA !== hasB) return mult * (hasA - hasB);
+                      if (cA !== cB) return cA.localeCompare(cB);
                       return (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
                     }
                     if (mainSort.key === 'id') return mult * (a.indiceFt || '').localeCompare(b.indiceFt || '', undefined, { numeric: true });
