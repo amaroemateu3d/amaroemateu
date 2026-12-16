@@ -106,6 +106,31 @@ const parseN = (v) => {
   return isNaN(n) ? 0 : n;
 };
 
+const getVarStock = (v) =>
+  Math.max(0, Number(v?.estoqueGalpao || 0) + Number(v?.estoqueCasa || 0));
+
+const getFtStockInfo = (ft, variacaoId = '') => {
+  if (!ft || ft.isOrcamento || String(ft.indiceFt || '').startsWith('ORC-') || String(ft.indiceFt || '').startsWith('CFT-')) {
+    return { isTracked: false, total: 0, available: 0, vars: [] };
+  }
+  const vars = Array.isArray(ft.variacoesEstoque) ? ft.variacoesEstoque : [];
+  if (vars.length > 0) {
+    const total = vars.reduce((acc, v) => acc + getVarStock(v), 0);
+    const matched = variacaoId ? vars.find((v) => String(v.id) === String(variacaoId)) : null;
+    const available = matched ? getVarStock(matched) : total;
+    return { isTracked: true, total, available, vars, matchedVar: matched || null };
+  }
+  const total = Math.max(
+    0,
+    Number(
+      ft.estoque !== undefined && ft.estoque !== null
+        ? ft.estoque
+        : Number(ft.estoqueGalpao || 0) + Number(ft.estoqueCasa || 0)
+    )
+  );
+  return { isTracked: true, total, available: total, vars: [], matchedVar: null };
+};
+
 
 const BLANK_CLIENTE = {
   nome: '',
@@ -140,7 +165,7 @@ const openPrintWindow = (pedido, tenant = {}) => {
     <tr class="${i % 2 === 0 ? 'row-even' : ''}">
       <td class="cell-center text-muted">${i + 1}</td>
       <td class="cell-id">${it.indiceFt}</td>
-      <td class="cell-name">${it.nomePeca}</td>
+      <td class="cell-name">${it.nomePeca}${it.variacaoNome ? ` <span style="color:#6D28D9;font-weight:700;">(${it.variacaoNome})</span>` : ''}</td>
       <td class="cell-right text-muted">R$ ${fmt(it.precoUnit)}</td>
       <td class="cell-center cell-bold">${it.qtd}</td>
       <td class="cell-right cell-bold">R$ ${fmt(parseN(it.precoUnit) * parseN(it.qtd))}</td>
@@ -458,6 +483,9 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
           _uid: Math.random().toString(36).substring(2, 9),
           indiceFt: savedItem.indiceFt,
           nomePeca: savedItem.nomePeca || 'Item Excluído',
+          variacaoId: savedItem.variacaoId || '',
+          variacaoNome: savedItem.variacaoNome || '',
+          estoqueBaixadoQtd: Number(savedItem.estoqueBaixadoQtd || 0),
           custoBase: realCusto,
           precoUnit: savedItem.precoUnit || 0,
           qtd: savedItem.qtd || 1,
@@ -483,7 +511,16 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
   }, [fts, searchTerm]);
 
   const handleAddFtFromSearch = (ft) => {
-    const existingIdx = itens.findIndex(it => it.indiceFt === ft.indiceFt);
+    const vars = Array.isArray(ft.variacoesEstoque) ? ft.variacoesEstoque : [];
+    const defaultVar = vars.length > 0
+      ? (vars.find((v) => getVarStock(v) > 0) || vars[0])
+      : null;
+    const defaultVarId = defaultVar ? String(defaultVar.id) : '';
+    const defaultVarNome = defaultVar ? String(defaultVar.nome || '') : '';
+
+    const existingIdx = itens.findIndex(
+      (it) => it.indiceFt === ft.indiceFt && String(it.variacaoId || '') === defaultVarId
+    );
     if (existingIdx >= 0) {
       setItens(prev => {
         const next = [...prev];
@@ -506,6 +543,9 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
           _uid: Math.random().toString(36).substring(2, 9),
           indiceFt: ft.indiceFt,
           nomePeca: ft.nomePeca || 'Sem Nome',
+          variacaoId: defaultVarId,
+          variacaoNome: defaultVarNome,
+          estoqueBaixadoQtd: 0,
           custoBase: realCusto,
           precoUnit: defaultPreco,
           margemRaw: realCusto > 0 ? m.toFixed(2) : undefined,
@@ -793,6 +833,10 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                           const sugPreco = ft.isOrcamento
                             ? (ft.precoSugerido || 0)
                             : (parseN(ft._custoFinal) || 0) * m;
+                          const stInfo = getFtStockInfo(ft);
+                          const varsPreview = stInfo.vars.length > 0
+                            ? stInfo.vars.slice(0, 4).map((v) => `${v.nome}: ${getVarStock(v)}`).join(' • ')
+                            : '';
                           return (
                             <div
                               key={ft.indiceFt}
@@ -809,9 +853,30 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                                 {ft.indiceFt}
                               </span>
                               <div className="sr-name">
-                                <div style={{ fontWeight: 700 }}>{ft.nomePeca}</div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <span style={{ fontWeight: 700 }}>{ft.nomePeca}</span>
+                                  {stInfo.isTracked ? (
+                                    <span
+                                      style={{
+                                        fontSize: '0.7rem',
+                                        fontWeight: 800,
+                                        padding: '2px 7px',
+                                        borderRadius: '999px',
+                                        background: stInfo.total > 0 ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.12)',
+                                        color: stInfo.total > 0 ? '#047857' : '#DC2626',
+                                      }}
+                                    >
+                                      📦 {stInfo.total > 0 ? `${stInfo.total} un em estoque` : '0 un (produzir)'}
+                                    </span>
+                                  ) : (
+                                    <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(245, 158, 11, 0.14)', color: '#B45309' }}>
+                                      📐 Sob encomenda
+                                    </span>
+                                  )}
+                                </div>
                                 <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
                                   Custo: R$ {fmt(ft._custoFinal || 0)} • Sugerido: R$ {fmt(sugPreco)}
+                                  {varsPreview ? ` • 🎨 ${varsPreview}` : ''}
                                   {jaNoPedido ? ` • Já no pedido (${jaNoPedido.qtd} un.)` : ''}
                                 </div>
                               </div>
@@ -871,6 +936,7 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                     <tr>
                       <th style={{ width: '75px' }}>ID</th>
                       <th>Nome do Produto</th>
+                      <th style={{ width: '115px', textAlign: 'center' }}>Estoque</th>
                       <th style={{ width: '105px', textAlign: 'right' }}>Custo Prod.</th>
                       <th style={{ width: '95px', textAlign: 'center' }}>Tempo Unit.</th>
                       <th style={{ width: '95px', textAlign: 'center' }}>Margem (x)</th>
@@ -907,6 +973,8 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                       const custoBase = realCustoRow;
                       const lucroUnit = precoComDesc - custoBase;
                       const lucroTotal = lucroUnit * qty;
+                      const stInfo = getFtStockInfo(ftOriginal, it.variacaoId);
+                      const faltamProduzir = stInfo.isTracked ? Math.max(0, qty - stInfo.available) : 0;
 
                       return (
                         <tr key={it._uid} className="row-active">
@@ -916,34 +984,133 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                             </span>
                           </td>
                           <td>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}>
-                              <span>{it.nomePeca}</span>
-                              {it.indiceFt?.startsWith('CFT-') && it._rawOrcData && (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="btn-icon"
-                                    title="Editar Custos do Produto Customizado"
-                                    onClick={() => {
-                                      setEditingCft(it);
-                                      setShowCustomModal(true);
-                                    }}
-                                    style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-primary)' }}
-                                  >
-                                    <Edit2 size={14} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn-icon"
-                                    title="Excluir Produto Customizado do Sistema"
-                                    onClick={() => handleDeleteCft(it)}
-                                    style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#EF4444' }}
-                                  >
-                                    <Trash2 size={14} />
-                                  </button>
-                                </>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}>
+                                <span>{it.nomePeca}</span>
+                                {it.indiceFt?.startsWith('CFT-') && it._rawOrcData && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn-icon"
+                                      title="Editar Custos do Produto Customizado"
+                                      onClick={() => {
+                                        setEditingCft(it);
+                                        setShowCustomModal(true);
+                                      }}
+                                      style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-primary)' }}
+                                    >
+                                      <Edit2 size={14} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-icon"
+                                      title="Excluir Produto Customizado do Sistema"
+                                      onClick={() => handleDeleteCft(it)}
+                                      style={{ padding: '4px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#EF4444' }}
+                                    >
+                                      <Trash2 size={14} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                              {stInfo.vars.length > 0 && (
+                                <select
+                                  value={it.variacaoId || ''}
+                                  onChange={(e) => {
+                                    const chosenVar = stInfo.vars.find((v) => String(v.id) === String(e.target.value));
+                                    setItens((prev) => {
+                                      const next = [...prev];
+                                      next[originalIdx] = {
+                                        ...next[originalIdx],
+                                        variacaoId: chosenVar ? String(chosenVar.id) : '',
+                                        variacaoNome: chosenVar ? String(chosenVar.nome || '') : '',
+                                      };
+                                      return next;
+                                    });
+                                  }}
+                                  style={{
+                                    maxWidth: '210px',
+                                    padding: '3px 7px',
+                                    borderRadius: '6px',
+                                    border: '1px solid rgba(124, 58, 237, 0.35)',
+                                    background: 'var(--bg-primary)',
+                                    color: '#6D28D9',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  {stInfo.vars.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      🎨 {v.nome} ({getVarStock(v)} un)
+                                    </option>
+                                  ))}
+                                </select>
                               )}
                             </div>
+                          </td>
+                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                            {!stInfo.isTracked ? (
+                              <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                                Sob encomenda
+                              </span>
+                            ) : stInfo.available >= qty ? (
+                              <div>
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 800,
+                                    background: 'rgba(16, 185, 129, 0.14)',
+                                    color: '#047857',
+                                  }}
+                                >
+                                  📦 {stInfo.available} un
+                                </span>
+                                <div style={{ fontSize: '0.66rem', color: '#059669', fontWeight: 700, marginTop: '2px' }}>
+                                  ✅ Pronta entrega
+                                </div>
+                              </div>
+                            ) : stInfo.available > 0 ? (
+                              <div>
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 800,
+                                    background: 'rgba(245, 158, 11, 0.16)',
+                                    color: '#B45309',
+                                  }}
+                                >
+                                  📦 {stInfo.available} un
+                                </span>
+                                <div style={{ fontSize: '0.66rem', color: '#D97706', fontWeight: 700, marginTop: '2px' }}>
+                                  ⚠️ Produzir +{faltamProduzir}
+                                </div>
+                              </div>
+                            ) : (
+                              <div>
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    fontSize: '0.73rem',
+                                    fontWeight: 800,
+                                    background: 'rgba(239, 68, 68, 0.12)',
+                                    color: '#DC2626',
+                                  }}
+                                >
+                                  📦 0 un
+                                </span>
+                                <div style={{ fontSize: '0.66rem', color: '#DC2626', fontWeight: 700, marginTop: '2px' }}>
+                                  Produzir {qty} un
+                                </div>
+                              </div>
+                            )}
                           </td>
                           <td className="cost-cell" style={{ textAlign: 'right' }}>R$ {fmt(custoBase)}</td>
                           <td className="cost-cell" style={{ textAlign: 'center' }}>{formatTime(tempoUnit)}</td>
@@ -1052,8 +1219,8 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
                     }}
                   >
                     <tr>
-                      {/* Col 1 & 2: Total de Itens */}
-                      <td colSpan={2} style={{ padding: '0.75rem 0.85rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                      {/* Col 1, 2 & 3: Total de Itens + Estoque */}
+                      <td colSpan={3} style={{ padding: '0.75rem 0.85rem', fontWeight: 800, color: 'var(--text-primary)' }}>
                         TOTAL ({itensSelected.length} {itensSelected.length === 1 ? 'produto' : 'produtos'})
                       </td>
 
@@ -1221,7 +1388,7 @@ function ModalPedido({ fts, onSave, onCancel, initialData }) {
 
 // ─── Página Principal ─────────────────────────────────────────────────────────
 export default function Pedidos() {
-  const { profile } = useAuth();
+  const { profile, session } = useAuth();
   const [pedidos, setPedidos] = useState([]);
   const [fts, setFts] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -1233,6 +1400,8 @@ export default function Pedidos() {
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, type: 'save', title: '', details: [], onConfirm: null });
   const openConfirm = (type, title, details, onConfirm) => setConfirmModal({ isOpen: true, type, title, details, onConfirm });
   const closeConfirm = () => setConfirmModal(m => ({ ...m, isOpen: false }));
+
+  const getAuthToken = useCallback(() => session?.access_token || import.meta.env.VITE_SUPABASE_ANON_KEY, [session]);
 
   useEffect(() => {
     fetchData();
@@ -1265,7 +1434,8 @@ export default function Pedidos() {
     try {
       const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
       const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-      const headers = { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${SUPA_KEY}` };
+      const authToken = getAuthToken();
+      const headers = { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}` };
 
       // Busca FTs e Pedidos via fetch direto para evitar deadlock do cliente Supabase
       const [ftsResp, orcsResp, ordersResp] = await Promise.allSettled([
@@ -1275,18 +1445,28 @@ export default function Pedidos() {
       ]);
 
       const ftsData = ftsResp.status === 'fulfilled' && ftsResp.value.ok ? await ftsResp.value.json() : [];
-      // Mapeia garantindo que pegamos o objeto da FT (seja da coluna 'data' ou do root) e calculamos _custoFinal real
+      // Mapeia preservando estoque físico unificado + variacoesEstoque + _custoFinal real
       const cleanFts = ftsData
-        .map(r => r.data || r)
-        .filter(f => f && f.indiceFt)
-        .map(f => {
-          const ftRes = getResultados(f);
-          const realCost = parseN(f._custoFinal) > 0 ? parseN(f._custoFinal) : (ftRes?.custoFisicoUnit || 0);
+        .map(r => {
+          const d = r.data || r;
+          const hasVars = Array.isArray(d.variacoesEstoque) && d.variacoesEstoque.length > 0;
+          const varTotal = hasVars
+            ? d.variacoesEstoque.reduce((acc, v) => acc + getVarStock(v), 0)
+            : null;
+          const totalStock = hasVars
+            ? varTotal
+            : Math.max(0, Number(r.estoque ?? (Number(d.estoqueGalpao || 0) + Number(d.estoqueCasa || 0))));
+          const ftRes = getResultados(d);
+          const realCost = parseN(d._custoFinal) > 0 ? parseN(d._custoFinal) : (ftRes?.custoFisicoUnit || 0);
           return {
-            ...f,
-            _custoFinal: realCost
+            ...d,
+            indiceFt: d.indiceFt || r.id,
+            _custoFinal: realCost,
+            estoque: totalStock,
+            variacoesEstoque: hasVars ? d.variacoesEstoque : []
           };
-        });
+        })
+        .filter(f => f && f.indiceFt);
       cleanFts.sort((a, b) => String(a.indiceFt).localeCompare(String(b.indiceFt), undefined, { numeric: true }));
       
       const orcsData = orcsResp.status === 'fulfilled' && orcsResp.value.ok ? await orcsResp.value.json() : [];
@@ -1335,56 +1515,129 @@ export default function Pedidos() {
     }
   };
 
-  const updateFtStock = async (ftId, delta) => {
-    if (delta === 0) return;
-    if (String(ftId).startsWith('ORC-') || String(ftId).startsWith('CFT-')) return;
+  // Atualiza o estoque físico unificado (com suporte a variacoesEstoque e trava para nunca ficar negativo)
+  // delta > 0 = baixa (retira do estoque); delta < 0 = estorno (devolve para o estoque)
+  const updateFtStock = useCallback(async (ftId, delta, variationId = null) => {
+    const numericDelta = Number(delta || 0);
+    if (numericDelta === 0) return { ok: true, actualDeducted: 0 };
+    if (String(ftId).startsWith('ORC-') || String(ftId).startsWith('CFT-')) {
+      return { ok: true, actualDeducted: 0, skipped: true };
+    }
     try {
       const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
       const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-      
-      const getResp = await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${ftId}&select=estoque,data`, {
-        headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${SUPA_KEY}` }
-      });
-      if (!getResp.ok) return;
-      const data = await getResp.json();
-      const row = data[0];
-      if (!row) return;
-      const rawData = row.data || {};
-      const hasDual = rawData.estoqueGalpao !== undefined || rawData.estoqueCasa !== undefined;
-      let galpao = hasDual ? Number(rawData.estoqueGalpao || 0) : Number(row.estoque || 0);
-      let casa = hasDual ? Number(rawData.estoqueCasa || 0) : 0;
+      const authToken = getAuthToken();
 
-      if (delta > 0) {
-        if (galpao >= delta) {
-          galpao -= delta;
-        } else if (galpao > 0) {
-          const rem = delta - galpao;
-          galpao = 0;
-          casa -= rem;
+      const getResp = await fetch(
+        `${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}&select=estoque,data`,
+        { headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}` } }
+      );
+      if (!getResp.ok) return { ok: false, actualDeducted: 0 };
+      const rows = await getResp.json();
+      const row = rows[0];
+      if (!row) return { ok: false, actualDeducted: 0 };
+
+      const rawData = row.data || {};
+      const hasVars = Array.isArray(rawData.variacoesEstoque) && rawData.variacoesEstoque.length > 0;
+      let newStock = 0;
+      let newData = { ...rawData };
+      let actualDeducted = 0;
+
+      if (hasVars) {
+        const nextVars = rawData.variacoesEstoque.map(v => ({
+          ...v,
+          estoqueGalpao: Math.max(0, Number(v.estoqueGalpao || 0)),
+          estoqueCasa: Math.max(0, Number(v.estoqueCasa || 0)),
+        }));
+
+        if (numericDelta > 0) {
+          let remaining = numericDelta;
+          const targetVar = variationId
+            ? nextVars.find(v => String(v.id) === String(variationId))
+            : null;
+          const orderedTargets = targetVar
+            ? [targetVar]
+            : nextVars;
+
+          for (const v of orderedTargets) {
+            if (remaining <= 0) break;
+            const fromG = Math.min(v.estoqueGalpao, remaining);
+            v.estoqueGalpao -= fromG;
+            remaining -= fromG;
+            actualDeducted += fromG;
+            if (remaining > 0) {
+              const fromC = Math.min(v.estoqueCasa, remaining);
+              v.estoqueCasa -= fromC;
+              remaining -= fromC;
+              actualDeducted += fromC;
+            }
+          }
         } else {
-          casa -= delta;
+          const returnQty = Math.abs(numericDelta);
+          const targetVar =
+            (variationId && nextVars.find(v => String(v.id) === String(variationId))) ||
+            nextVars[0];
+          if (targetVar) {
+            targetVar.estoqueGalpao += returnQty;
+          }
+          actualDeducted = -returnQty;
         }
+
+        const sumGalpao = nextVars.reduce((acc, v) => acc + Number(v.estoqueGalpao || 0), 0);
+        const sumCasa = nextVars.reduce((acc, v) => acc + Number(v.estoqueCasa || 0), 0);
+        newStock = Math.max(0, sumGalpao + sumCasa);
+        newData = {
+          ...rawData,
+          variacoesEstoque: nextVars,
+          estoqueGalpao: sumGalpao,
+          estoqueCasa: sumCasa,
+        };
       } else {
-        galpao -= delta; // delta negativo devolve pro galpão
+        const hasDual = rawData.estoqueGalpao !== undefined || rawData.estoqueCasa !== undefined;
+        let galpao = Math.max(0, hasDual ? Number(rawData.estoqueGalpao || 0) : Number(row.estoque || 0));
+        let casa = Math.max(0, hasDual ? Number(rawData.estoqueCasa || 0) : 0);
+
+        if (numericDelta > 0) {
+          let remaining = numericDelta;
+          const fromG = Math.min(galpao, remaining);
+          galpao -= fromG;
+          remaining -= fromG;
+          actualDeducted += fromG;
+          if (remaining > 0) {
+            const fromC = Math.min(casa, remaining);
+            casa -= fromC;
+            remaining -= fromC;
+            actualDeducted += fromC;
+          }
+        } else {
+          const returnQty = Math.abs(numericDelta);
+          galpao += returnQty;
+          actualDeducted = -returnQty;
+        }
+
+        newStock = Math.max(0, galpao + casa);
+        newData = { ...rawData, estoqueGalpao: galpao, estoqueCasa: casa };
       }
 
-      const newStock = galpao + casa;
-      const newData = { ...rawData, estoqueGalpao: galpao, estoqueCasa: casa };
-
-      await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${ftId}`, {
-        method: 'PATCH',
-        headers: { 
-          'apikey': SUPA_KEY, 
-          'Authorization': `Bearer ${SUPA_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=minimal'
-        },
-        body: JSON.stringify({ estoque: newStock, data: newData })
-      });
+      const patchResp = await fetch(
+        `${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'apikey': SUPA_KEY,
+            'Authorization': `Bearer ${authToken}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal',
+          },
+          body: JSON.stringify({ estoque: newStock, data: newData }),
+        }
+      );
+      return { ok: patchResp.ok, actualDeducted, newStock };
     } catch (e) {
-      console.error('Erro ao abater estoque:', e);
+      console.error('Erro ao atualizar estoque em Pedidos:', e);
+      return { ok: false, actualDeducted: 0 };
     }
-  };
+  }, [getAuthToken]);
 
   const _doSave = useCallback(async ({ id, cliente, itens }) => {
     setLoading(true);
@@ -1395,38 +1648,83 @@ export default function Pedidos() {
       const valorDesconto = temDesconto && percDesconto > 0 ? (totalBruto * percDesconto) / 100 : 0;
       const total = Math.max(0, totalBruto - valorDesconto);
 
+      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const authToken = getAuthToken();
+      const headers = {
+        'apikey': SUPA_KEY,
+        'Authorization': `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+        'Prefer': 'return=minimal'
+      };
+
+      let existingOrder = null;
+      if (id) {
+        const oldResp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}&select=status,items,client_data`, { headers });
+        if (oldResp.ok) {
+          const oldData = await oldResp.json();
+          existingOrder = oldData[0] || null;
+        }
+      }
+
+      const wasPaidAndDeducted = existingOrder?.status === 'paid' && Boolean(existingOrder?.client_data?.estoqueBaixado);
+      let finalItens = itens;
+
+      // Só mexe no estoque ao salvar se estiver editando um pedido JÁ PAGO com baixa ativa
+      if (wasPaidAndDeducted) {
+        const oldItems = Array.isArray(existingOrder?.items) ? existingOrder.items : [];
+        const oldMap = new Map();
+        oldItems.forEach((oldIt) => {
+          const k = `${oldIt.indiceFt}__${oldIt.variacaoId || ''}`;
+          const prevQtd = Number(oldIt.estoqueBaixadoQtd ?? parseN(oldIt.qtd));
+          oldMap.set(k, (oldMap.get(k) || 0) + prevQtd);
+        });
+
+        const newMap = new Map();
+        itens.forEach((newIt) => {
+          const k = `${newIt.indiceFt}__${newIt.variacaoId || ''}`;
+          newMap.set(k, (newMap.get(k) || 0) + parseN(newIt.qtd));
+        });
+
+        const allKeys = new Set([...oldMap.keys(), ...newMap.keys()]);
+        const finalBaixadoByKey = new Map(oldMap);
+
+        for (const k of allKeys) {
+          const [ftId, varId] = k.split('__');
+          const oldQ = oldMap.get(k) || 0;
+          const newQ = newMap.get(k) || 0;
+          const diff = newQ - oldQ;
+          if (diff !== 0) {
+            const res = await updateFtStock(ftId, diff, varId || null);
+            finalBaixadoByKey.set(k, Math.max(0, oldQ + Number(res.actualDeducted || 0)));
+          }
+        }
+
+        finalItens = itens.map((it) => {
+          const k = `${it.indiceFt}__${it.variacaoId || ''}`;
+          const availRecorded = finalBaixadoByKey.get(k) || 0;
+          const allocated = Math.min(parseN(it.qtd), availRecorded);
+          finalBaixadoByKey.set(k, Math.max(0, availRecorded - allocated));
+          return { ...it, estoqueBaixadoQtd: allocated };
+        });
+      }
+
       const cleanCliente = {
+        ...(existingOrder?.client_data || {}),
         ...cliente,
         temDesconto,
-        descontoPercent: temDesconto ? cliente.descontoPercent : ''
+        descontoPercent: temDesconto ? cliente.descontoPercent : '',
+        estoqueBaixado: wasPaidAndDeducted,
       };
 
       const dbRecord = {
         client_data: cleanCliente,
-        items: itens,
+        items: finalItens,
         total: total
       };
 
       if (!id) {
         dbRecord.status = 'pending';
-      }
-
-      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
-      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-      const headers = { 
-        'apikey': SUPA_KEY, 
-        'Authorization': `Bearer ${SUPA_KEY}`,
-        'Content-Type': 'application/json',
-        'Prefer': 'return=minimal'
-      };
-
-      let oldItems = [];
-      if (id) {
-        const oldResp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}&select=items`, { headers });
-        if (oldResp.ok) {
-          const oldData = await oldResp.json();
-          oldItems = oldData[0]?.items || [];
-        }
       }
 
       let resp;
@@ -1448,12 +1746,7 @@ export default function Pedidos() {
         const errText = await resp.text();
         throw new Error(`Falha ao salvar: ${resp.status} ${errText}`);
       }
-      
-      const deltas = {};
-      oldItems.forEach(oldIt => { deltas[oldIt.indiceFt] = -(parseN(oldIt.qtd)); });
-      itens.forEach(newIt => { deltas[newIt.indiceFt] = (deltas[newIt.indiceFt] || 0) + parseN(newIt.qtd); });
-      Object.entries(deltas).forEach(([ftId, delta]) => { updateFtStock(ftId, delta); });
-      
+
       setShowModal(false);
       setEditingPedido(null);
       fetchData();
@@ -1463,7 +1756,7 @@ export default function Pedidos() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [getAuthToken, updateFtStock]);
 
   const handleSave = useCallback(({ id, cliente, itens }) => {
     const totalBruto = itens.reduce((s, it) => s + (parseN(it.precoUnit) * parseN(it.qtd)), 0);
@@ -1473,10 +1766,19 @@ export default function Pedidos() {
     const total = Math.max(0, totalBruto - valorDesconto);
 
     const isEdit = !!id;
+    const existingPed = isEdit ? pedidos.find((p) => p.id === id) : null;
+    const isPaidDeducted = existingPed?.status === 'paid' && Boolean(existingPed?.cliente?.estoqueBaixado);
+
     const details = [
       { label: 'Cliente', value: cliente.nome || '—' },
       { label: 'Telefone', value: cliente.telefone || '—' },
       { label: 'Itens no Pedido', value: `${itens.length} ${itens.length === 1 ? 'item' : 'itens'}` },
+      {
+        label: 'Estoque Físico',
+        value: isPaidDeducted
+          ? '🔄 Ajustará a diferença automaticamente (pedido já pago)'
+          : '⏳ Será retirado ao confirmar venda (Marcar como Pago)',
+      },
     ];
 
     if (temDesconto && percDesconto > 0) {
@@ -1492,39 +1794,65 @@ export default function Pedidos() {
       details,
       () => { closeConfirm(); _doSave({ id, cliente, itens }); }
     );
-  }, [_doSave]);
+  }, [_doSave, pedidos]);
 
 
   const togglePaymentStatus = async (id, currentStatus) => {
-    // Se já está pago ou recusado, volta para pendente com confirmação
+    const pedido = pedidos.find((p) => p.id === id);
+    // Se já está pago ou recusado, volta para pendente com confirmação (e devolve estoque se havia baixa!)
     if (currentStatus === 'paid' || currentStatus === 'refused') {
       const label = currentStatus === 'paid' ? 'Pago' : 'Recusado';
-      if (!window.confirm(`Voltar o pedido para 'Pendente'? O status '${label}' e a data registrada serão removidos.`)) return;
+      const hadStockDeducted = currentStatus === 'paid' && Boolean(pedido?.cliente?.estoqueBaixado);
+      const confirmMsg = hadStockDeducted
+        ? `Voltar o pedido para 'Pendente'? O status '${label}' será removido e as peças baixadas serão DEVOLVIDAS ao estoque físico.`
+        : `Voltar o pedido para 'Pendente'? O status '${label}' e a data registrada serão removidos.`;
+      if (!window.confirm(confirmMsg)) return;
       try {
         const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
         const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+        const authToken = getAuthToken();
+
+        let nextItems = pedido?.itens || [];
+        const nextClientData = { ...(pedido?.cliente || {}), estoqueBaixado: false, estoqueBaixadoAt: null };
+
+        if (hadStockDeducted && Array.isArray(pedido?.itens)) {
+          for (const it of pedido.itens) {
+            const qtyToRestore = Number(it.estoqueBaixadoQtd || 0);
+            if (qtyToRestore > 0) {
+              await updateFtStock(it.indiceFt, -qtyToRestore, it.variacaoId || null);
+            }
+          }
+          nextItems = pedido.itens.map((it) => ({ ...it, estoqueBaixadoQtd: 0 }));
+        }
+
         const resp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}`, {
           method: 'PATCH',
-          headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${SUPA_KEY}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: 'pending', payment_date: null })
+          headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'pending',
+            payment_date: null,
+            client_data: nextClientData,
+            items: nextItems,
+          })
         });
         if (!resp.ok) throw new Error('Falha ao atualizar status');
-        setPedidos(prev => prev.map(p => p.id === id ? { ...p, status: 'pending', payment_date: null } : p));
+        await fetchData();
       } catch (e) {
         alert('Erro ao atualizar pagamento: ' + e.message);
       }
       return;
     }
 
-    // Status é 'pending' → abre modal de escolha
-    setPaymentModal({ open: true, pedidoId: id });
+    // Status é 'pending' → abre modal de escolha com opção de baixa no estoque
+    setPaymentModal({ open: true, pedidoId: id, deductStock: true });
   };
 
-  const [paymentModal, setPaymentModal] = useState({ open: false, pedidoId: null });
+  const [paymentModal, setPaymentModal] = useState({ open: false, pedidoId: null, deductStock: true });
 
   const handleConfirmPayment = async (newStatus) => {
-    const { pedidoId } = paymentModal;
-    setPaymentModal({ open: false, pedidoId: null });
+    const { pedidoId, deductStock } = paymentModal;
+    const pedido = pedidos.find((p) => p.id === pedidoId);
+    setPaymentModal({ open: false, pedidoId: null, deductStock: true });
 
     const defaultDate = new Date().toLocaleDateString('pt-BR');
     const label = newStatus === 'paid' ? 'pagamento' : 'recusa';
@@ -1548,13 +1876,51 @@ export default function Pedidos() {
     try {
       const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
       const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const authToken = getAuthToken();
+
+      let updatedItems = pedido?.itens || [];
+      let estoqueBaixado = Boolean(pedido?.cliente?.estoqueBaixado);
+      let totalDeductedUnits = 0;
+
+      // Ao confirmar VENDA (Pago) com a opção marcada, retira os itens disponíveis do estoque físico!
+      if (newStatus === 'paid' && deductStock && !estoqueBaixado && Array.isArray(pedido?.itens)) {
+        const nextItems = [];
+        for (const it of pedido.itens) {
+          const qty = parseN(it.qtd);
+          const res = await updateFtStock(it.indiceFt, qty, it.variacaoId || null);
+          const deducted = Math.max(0, Number(res.actualDeducted || 0));
+          totalDeductedUnits += deducted;
+          nextItems.push({ ...it, estoqueBaixadoQtd: deducted });
+        }
+        updatedItems = nextItems;
+        estoqueBaixado = true;
+      }
+
+      const nextClientData = {
+        ...(pedido?.cliente || {}),
+        estoqueBaixado,
+        estoqueBaixadoAt: estoqueBaixado ? new Date().toISOString() : null,
+      };
+
       const resp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${pedidoId}`, {
         method: 'PATCH',
-        headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${SUPA_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: newStatus, payment_date: paymentDate })
+        headers: { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: newStatus,
+          payment_date: paymentDate,
+          client_data: nextClientData,
+          items: updatedItems,
+        })
       });
       if (!resp.ok) throw new Error('Falha ao atualizar status');
-      setPedidos(prev => prev.map(p => p.id === pedidoId ? { ...p, status: newStatus, payment_date: paymentDate } : p));
+      await fetchData();
+      if (newStatus === 'paid' && deductStock) {
+        if (totalDeductedUnits > 0) {
+          alert(`✅ Venda confirmada! ${totalDeductedUnits} ${totalDeductedUnits === 1 ? 'peça retirada' : 'peças retiradas'} do estoque físico.`);
+        } else {
+          alert('✅ Venda confirmada! Nenhum item possuía saldo disponível no estoque para baixa (itens sob encomenda ou estoque 0).');
+        }
+      }
     } catch (e) {
       alert('Erro ao atualizar: ' + e.message);
     }
@@ -1563,6 +1929,7 @@ export default function Pedidos() {
 
   const handleDelete = (id) => {
     const pedido = pedidos.find(p => p.id === id);
+    const hadStockDeducted = pedido?.status === 'paid' && Boolean(pedido?.cliente?.estoqueBaixado);
     openConfirm(
       'delete',
       'Excluir Documento',
@@ -1570,23 +1937,34 @@ export default function Pedidos() {
         { label: 'Nº do Pedido', value: formatId(id, pedido?.tipo) },
         { label: 'Cliente', value: pedido?.cliente?.nome || '—' },
         { label: 'Total', value: pedido ? `R$ ${fmt(pedido.total || 0)}` : '—' },
+        ...(hadStockDeducted ? [{ label: 'Estoque', value: '↩️ As peças baixadas serão devolvidas ao estoque' }] : []),
       ],
       async () => {
         closeConfirm();
         try {
           const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
           const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-          const headers = { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${SUPA_KEY}` };
-          const oldResp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}&select=items`, { headers });
-          let oldItems = [];
+          const authToken = getAuthToken();
+          const headers = { 'apikey': SUPA_KEY, 'Authorization': `Bearer ${authToken}` };
+          const oldResp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}&select=status,items,client_data`, { headers });
+          let oldOrder = null;
           if (oldResp.ok) {
             const oldData = await oldResp.json();
-            oldItems = oldData[0]?.items || [];
+            oldOrder = oldData[0] || null;
           }
           const resp = await fetch(`${SUPA_URL}/rest/v1/orders?id=eq.${id}`, { method: 'DELETE', headers });
           if (!resp.ok) throw new Error('Falha ao excluir');
-          oldItems.forEach(it => { updateFtStock(it.indiceFt, -(parseN(it.qtd))); });
-          setPedidos(prev => prev.filter(p => p.id !== id));
+
+          // Só devolve ao estoque se o pedido excluído realmente tinha dado baixa no estoque
+          if (oldOrder?.status === 'paid' && Boolean(oldOrder?.client_data?.estoqueBaixado)) {
+            for (const it of (oldOrder.items || [])) {
+              const qtyToRestore = Number(it.estoqueBaixadoQtd || 0);
+              if (qtyToRestore > 0) {
+                await updateFtStock(it.indiceFt, -qtyToRestore, it.variacaoId || null);
+              }
+            }
+          }
+          await fetchData();
         } catch (e) {
           alert('Erro ao excluir: ' + e.message);
         }
@@ -1785,6 +2163,11 @@ export default function Pedidos() {
                               <span style={{ fontSize: '10px', opacity: 0.8, marginTop: '2px' }}>
                                 {p.payment_date ? p.payment_date.split('-').reverse().join('/') : '-'}
                               </span>
+                              {p.cliente?.estoqueBaixado && (
+                                <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#047857', marginTop: '2px' }}>
+                                  📦 Estoque baixado
+                                </span>
+                              )}
                             </>
                           ) : p.status === 'refused' ? (
                             <>
@@ -1848,33 +2231,96 @@ export default function Pedidos() {
         onCancel={closeConfirm}
       />
 
-      {paymentModal.open && (
-        <div className="modal-overlay" style={{ zIndex: 9998 }}>
-          <div className="modal-content" style={{ maxWidth: '340px', textAlign: 'center' }}>
-            <div className="modal-header">
-              <h3>Atualizar Pagamento</h3>
-              <button className="btn-close" onClick={() => setPaymentModal({ open: false, pedidoId: null })}>×</button>
-            </div>
-            <div className="modal-body" style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', margin: 0 }}>Selecione o novo status para este pedido:</p>
-              <button
-                className="btn-primary"
-                onClick={() => handleConfirmPayment('paid')}
-                style={{ background: 'var(--success)', borderColor: 'var(--success)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '1rem', padding: '0.75rem' }}
-              >
-                ✅ Marcar como Pago
-              </button>
-              <button
-                className="btn-primary"
-                onClick={() => handleConfirmPayment('refused')}
-                style={{ background: 'var(--danger)', borderColor: 'var(--danger)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '1rem', padding: '0.75rem' }}
-              >
-                ❌ Marcar como Recusado
-              </button>
+      {paymentModal.open && (() => {
+        const activePed = pedidos.find((p) => p.id === paymentModal.pedidoId);
+        const trackedPreview = (activePed?.itens || [])
+          .map((it) => {
+            const ftObj = fts.find((f) => f.indiceFt === it.indiceFt);
+            const info = getFtStockInfo(ftObj, it.variacaoId);
+            const qty = parseN(it.qtd);
+            const willDeduct = info.isTracked ? Math.min(qty, info.available) : 0;
+            return { it, info, qty, willDeduct };
+          })
+          .filter((x) => x.info.isTracked);
+
+        return (
+          <div className="modal-overlay" style={{ zIndex: 9998 }}>
+            <div className="modal-content" style={{ maxWidth: '430px', textAlign: 'center' }}>
+              <div className="modal-header">
+                <h3>Atualizar Pagamento ({activePed ? formatId(activePed.id, activePed.tipo) : ''})</h3>
+                <button className="btn-close" onClick={() => setPaymentModal({ open: false, pedidoId: null, deductStock: true })}>×</button>
+              </div>
+              <div className="modal-body" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                <p style={{ color: 'var(--text-muted)', fontSize: '0.88rem', margin: 0 }}>
+                  Selecione o novo status para este pedido:
+                </p>
+
+                {trackedPreview.length > 0 && (
+                  <div
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      background: 'var(--bg-secondary)',
+                      border: '1px solid var(--border-color)',
+                      fontSize: '0.78rem',
+                    }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800, cursor: 'pointer', color: 'var(--text-primary)' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(paymentModal.deductStock)}
+                        onChange={(e) => setPaymentModal((prev) => ({ ...prev, deductStock: e.target.checked }))}
+                        style={{ width: '16px', height: '16px', accentColor: '#059669' }}
+                      />
+                      <span>📦 Retirar itens vendidos do estoque físico</span>
+                    </label>
+
+                    {paymentModal.deductStock && (
+                      <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {trackedPreview.map(({ it, info, qty, willDeduct }, idx) => (
+                          <div
+                            key={`${it.indiceFt}_${idx}`}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', fontSize: '0.73rem' }}
+                          >
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              <strong>{it.indiceFt}</strong> {it.variacaoNome ? `(${it.variacaoNome})` : ''}
+                            </span>
+                            {willDeduct > 0 ? (
+                              <span style={{ color: '#059669', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                                -{willDeduct} un ({info.available} → {info.available - willDeduct})
+                              </span>
+                            ) : (
+                              <span style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                                Estoque 0 (sem baixa)
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  className="btn-primary"
+                  onClick={() => handleConfirmPayment('paid')}
+                  style={{ background: 'var(--success)', borderColor: 'var(--success)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '0.96rem', padding: '0.75rem' }}
+                >
+                  ✅ Marcar como Pago {paymentModal.deductStock && trackedPreview.length > 0 ? '(e Baixar Estoque)' : ''}
+                </button>
+                <button
+                  className="btn-primary"
+                  onClick={() => handleConfirmPayment('refused')}
+                  style={{ background: 'var(--danger)', borderColor: 'var(--danger)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '0.96rem', padding: '0.75rem' }}
+                >
+                  ❌ Marcar como Recusado
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </>
   );
 }
