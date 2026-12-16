@@ -3,7 +3,7 @@ import {
   Sparkles, Calendar, Target, Copy, Download, Send, Trash2,
   RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Image as ImageIcon,
   TrendingUp, Settings, Plus, Check, Film, Layers, UploadCloud,
-  Music, Play, Square
+  Music, Play, Square, ChevronLeft, ChevronRight, ZoomIn, X, Lock, Hash
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import { useAuth } from '../contexts/AuthContext';
@@ -19,10 +19,27 @@ import {
   convertImageToOptimizedJpegBlob,
   composeMeshyVideoWithOutro,
 } from '../services/marketingMediaGenerator';
+import MarketingStudioWizard from '../components/marketing/MarketingStudioWizard';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 const STORE_URL = 'https://aem3d.com.br';
 const FEED_XML_URL = `${STORE_URL}/feed-produtos.xml`;
+const MAX_IG_HASHTAGS = 5;
+
+const parseHashtagTokens = (raw) => {
+  const matches = String(raw || '').match(/#[A-Za-zÀ-ÖØ-öø-ÿ0-9_]+/g) || [];
+  const seen = new Set();
+  const out = [];
+  for (const tok of matches) {
+    const clean = tok.trim();
+    const key = clean.toLowerCase();
+    if (clean.length > 1 && !seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+};
 
 const DEFAULT_MKT_CONFIG = {
   metaPixelId: '',
@@ -81,7 +98,20 @@ export default function MarketingIa() {
   const [adsSpends, setAdsSpends] = useState([]);
   const [siteOrdersMonth, setSiteOrdersMonth] = useState([]);
 
-  // Estúdio IA
+  // Estúdio IA (Wizard em 4 Passos em Tela Cheia)
+  const [studioStep, setStudioStep] = useState(1); // 1: Produto | 2: Cenas & Fotos | 3: Gerar & Ajustar | 4: Prévia & Postar
+  const [reelsMode, setReelsMode] = useState('meshy'); // 'meshy' | 'auto'
+  const [lightboxImage, setLightboxImage] = useState(null); // { url, label } | null
+  const [previewSlideIdx, setPreviewSlideIdx] = useState(0);
+  const [suggestedHashtags, setSuggestedHashtags] = useState([
+    '#impressao3d', '#aem3d', '#decoracao3d', '#presentecriativo', '#arte3d',
+    '#impressora3d', '#decoracaomoderna', '#presentepersonalizado', '#lojaonline',
+  ]);
+  const [selectedHashtags, setSelectedHashtags] = useState([]);
+  const [customHashtagInput, setCustomHashtagInput] = useState('');
+  const [slideRefineInputs, setSlideRefineInputs] = useState({});
+  const [showAdvancedUrls, setShowAdvancedUrls] = useState(false);
+  const [showReelsScriptBox, setShowReelsScriptBox] = useState(false);
   const [selectedFtId, setSelectedFtId] = useState('');
   const [selectedVariationKey, setSelectedVariationKey] = useState('all'); // 'all' ou id/nome da variação
   const [productSearch, setProductSearch] = useState('');
@@ -478,11 +508,27 @@ export default function MarketingIa() {
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || 'Falha ao gerar conteúdo.');
       }
+      const parsedTags = parseHashtagTokens(data.hashtags || '');
+      const top5Tags = parsedTags.slice(0, MAX_IG_HASHTAGS);
+      if (parsedTags.length > 0) {
+        setSuggestedHashtags((prev) => {
+          const merged = [...parsedTags];
+          const seen = new Set(parsedTags.map((t) => t.toLowerCase()));
+          prev.forEach((t) => {
+            if (!seen.has(t.toLowerCase())) {
+              seen.add(t.toLowerCase());
+              merged.push(t);
+            }
+          });
+          return merged.slice(0, 18);
+        });
+        setSelectedHashtags(top5Tags);
+      }
       setDraft((prev) => ({
         ...prev,
         title: data.title || prev.title,
         caption: data.caption || '',
-        hashtags: data.hashtags || '',
+        hashtags: top5Tags.length > 0 ? top5Tags.join(' ') : (data.hashtags || ''),
         reels_script: data.reels_script || '',
         story_headline: data.story_headline || truncateAtWord(selectedProduct.titulo, 52),
         story_cta: data.story_cta || prev.story_cta,
@@ -509,13 +555,87 @@ export default function MarketingIa() {
     });
   };
 
+  const getRealProductPhotos = () => {
+    return Array.isArray(selectedProduct?.fotos) ? selectedProduct.fotos.filter(Boolean) : [];
+  };
+
   const getStudioPhotos = () => {
+    const realPhotos = getRealProductPhotos();
+    if (realPhotos.length > 0) return realPhotos;
     const manual = draft.mediaUrlsText
       .split('\n')
       .map((s) => s.trim())
       .filter((u) => u && !u.endsWith('.mp4') && !u.endsWith('.webm'));
-    if (manual.length > 0) return manual;
-    return selectedProduct?.fotos || [];
+    return manual;
+  };
+
+  const toggleHashtagSelection = (tag) => {
+    const norm = String(tag || '').trim();
+    if (!norm) return;
+    setSelectedHashtags((prev) => {
+      const exists = prev.some((t) => t.toLowerCase() === norm.toLowerCase());
+      let next;
+      if (exists) {
+        next = prev.filter((t) => t.toLowerCase() !== norm.toLowerCase());
+      } else {
+        if (prev.length >= MAX_IG_HASHTAGS) return prev;
+        next = [...prev, norm];
+      }
+      setDraft((d) => ({ ...d, hashtags: next.join(' ') }));
+      return next;
+    });
+  };
+
+  const handleAddCustomHashtag = () => {
+    const cleanedBody = String(customHashtagInput || '')
+      .trim()
+      .replace(/^#+/, '')
+      .replace(/[^A-Za-zÀ-ÖØ-öø-ÿ0-9_]/g, '');
+    if (!cleanedBody) return;
+    const formatted = `#${cleanedBody}`;
+    setSuggestedHashtags((prev) =>
+      prev.some((t) => t.toLowerCase() === formatted.toLowerCase()) ? prev : [formatted, ...prev]
+    );
+    setSelectedHashtags((prev) => {
+      if (prev.some((t) => t.toLowerCase() === formatted.toLowerCase())) return prev;
+      if (prev.length >= MAX_IG_HASHTAGS) return prev;
+      const next = [...prev, formatted];
+      setDraft((d) => ({ ...d, hashtags: next.join(' ') }));
+      return next;
+    });
+    setCustomHashtagInput('');
+  };
+
+  const handleClearSelectedHashtags = () => {
+    setSelectedHashtags([]);
+    setDraft((d) => ({ ...d, hashtags: '' }));
+  };
+
+  const handleMoveCarouselSlide = (posIdx, dir) => {
+    setCarouselSlides((prev) => {
+      const targetIdx = posIdx + dir;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(posIdx, 1);
+      copy.splice(targetIdx, 0, moved);
+      const reindexed = copy.map((sl, i) => ({ ...sl, index: i + 1 }));
+      const savedUrls = reindexed.map((s) => s.savedPublicUrl).filter(Boolean);
+      if (savedUrls.length === reindexed.length) {
+        setDraft((d) => ({ ...d, mediaUrlsText: savedUrls.join('\n') }));
+      }
+      return reindexed;
+    });
+  };
+
+  const handleRemoveCarouselSlide = (posIdx) => {
+    setCarouselSlides((prev) => {
+      const next = prev.filter((_, i) => i !== posIdx).map((sl, i) => ({ ...sl, index: i + 1 }));
+      const savedUrls = next.map((s) => s.savedPublicUrl).filter(Boolean);
+      if (savedUrls.length > 0) {
+        setDraft((d) => ({ ...d, mediaUrlsText: savedUrls.join('\n') }));
+      }
+      return next;
+    });
   };
 
   const triggerBlobDownload = (blobOrDataUrl, filename) => {
@@ -670,6 +790,8 @@ export default function MarketingIa() {
       }
 
       setCarouselSlides(rawSlides);
+      setPreviewSlideIdx(0);
+      setStudioStep(3);
 
       // Salvamento automático na nuvem (JPEG 88% ~180 KB em 1080x1350 exato 4:5) e preenchimento automático no Post!
       persistSlidesToGallery(rawSlides, {
@@ -699,7 +821,7 @@ export default function MarketingIa() {
   };
 
   // Refaz APENAS 1 slide específico com IA (sem perder os outros slides e pagando só 1 imagem!)
-  const handleRegenerateSingleAiSlide = async (slideIdx) => {
+  const handleRegenerateSingleAiSlide = async (slideIdx, inlinePrompt = null) => {
     if (!selectedProduct) return;
     if (!mktConfig.geminiApiKey) {
       return alert('Configure sua Chave Gemini API na aba Tráfego Pago & Pixels primeiro.');
@@ -711,11 +833,14 @@ export default function MarketingIa() {
     const specForSlide = aiSlideSpecs[slideIdx - 1] || {};
     const initialHint = currentSlide?.slidePrompt || specForSlide.prompt || '';
 
-    const fixHint = window.prompt(
-      `Refazer apenas o Slide ${slideIdx} (mantém os outros intactos).\n\nEscreva ou ajuste a descrição para esta imagem (ex.: "peça sozinha sobre mesa de madeira clara com luz suave"):`,
-      initialHint
-    );
-    if (fixHint === null) return; // Cancelou
+    let fixHint = inlinePrompt;
+    if (fixHint === null || fixHint === undefined) {
+      fixHint = window.prompt(
+        `Refazer apenas o Slide ${slideIdx} (mantém os outros intactos).\n\nEscreva ou ajuste a descrição para esta imagem (ex.: "peça sozinha sobre mesa de madeira clara com luz suave"):`,
+        initialHint
+      );
+      if (fixHint === null) return; // Cancelou
+    }
 
     setRegeneratingSlideIdx(slideIdx);
     try {
@@ -996,11 +1121,13 @@ export default function MarketingIa() {
       savedSizeBytes: a.file_size_bytes,
     }));
     setCarouselSlides(loadedSlides);
+    setPreviewSlideIdx(0);
     setPostType(ordered.length >= 2 ? 'carousel' : 'feed');
     setDraft((prev) => ({
       ...prev,
       mediaUrlsText: ordered.map((a) => a.public_url).filter(Boolean).join('\n'),
     }));
+    setStudioStep(3);
     setActiveTab('studio');
   };
 
@@ -1028,6 +1155,8 @@ export default function MarketingIa() {
         igUsername: mktConfig.igUsername || 'aem3d_',
       });
       setCarouselSlides(slides);
+      setPreviewSlideIdx(0);
+      setStudioStep(3);
     } catch (err) {
       alert('Erro ao gerar carrossel: ' + (err?.message || String(err)));
     } finally {
@@ -1051,8 +1180,8 @@ export default function MarketingIa() {
     });
   };
 
-  // Sobe os 3 slides do Carrossel para o Supabase Storage (reutilizando os já salvos na Galeria!) e preenche no Post
-  const handleUploadCarouselToPost = async () => {
+  // Sobe os slides do Carrossel para o Supabase Storage (reutilizando os já salvos na Galeria!) e preenche no Post
+  const handleUploadCarouselToPost = async (silent = false) => {
     if (carouselSlides.length === 0) return;
     setUploadingMedia(true);
     try {
@@ -1065,13 +1194,15 @@ export default function MarketingIa() {
       });
       if (enriched?.length) setCarouselSlides(enriched);
       const uploadedUrls = enriched.map((sl) => sl.savedPublicUrl).filter(Boolean);
-      setPostType('carousel');
+      setPostType(uploadedUrls.length >= 2 ? 'carousel' : 'feed');
       setDraft((prev) => ({
         ...prev,
-        title: prev.title || `CARROSSEL — ${selectedProduct?.titulo || ''}`,
+        title: prev.title || `${uploadedUrls.length >= 2 ? 'CARROSSEL' : 'FEED'} — ${selectedProduct?.titulo || ''}`,
         mediaUrlsText: uploadedUrls.join('\n'),
       }));
-      alert(`☁️ Os ${uploadedUrls.length} slides do Carrossel estão salvos na Galeria e preenchidos no post! Agora basta salvar ou agendar.`);
+      if (!silent) {
+        alert(`☁️ Os ${uploadedUrls.length} slides estão salvos na Galeria e prontos no post!`);
+      }
     } catch (err) {
       alert('Erro ao enviar carrossel para a nuvem: ' + (err?.message || String(err)));
     } finally {
@@ -1190,6 +1321,7 @@ export default function MarketingIa() {
       });
       setGeneratedVideo(res);
       setPostType('reels');
+      setStudioStep(3);
     } catch (err) {
       alert('Erro ao importar vídeo do Meshy: ' + (err?.message || String(err)));
     } finally {
@@ -1233,6 +1365,8 @@ export default function MarketingIa() {
         onProgress: (pct) => setVideoProgress(pct),
       });
       setGeneratedVideo(res);
+      setPostType('reels');
+      setStudioStep(3);
     } catch (err) {
       alert('Erro ao gerar vídeo Reels: ' + (err?.message || String(err)));
     } finally {
@@ -1414,6 +1548,11 @@ export default function MarketingIa() {
       ? postObj.media_urls
       : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean);
     const effectivePostType = baseType === 'feed' && rawUrls.length >= 2 ? 'carousel' : baseType;
+    const rawHashtagTokens = parseHashtagTokens(postObj.hashtags || '');
+    if (rawHashtagTokens.length > MAX_IG_HASHTAGS) {
+      alert(`⚠️ O Instagram permite no máximo ${MAX_IG_HASHTAGS} hashtags por postagem (você tem ${rawHashtagTokens.length}). Desmarque o excesso no Passo 3 antes de publicar.`);
+      return;
+    }
     const formatDesc =
       effectivePostType === 'carousel'
         ? `CARROSSEL (${rawUrls.length} imagens)`
@@ -1471,16 +1610,25 @@ export default function MarketingIa() {
     if (post.ft_id) setSelectedFtId(post.ft_id);
     setPostType(post.post_type || 'feed');
     setTone(post.tone || 'venda_direta');
+    const loadedTags = parseHashtagTokens(post.hashtags || '');
+    if (loadedTags.length > 0) {
+      setSuggestedHashtags((prev) => {
+        const seen = new Set(loadedTags.map((t) => t.toLowerCase()));
+        return [...loadedTags, ...prev.filter((t) => !seen.has(t.toLowerCase()))].slice(0, 18);
+      });
+      setSelectedHashtags(loadedTags.slice(0, MAX_IG_HASHTAGS));
+    }
     setDraft({
       title: post.title || '',
       caption: post.caption || '',
-      hashtags: post.hashtags || '',
+      hashtags: loadedTags.slice(0, MAX_IG_HASHTAGS).join(' '),
       reels_script: post.reels_script || '',
       story_headline: post.product_name || post.title || '',
       story_cta: 'aem3d.com.br • 5% OFF no Pix',
       mediaUrlsText: (Array.isArray(post.media_urls) ? post.media_urls : []).join('\n'),
       scheduledAt: toLocalDatetimeInput(post.scheduled_at),
     });
+    setStudioStep(3);
     setActiveTab('studio');
   };
 
@@ -1805,1325 +1953,130 @@ export default function MarketingIa() {
               ABA 1: ESTÚDIO IA
           ================================================================ */}
           {activeTab === 'studio' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-              {/* Sugestões Inteligentes da Semana */}
-              <div className="card" style={{ padding: '1.15rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '8px' }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '1rem' }}>🎯 Sugestões Inteligentes para Postar Esta Semana</h3>
-                    <p style={{ margin: '2px 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                      Produtos ranqueados automaticamente por <strong>maior estoque físico + melhor margem no site</strong>. Clique em qualquer um para criar o post:
-                    </p>
-                  </div>
-                </div>
-                {weeklySuggestions.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-                    Nenhum produto com foto e estoque ≥ 2 encontrado no catálogo do site.
-                  </p>
-                ) : (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '10px' }}>
-                    {weeklySuggestions.map((p) => {
-                      const isSel = selectedFtId === p.ft_id;
-                      const cardThumb = getProductPhotosForSelection(p, 'all')[0] || p.fotos[0];
-                      const cardTitle = buildVariationCleanTitle(p, null);
-                      const varCount = Array.isArray(p.variacoes) ? p.variacoes.length : 0;
-                      return (
-                        <button
-                          key={p.ft_id}
-                          type="button"
-                          onClick={() => selectProductInStudio(p)}
-                          style={{
-                            display: 'flex',
-                            gap: '10px',
-                            alignItems: 'center',
-                            padding: '10px',
-                            borderRadius: '10px',
-                            border: isSel ? '2px solid #7c3aed' : '1px solid var(--border-color)',
-                            background: isSel ? 'rgba(124, 58, 237, 0.08)' : 'var(--bg-secondary)',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <img
-                            src={cardThumb}
-                            alt={cardTitle}
-                            style={{ width: '50px', height: '50px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0 }}
-                          />
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {cardTitle}
-                            </div>
-                            <div style={{ fontSize: '0.72rem', color: '#059669', fontWeight: 700 }}>
-                              {fmtBRL(p.preco)} • Est: {p.estoque} un
-                            </div>
-                            <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
-                              {p.ft_id} • Margem ~{p.margemPct}%{varCount > 0 ? ` • ${varCount} cores` : ''}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Grid principal do Estúdio */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(300px, 380px) 1fr', gap: '1.25rem', alignItems: 'start' }}>
-                {/* Coluna Esquerda: Seleção e Configuração */}
-                <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <h3 style={{ margin: 0, fontSize: '1rem' }}>1. Escolher Produto &amp; Formato</h3>
-
-                  <div>
-                    <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Buscar Produto do Site</label>
-                    <input
-                      type="text"
-                      placeholder="🔍 Filtrar por FT ou nome..."
-                      value={productSearch}
-                      onChange={(e) => setProductSearch(e.target.value)}
-                      style={{ ...inputStyle, marginBottom: '6px' }}
-                    />
-                    <select
-                      value={selectedFtId}
-                      onChange={(e) => {
-                        const found = catalogProducts.find((p) => p.ft_id === e.target.value);
-                        if (found) selectProductInStudio(found);
-                      }}
-                      style={inputStyle}
-                    >
-                      <option value="">-- Selecione um produto --</option>
-                      {filteredCatalog.map((p) => {
-                        const varNames = Array.isArray(p.variacoes) && p.variacoes.length > 0
-                          ? ` [${p.variacoes.length} cores]`
-                          : '';
-                        return (
-                          <option key={p.ft_id} value={p.ft_id}>
-                            {p.ft_id} — {buildVariationCleanTitle(p, null)}{varNames} ({fmtBRL(p.preco)} | Est: {p.estoque})
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
-
-                  {selectedProduct && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '10px',
-                        padding: '10px',
-                        borderRadius: '10px',
-                        background: 'var(--bg-secondary)',
-                        border: '1px solid var(--border-color)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', gap: '10px' }}>
-                        {selectedProduct.fotos[0] && (
-                          <img
-                            src={selectedProduct.fotos[0]}
-                            alt=""
-                            style={{ width: '64px', height: '64px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0 }}
-                          />
-                        )}
-                        <div style={{ fontSize: '0.78rem', minWidth: 0 }}>
-                          <div style={{ fontWeight: 800, color: 'var(--text-primary)' }}>{selectedProduct.titulo}</div>
-                          <div style={{ color: '#059669', fontWeight: 700, marginTop: '2px' }}>
-                            {fmtBRL(selectedProduct.preco)} (Pix: {fmtBRL(selectedProduct.preco * 0.95)})
-                          </div>
-                          <div style={{ color: 'var(--text-secondary)', marginTop: '2px' }}>
-                            Estoque: <strong>{selectedProduct.estoque} un</strong> • Margem: <strong>{selectedProduct.margemPct}%</strong>
-                          </div>
-                          <a
-                            href={selectedProduct.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ fontSize: '0.72rem', color: '#7c3aed', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px', marginTop: '3px' }}
-                          >
-                            Link direto no site <ExternalLink size={11} />
-                          </a>
-                        </div>
-                      </div>
-
-                      {/* Seletor de Variação / Cor quando o produto tem variações */}
-                      {Array.isArray(baseSelectedProduct?.variacoes) && baseSelectedProduct.variacoes.length > 0 && (
-                        <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '8px' }}>
-                          <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                            🎨 Escolha a cor / variação para a arte ({baseSelectedProduct.variacoes.length} disponíveis):
-                          </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                            <button
-                              type="button"
-                              onClick={() => handleSelectVariation('all')}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                padding: '4px 9px',
-                                borderRadius: '999px',
-                                fontSize: '0.73rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                                border: selectedVariationKey === 'all' ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
-                                background: selectedVariationKey === 'all' ? 'rgba(124,58,237,0.14)' : 'var(--bg-primary)',
-                                color: selectedVariationKey === 'all' ? '#7c3aed' : 'var(--text-primary)',
-                              }}
-                              title="Mistura a foto de cada cor nos slides do carrossel"
-                            >
-                              🎨 Todas ({baseSelectedProduct.estoque} un)
-                            </button>
-                            {baseSelectedProduct.variacoes.map((v) => {
-                              const vKey = String(v.id || v.nome);
-                              const isSelVar = selectedVariationKey === vKey;
-                              const vThumb = getVariationPhotos(v)[0] || null;
-                              const vEst = Math.max(0, Number(v.estoque || 0));
-                              return (
-                                <button
-                                  key={vKey}
-                                  type="button"
-                                  onClick={() => handleSelectVariation(vKey)}
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '5px',
-                                    padding: '3px 9px 3px 4px',
-                                    borderRadius: '999px',
-                                    fontSize: '0.73rem',
-                                    fontWeight: 700,
-                                    cursor: 'pointer',
-                                    border: isSelVar ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
-                                    background: isSelVar ? 'rgba(124,58,237,0.14)' : 'var(--bg-primary)',
-                                    color: isSelVar ? '#7c3aed' : 'var(--text-primary)',
-                                    opacity: vEst <= 0 ? 0.6 : 1,
-                                  }}
-                                >
-                                  {vThumb && (
-                                    <img
-                                      src={vThumb}
-                                      alt={v.nome}
-                                      style={{ width: '20px', height: '20px', borderRadius: '50%', objectFit: 'cover' }}
-                                    />
-                                  )}
-                                  <span>{v.nome} ({vEst})</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <div>
-                      <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Formato</label>
-                      <select value={postType} onChange={(e) => setPostType(e.target.value)} style={inputStyle}>
-                        <option value="feed">📸 Feed (Foto)</option>
-                        <option value="carousel">🖼️ Carrossel</option>
-                        <option value="reels">🎬 Reels (Vídeo)</option>
-                        <option value="story">📱 Story (Arte)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Estilo / Tom</label>
-                      <select value={tone} onChange={(e) => setTone(e.target.value)} style={inputStyle}>
-                        <option value="venda_direta">🔥 Venda Direta</option>
-                        <option value="presente_emocional">🎁 Presente / Emocional</option>
-                        <option value="bastidores_3d">🖨️ Bastidores 3D</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
-                      💬 Ajuste / Ideia para a IA (opcional)
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Ex: cenário de mesa de madeira com luz quente / foco em presente"
-                      value={customInstructions}
-                      onChange={(e) => setCustomInstructions(e.target.value)}
-                      style={inputStyle}
-                    />
-                  </div>
-
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={handleGenerateAi}
-                    disabled={generatingAi || !selectedProduct}
-                    style={{
-                      background: 'linear-gradient(135deg, #7c3aed, #ec4899)',
-                      border: 'none',
-                      padding: '0.72rem',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: '8px',
-                    }}
-                  >
-                    <Sparkles size={17} />
-                    {generatingAi ? 'Gerando legenda & roteiro...' : 'Gerar Legenda & Roteiro com IA'}
-                  </button>
-
-                  {/* Estúdio Visual: Artes com IA em Tela Cheia + Carrossel Rápido + Reels Animado */}
-                  <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '12px', marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <div style={{ fontSize: '0.84rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <ImageIcon size={15} color="#ec4899" /> Criar Artes &amp; Vídeo (Tela Cheia 4:5 / 9:16)
-                    </div>
-
-                    {/* Modo: Divulgação Limpa (sem preço) vs Oferta com Preço */}
-                    <label
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        fontSize: '0.76rem',
-                        fontWeight: 700,
-                        padding: '7px 10px',
-                        borderRadius: '8px',
-                        background: showPriceInMedia ? 'rgba(16,185,129,0.12)' : 'rgba(124,58,237,0.10)',
-                        color: showPriceInMedia ? '#059669' : '#7c3aed',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={showPriceInMedia}
-                        onChange={(e) => setShowPriceInMedia(e.target.checked)}
-                      />
-                      {showPriceInMedia
-                        ? '💰 Exibir preço + 5% OFF no Pix'
-                        : '✨ Modo Divulgação (SEM preço — leva ao site)'}
-                    </label>
-
-                    {/* Configuração das Imagens de IA: Quantidade (1..4) + Descrição individual + Slide final Logo */}
-                    <div
-                      style={{
-                        padding: '10px',
-                        borderRadius: '10px',
-                        background: 'var(--bg-secondary)',
-                        border: '1px solid rgba(124, 58, 237, 0.25)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px',
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                          🎨 Quantas imagens criar com IA:
-                        </span>
-                        <div style={{ display: 'flex', gap: '4px' }}>
-                          {[1, 2, 3, 4].map((n) => (
-                            <button
-                              key={n}
-                              type="button"
-                              onClick={() => setAiImageCount(n)}
-                              style={{
-                                minWidth: '32px',
-                                padding: '4px 8px',
-                                borderRadius: '7px',
-                                fontSize: '0.76rem',
-                                fontWeight: 800,
-                                cursor: 'pointer',
-                                border: aiImageCount === n ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
-                                background: aiImageCount === n ? '#7c3aed' : 'var(--bg-primary)',
-                                color: aiImageCount === n ? '#ffffff' : 'var(--text-primary)',
-                              }}
-                            >
-                              {n}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Cartões com descrição individual + foto base para cada imagem de IA */}
-                      {(() => {
-                        const availPhotos = selectedProduct ? getStudioPhotos() : [];
-                        const placeholders = [
-                          'Descreva a Capa (opcional). Ex.: peça sobre mesa de madeira clara com luz natural da manhã',
-                          'Descreva a Imagem 2 (opcional). Ex.: close destacando o acabamento 3D em estante minimalista',
-                          'Descreva a Imagem 3 (opcional). Ex.: ambiente aconchegante como sugestão de presente',
-                          'Descreva a Imagem 4 (opcional). Ex.: detalhe em outro ângulo ou combinação de decoração',
-                        ];
-                        return (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                            {Array.from({ length: aiImageCount }, (_, idx) => {
-                              const spec = aiSlideSpecs[idx] || { prompt: '', photoIdx: idx };
-                              const safeIdx = availPhotos.length > 0
-                                ? (Number(spec.photoIdx || 0) < availPhotos.length ? Number(spec.photoIdx || 0) : idx % availPhotos.length)
-                                : 0;
-                              const thumbUrl = availPhotos[safeIdx] || '';
-                              return (
-                                <div
-                                  key={idx}
-                                  style={{
-                                    padding: '7px 8px',
-                                    borderRadius: '8px',
-                                    background: 'var(--bg-primary)',
-                                    border: '1px solid var(--border-color)',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: '5px',
-                                  }}
-                                >
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                                    <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#7c3aed' }}>
-                                      {idx === 0 ? '✨ Imagem 1 (Capa)' : `✨ Imagem ${idx + 1}`}
-                                    </span>
-                                    {availPhotos.length > 1 && (
-                                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                                        {thumbUrl && (
-                                          <img
-                                            src={thumbUrl}
-                                            alt=""
-                                            style={{ width: '20px', height: '20px', borderRadius: '4px', objectFit: 'cover', border: '1px solid var(--border-color)' }}
-                                          />
-                                        )}
-                                        <select
-                                          value={safeIdx}
-                                          onChange={(e) => {
-                                            const nextPhotoIdx = Number(e.target.value);
-                                            setAiSlideSpecs((prev) =>
-                                              prev.map((item, i) => (i === idx ? { ...item, photoIdx: nextPhotoIdx } : item))
-                                            );
-                                          }}
-                                          style={{
-                                            padding: '2px 5px',
-                                            borderRadius: '6px',
-                                            border: '1px solid var(--border-color)',
-                                            background: 'var(--bg-secondary)',
-                                            color: 'var(--text-primary)',
-                                            fontSize: '0.69rem',
-                                            fontWeight: 700,
-                                          }}
-                                          title="Escolha qual foto real do produto servirá de referência para esta imagem"
-                                        >
-                                          {availPhotos.map((_, pIdx) => (
-                                            <option key={pIdx} value={pIdx}>
-                                              Foto {pIdx + 1}
-                                            </option>
-                                          ))}
-                                        </select>
-                                      </div>
-                                    )}
-                                  </div>
-                                  <textarea
-                                    rows={2}
-                                    value={spec.prompt || ''}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setAiSlideSpecs((prev) =>
-                                        prev.map((item, i) => (i === idx ? { ...item, prompt: val } : item))
-                                      );
-                                    }}
-                                    placeholder={placeholders[idx]}
-                                    style={{
-                                      ...inputStyle,
-                                      padding: '0.38rem 0.55rem',
-                                      fontSize: '0.75rem',
-                                      fontFamily: 'inherit',
-                                      resize: 'vertical',
-                                      lineHeight: 1.35,
-                                    }}
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
-                        );
-                      })()}
-
-                      {/* Último slide oficial com Logo & Site (Grátis) */}
-                      <label
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '7px',
-                          fontSize: '0.73rem',
-                          fontWeight: 700,
-                          color: 'var(--text-primary)',
-                          cursor: 'pointer',
-                          paddingTop: '2px',
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={includeClosingSlide}
-                          onChange={(e) => setIncludeClosingSlide(e.target.checked)}
-                          style={{ accentColor: '#7c3aed' }}
-                        />
-                        <span>
-                          🏷️ Incluir último slide com Logo A&amp;M 3D &amp; Site (Grátis • Total:{' '}
-                          <strong>{aiImageCount + (includeClosingSlide ? 1 : 0)} {aiImageCount + (includeClosingSlide ? 1 : 0) === 1 ? 'imagem' : 'slides'}</strong>)
-                        </span>
-                      </label>
-                    </div>
-
-                    {/* Botão Principal: Imagens de Estúdio com IA (Nano Banana / Gemini Image) */}
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={handleGenerateAiCarousel}
-                      disabled={!selectedProduct || generatingAiArt || generatingCarousel}
-                      style={{
-                        background: 'linear-gradient(135deg, #6366f1, #a855f7, #ec4899)',
-                        border: 'none',
-                        padding: '0.68rem',
-                        fontWeight: 800,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <Sparkles size={15} />
-                      {generatingAiArt
-                        ? `IA criando ${aiImageCount} ${aiImageCount === 1 ? 'imagem' : 'imagens'} (15–30s)...`
-                        : `✨ Gerar ${aiImageCount} ${aiImageCount === 1 ? 'Imagem' : 'Imagens'} com IA${includeClosingSlide ? ' + Logo' : ''}`}
-                    </button>
-
-                    {/* Botão Carrossel Rápido Gratuito (Full-Bleed 4:5 sem quadradinho) */}
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={handleGenerateCarousel}
-                      disabled={!selectedProduct || generatingCarousel || generatingAiArt}
-                      style={{
-                        background: '#2563eb',
-                        borderColor: '#2563eb',
-                        padding: '0.58rem',
-                        fontWeight: 800,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <Layers size={15} />
-                      {generatingCarousel ? 'Montando 3 slides...' : '⚡ Carrossel Rápido Grátis (Tela Cheia 4:5)'}
-                    </button>
-
-                    {/* Seletor de Trilha / Áudio do Vídeo Reels */}
-                    <div
-                      style={{
-                        padding: '9px 10px',
-                        borderRadius: '10px',
-                        background: 'var(--bg-secondary)',
-                        border: '1px solid var(--border-color)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '6px',
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                        <label style={{ fontSize: '0.73rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px', color: 'var(--text-primary)' }}>
-                          <Music size={13} color="#ec4899" /> Áudio do Vídeo Reels
-                        </label>
-                        {reelsAudioTrack !== 'none' && (
-                          <button
-                            type="button"
-                            className="btn-outline btn-sm"
-                            onClick={handleToggleAudioPreview}
-                            disabled={reelsAudioTrack === 'custom' && !customAudioFile}
-                            style={{
-                              padding: '2px 8px',
-                              fontSize: '0.71rem',
-                              fontWeight: 700,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              borderColor: previewingAudio ? '#ec4899' : undefined,
-                              color: previewingAudio ? '#ec4899' : undefined,
-                            }}
-                          >
-                            {previewingAudio ? <><Square size={10} /> Parar</> : <><Play size={10} /> Ouvir</>}
-                          </button>
-                        )}
-                      </div>
-
-                      <select
-                        value={reelsAudioTrack}
-                        onChange={(e) => {
-                          stopAudioPreview();
-                          setReelsAudioTrack(e.target.value);
-                        }}
-                        style={{ ...inputStyle, padding: '0.42rem 0.55rem', fontSize: '0.77rem' }}
-                      >
-                        {Object.entries(REELS_AUDIO_TRACKS).map(([k, info]) => (
-                          <option key={k} value={k}>{info.label}</option>
-                        ))}
-                      </select>
-
-                      {reelsAudioTrack === 'custom' && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                          <input
-                            type="file"
-                            accept="audio/*"
-                            onChange={(e) => {
-                              stopAudioPreview();
-                              setCustomAudioFile(e.target.files?.[0] || null);
-                            }}
-                            style={{ fontSize: '0.74rem' }}
-                          />
-                          {customAudioFile && (
-                            <span style={{ fontSize: '0.7rem', color: '#059669', fontWeight: 700 }}>
-                              ✅ Selecionado: {customAudioFile.name}
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
-                        {REELS_AUDIO_TRACKS[reelsAudioTrack]?.vibe}
-                      </div>
-                    </div>
-
-                    {/* Botão Vídeo Reels Animado */}
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      onClick={handleGenerateReelsVideo}
-                      disabled={!selectedProduct || generatingVideo}
-                      style={{
-                        background: 'linear-gradient(135deg, #ea580c, #db2777)',
-                        border: 'none',
-                        padding: '0.58rem',
-                        fontWeight: 800,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '6px',
-                      }}
-                    >
-                      <Film size={15} />
-                      {generatingVideo ? `Gravando Vídeo Reels (${videoProgress}%)...` : '🎬 Gerar Vídeo Reels Animado (12s • Grátis)'}
-                    </button>
-
-                    {generatingVideo && (
-                      <div style={{ width: '100%', height: '6px', borderRadius: '999px', background: 'var(--bg-secondary)', overflow: 'hidden' }}>
-                        <div style={{ width: `${videoProgress}%`, height: '100%', background: 'linear-gradient(90deg, #ea580c, #ec4899)', transition: 'width 0.15s' }} />
-                      </div>
-                    )}
-
-                    {/* Estúdio Meshy Pro: Prompt Cinematográfico em Inglês + Importar .mp4 p/ Reels */}
-                    <button
-                      type="button"
-                      onClick={() => setShowMeshyStudio((p) => !p)}
-                      style={{
-                        background: showMeshyStudio ? 'rgba(14, 165, 233, 0.14)' : 'rgba(14, 165, 233, 0.08)',
-                        border: '1.5px solid rgba(14, 165, 233, 0.45)',
-                        borderRadius: '10px',
-                        padding: '8px 10px',
-                        fontSize: '0.78rem',
-                        fontWeight: 800,
-                        color: '#0284c7',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <span>🎥 Vídeo IA via Meshy Pro (Prompt + Importar .mp4)</span>
-                      <span>{showMeshyStudio ? '▲' : '▼'}</span>
-                    </button>
-
-                    {showMeshyStudio && (
-                      <div
-                        style={{
-                          padding: '10px',
-                          borderRadius: '10px',
-                          background: 'var(--bg-secondary)',
-                          border: '1px solid rgba(14, 165, 233, 0.35)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '8px',
-                        }}
-                      >
-                        <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                          Descreva em português o que você imagina e o sistema cria um <strong>prompt cinematográfico em inglês</strong> otimizado p/ o <strong>Meshy Web</strong> (<code>meshy.ai</code>) respeitando a escala real da peça!
-                        </div>
-
-                        <div>
-                          <label style={{ fontSize: '0.71rem', fontWeight: 800, display: 'block', marginBottom: '3px' }}>
-                            💬 Sua ideia para o vídeo (opcional — em português)
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={meshyUserIdea}
-                            onChange={(e) => setMeshyUserIdea(e.target.value)}
-                            placeholder="Ex.: câmera girando devagar em volta da peça em uma mesa de madeira clara, luz quente de fim de tarde..."
-                            style={{ ...inputStyle, padding: '0.42rem 0.55rem', fontSize: '0.75rem', fontFamily: 'inherit', resize: 'vertical' }}
-                          />
-                        </div>
-
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: '6px' }}>
-                          <div>
-                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                              Estilo de Câmera
-                            </label>
-                            <select
-                              value={meshyCameraStyle}
-                              onChange={(e) => setMeshyCameraStyle(e.target.value)}
-                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.74rem' }}
-                            >
-                              <option value="orbit_smooth">🎥 Órbita Suave (giro)</option>
-                              <option value="macro_zoom">🔍 Zoom Lento / Detalhes 3D</option>
-                              <option value="lifestyle_warm">☀️ Lifestyle / Luz Natural</option>
-                              <option value="studio_luxury">✨ Estúdio Luxo / Vitrine</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                              Duração
-                            </label>
-                            <select
-                              value={meshyDuration}
-                              onChange={(e) => setMeshyDuration(Number(e.target.value))}
-                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.74rem' }}
-                            >
-                              <option value={5}>5 seg</option>
-                              <option value={6}>6 seg</option>
-                              <option value={8}>8 seg</option>
-                              <option value={10}>10 seg</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn-primary btn-sm"
-                            onClick={handleGenerateMeshyPrompt}
-                            disabled={!selectedProduct || generatingMeshyPrompt}
-                            style={{ flex: 1, background: 'linear-gradient(135deg, #0284c7, #6366f1)', border: 'none', fontWeight: 800, fontSize: '0.76rem' }}
-                          >
-                            {generatingMeshyPrompt ? 'Criando prompt...' : '✨ Gerar Prompt Top p/ Meshy (Grátis)'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-outline btn-sm"
-                            onClick={handleDownloadBasePhotoForMeshy}
-                            disabled={!selectedProduct}
-                            style={{ fontSize: '0.73rem', fontWeight: 700 }}
-                            title="Baixa a melhor foto de referência para subir no Meshy Web"
-                          >
-                            ⬇️ Foto Base
-                          </button>
-                        </div>
-
-                        {meshyPromptResult && (
-                          <div
-                            style={{
-                              padding: '8px',
-                              borderRadius: '8px',
-                              background: 'var(--bg-primary)',
-                              border: '1px solid rgba(14, 165, 233, 0.35)',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '6px',
-                            }}
-                          >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                              <strong style={{ fontSize: '0.72rem', color: '#0284c7' }}>🇺🇸 Prompt Cinematográfico (cole no Meshy):</strong>
-                              <button
-                                type="button"
-                                className="btn-outline btn-sm"
-                                style={{ padding: '2px 8px', fontSize: '0.7rem', fontWeight: 800, borderColor: '#0284c7', color: '#0284c7' }}
-                                onClick={() => copyText(meshyPromptResult.prompt_en, 'meshy_en')}
-                              >
-                                {copiedFlag === 'meshy_en' ? '✅ Copiado!' : '📋 Copiar Prompt'}
-                              </button>
-                            </div>
-                            <textarea
-                              readOnly
-                              rows={4}
-                              value={meshyPromptResult.prompt_en || ''}
-                              style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.72rem', fontFamily: 'monospace', lineHeight: 1.38 }}
-                            />
-
-                            {meshyPromptResult.negative_prompt_en && (
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                                <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  🚫 Negativo: {meshyPromptResult.negative_prompt_en}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="btn-outline btn-sm"
-                                  style={{ padding: '2px 7px', fontSize: '0.68rem', flexShrink: 0 }}
-                                  onClick={() => copyText(meshyPromptResult.negative_prompt_en, 'meshy_neg')}
-                                >
-                                  {copiedFlag === 'meshy_neg' ? '✅' : '📋 Negativo'}
-                                </button>
-                              </div>
-                            )}
-
-                            {meshyPromptResult.scene_summary_pt && (
-                              <div style={{ fontSize: '0.71rem', color: 'var(--text-primary)', lineHeight: 1.38 }}>
-                                <strong>🎬 O que vai gerar:</strong> {meshyPromptResult.scene_summary_pt}
-                              </div>
-                            )}
-                            {meshyPromptResult.meshy_settings_pt && (
-                              <div style={{ fontSize: '0.69rem', color: '#059669', fontWeight: 600, lineHeight: 1.35 }}>
-                                ⚙️ {meshyPromptResult.meshy_settings_pt}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Importar vídeo .mp4 pronto do Meshy */}
-                        <div style={{ borderTop: '1px dashed var(--border-color)', paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                          <div style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                            📂 Já baixou o vídeo do Meshy? Importe aqui p/ finalizar o Reels:
-                          </div>
-                          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              checked={meshyAddOutro}
-                              onChange={(e) => setMeshyAddOutro(e.target.checked)}
-                              style={{ accentColor: '#0284c7' }}
-                            />
-                            <span>🏷️ Colar encerramento oficial A&amp;M 3D (+3s com Logo &amp; aem3d.com.br)</span>
-                          </label>
-                          <label
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: '6px',
-                              padding: '7px 10px',
-                              borderRadius: '8px',
-                              border: '1.5px dashed #0284c7',
-                              background: 'var(--bg-primary)',
-                              color: '#0284c7',
-                              fontSize: '0.76rem',
-                              fontWeight: 800,
-                              cursor: importingMeshyVideo ? 'wait' : 'pointer',
-                            }}
-                          >
-                            <UploadCloud size={14} />
-                            {importingMeshyVideo
-                              ? `Finalizando Reels (${videoProgress}%)...`
-                              : 'Selecionar vídeo .mp4 do Meshy'}
-                            <input
-                              type="file"
-                              accept="video/mp4,video/webm,video/*"
-                              disabled={importingMeshyVideo || !selectedProduct}
-                              onChange={(e) => {
-                                const f = e.target.files?.[0];
-                                e.target.value = '';
-                                if (f) handleImportMeshyVideo(f);
-                              }}
-                              style={{ display: 'none' }}
-                            />
-                          </label>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Botões Arte Única Story / Feed */}
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                      <button
-                        type="button"
-                        className="btn-outline btn-sm"
-                        onClick={() => handleDownloadArt('story')}
-                        disabled={!selectedProduct}
-                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700, fontSize: '0.76rem' }}
-                      >
-                        <Download size={13} /> Arte Story
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-outline btn-sm"
-                        onClick={() => handleDownloadArt('feed')}
-                        disabled={!selectedProduct}
-                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', fontWeight: 700, fontSize: '0.76rem' }}
-                      >
-                        <Download size={13} /> Arte Feed 4:5
-                      </button>
-                    </div>
-
-                    {/* Ajustes Manuais Recolhidos (só abre SE o usuário quiser alterar tema ou texto) */}
-                    <button
-                      type="button"
-                      onClick={() => setShowManualTextAdjust((p) => !p)}
-                      style={{
-                        background: 'transparent',
-                        border: '1px dashed var(--border-color)',
-                        borderRadius: '8px',
-                        padding: '6px 10px',
-                        fontSize: '0.75rem',
-                        fontWeight: 700,
-                        color: 'var(--text-secondary)',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                      }}
-                    >
-                      {showManualTextAdjust ? '▲ Ocultar ajustes manuais de tema/textos' : '✏️ Ajustar tema ou textos manualmente (opcional)'}
-                    </button>
-
-                    {showManualTextAdjust && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '7px', padding: '10px', borderRadius: '8px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)' }}>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                          <div>
-                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Tema Visual</label>
-                            <select
-                              value={creativeTheme}
-                              onChange={(e) => setCreativeTheme(e.target.value)}
-                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.76rem' }}
-                            >
-                              {Object.entries(CREATIVE_THEMES).map(([k, t]) => (
-                                <option key={k} value={k}>{t.label}</option>
-                              ))}
-                            </select>
-                          </div>
-                          <div>
-                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>Selo do Topo</label>
-                            <input
-                              type="text"
-                              value={creativeBadge}
-                              onChange={(e) => setCreativeBadge(e.target.value)}
-                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.76rem' }}
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Título principal (Capa / Cena 1)
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.story_headline}
-                            onChange={(e) => setDraft((p) => ({ ...p, story_headline: e.target.value }))}
-                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
-                          />
-                        </div>
-
-                        <div>
-                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Subtítulo (Capa / Cena 1)
-                          </label>
-                          <input
-                            type="text"
-                            value={scene1Sub}
-                            onChange={(e) => setScene1Sub(e.target.value)}
-                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
-                          />
-                        </div>
-
-                        <div>
-                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Texto de destaque (Slide 2 / Cena 2)
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={scene2Text}
-                            onChange={(e) => setScene2Text(e.target.value)}
-                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem', fontFamily: 'inherit', resize: 'vertical' }}
-                          />
-                        </div>
-
-                        <div>
-                          <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
-                            Chamada final (Slide 3 / Cena 3 — antes do site)
-                          </label>
-                          <input
-                            type="text"
-                            value={scene3Text}
-                            onChange={(e) => setScene3Text(e.target.value)}
-                            style={{ ...inputStyle, padding: '0.38rem 0.55rem', fontSize: '0.78rem' }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Coluna Direita: Prévia Visual (Carrossel / Vídeo) + Editor do Post */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-                  {/* Prévia do Carrossel Gerado (3 Slides) */}
-                  {carouselSlides.length > 0 && (
-                    <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(37, 99, 235, 0.35)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
-                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          <Layers size={16} color="#2563eb" /> Prévia do Carrossel Gerado ({carouselSlides.length} Slides • 1080×1350 4:5)
-                          {carouselSlides.every((s) => s.savedPublicUrl) ? (
-                            <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(16,185,129,0.14)', color: '#059669', fontWeight: 700 }}>
-                              ☁️ Salvo na Galeria
-                            </span>
-                          ) : savingToGallery ? (
-                            <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed', fontWeight: 700 }}>
-                              ⏳ Salvando na Galeria...
-                            </span>
-                          ) : null}
-                        </h3>
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          {!carouselSlides.every((s) => s.savedPublicUrl) && (
-                            <button
-                              type="button"
-                              className="btn-outline btn-sm"
-                              disabled={savingToGallery}
-                              onClick={handleSaveCurrentCarouselToGallery}
-                              style={{ borderColor: '#7c3aed', color: '#7c3aed', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                            >
-                              💾 {savingToGallery ? 'Salvando...' : 'Salvar na Galeria'}
-                            </button>
-                          )}
-                          <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllCarousel}>
-                            <Download size={14} /> Baixar Slides
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-primary btn-sm"
-                            disabled={uploadingMedia || savingToGallery}
-                            onClick={handleUploadCarouselToPost}
-                            style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                          >
-                            <UploadCloud size={14} /> {uploadingMedia ? 'Enviando...' : 'Usar no Post / Agendar'}
-                          </button>
-                        </div>
-                      </div>
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns:
-                            carouselSlides.length === 1
-                              ? 'minmax(220px, 320px)'
-                              : carouselSlides.length === 2
-                              ? 'repeat(2, 1fr)'
-                              : 'repeat(auto-fill, minmax(195px, 1fr))',
-                          gap: '10px',
-                        }}
-                      >
-                        {carouselSlides.map((sl) => (
-                          <div key={sl.index} style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'center' }}>
-                            <img
-                              src={sl.dataUrl}
-                              alt={sl.label}
-                              style={{ width: '100%', aspectRatio: '4 / 5', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border-color)' }}
-                            />
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '4px', fontSize: '0.73rem' }}>
-                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sl.label}</span>
-                              <div style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
-                                {sl.isAi && (
-                                  <button
-                                    type="button"
-                                    className="btn-outline btn-sm"
-                                    style={{ padding: '2px 7px', fontSize: '0.7rem', borderColor: '#8b5cf6', color: '#7c3aed' }}
-                                    disabled={regeneratingSlideIdx !== null || generatingAiArt}
-                                    onClick={() => handleRegenerateSingleAiSlide(sl.index)}
-                                    title="Refazer apenas este slide com IA sem alterar os outros"
-                                  >
-                                    {regeneratingSlideIdx === sl.index ? '⏳...' : '🔄 Refazer'}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="btn-outline btn-sm"
-                                  style={{ padding: '2px 7px', fontSize: '0.7rem' }}
-                                  onClick={() => {
-                                    if (sl.blob || (sl.dataUrl && sl.dataUrl.startsWith('data:'))) {
-                                      triggerBlobDownload(sl.blob || sl.dataUrl, sl.filename);
-                                    } else {
-                                      handleDownloadRemoteAsset({
-                                        public_url: sl.savedPublicUrl || sl.dataUrl,
-                                        ft_id: selectedProduct?.ft_id,
-                                        slide_index: sl.index,
-                                      });
-                                    }
-                                  }}
-                                >
-                                  ⬇️ Baixar
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Faixa rápida de Artes já salvas na nuvem para o produto selecionado */}
-                  {selectedProduct && selectedProductBatches.length > 0 && (
-                    <div className="card" style={{ padding: '0.95rem 1.1rem', border: '1px solid rgba(124, 58, 237, 0.28)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '0.6rem' }}>
-                        <span style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                          🖼️ Artes salvas na nuvem para {selectedProduct.ft_id} ({selectedProductBatches.length} {selectedProductBatches.length === 1 ? 'carrossel' : 'carrosséis'})
-                        </span>
-                        <button
-                          type="button"
-                          className="btn-outline btn-sm"
-                          onClick={() => {
-                            setGalleryFilterFt(selectedProduct.ft_id);
-                            setActiveTab('gallery');
-                          }}
-                          style={{ fontSize: '0.74rem', padding: '3px 9px' }}
-                        >
-                          Ver na Galeria →
-                        </button>
-                      </div>
-                      <div style={{ display: 'flex', gap: '10px', overflowX: 'auto', paddingBottom: '4px' }}>
-                        {selectedProductBatches.map((batch) => {
-                          const cover = batch.assets[0];
-                          return (
-                            <div
-                              key={batch.batchId}
-                              style={{
-                                minWidth: '175px',
-                                padding: '7px',
-                                borderRadius: '10px',
-                                border: '1px solid var(--border-color)',
-                                background: 'var(--bg-secondary)',
-                                display: 'flex',
-                                gap: '8px',
-                                alignItems: 'center',
-                              }}
-                            >
-                              {cover?.public_url && (
-                                <img
-                                  src={cover.public_url}
-                                  alt=""
-                                  style={{ width: '44px', height: '55px', objectFit: 'cover', borderRadius: '6px', flexShrink: 0 }}
-                                />
-                              )}
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                                  {batch.source === 'ai_carousel' ? '✨ Arte IA' : '⚡ Rápido'} ({batch.assets.length})
-                                </div>
-                                <div style={{ fontSize: '0.67rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                  {batch.variation_name || 'Padrão'} • {new Date(batch.created_at).toLocaleDateString('pt-BR')}
-                                </div>
-                                <button
-                                  type="button"
-                                  className="btn-outline btn-sm"
-                                  onClick={() => handleLoadGalleryBatchIntoStudio(batch.assets)}
-                                  style={{ marginTop: '4px', padding: '2px 7px', fontSize: '0.68rem', fontWeight: 700, borderColor: '#7c3aed', color: '#7c3aed' }}
-                                >
-                                  Carregar aqui
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Prévia do Vídeo Reels Gerado */}
-                  {generatedVideo && (
-                    <div className="card" style={{ padding: '1.15rem', border: '1.5px solid rgba(236, 72, 153, 0.35)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
-                        <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          <Film size={16} color="#ec4899" /> Vídeo Reels Animado Pronto ({generatedVideo.durationSec}s • .{generatedVideo.ext})
-                          <span
-                            style={{
-                              fontSize: '0.7rem',
-                              padding: '2px 8px',
-                              borderRadius: '999px',
-                              background: generatedVideo.hasAudio ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.14)',
-                              color: generatedVideo.hasAudio ? '#059669' : '#d97706',
-                              fontWeight: 700,
-                            }}
-                          >
-                            {generatedVideo.hasAudio ? `🎶 ${generatedVideo.audioTrackLabel}` : '🔇 Sem áudio (p/ Áudio Viral)'}
-                          </span>
-                        </h3>
-                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn-outline btn-sm"
-                            onClick={() => triggerBlobDownload(generatedVideo.blob, generatedVideo.filename)}
-                          >
-                            <Download size={14} /> Baixar Vídeo (.{generatedVideo.ext})
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-primary btn-sm"
-                            disabled={uploadingMedia}
-                            onClick={handleUploadVideoToPost}
-                            style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                          >
-                            <UploadCloud size={14} /> {uploadingMedia ? 'Enviando...' : 'Usar Vídeo no Post'}
-                          </button>
-                        </div>
-                      </div>
-                      {!generatedVideo.hasAudio && (
-                        <div
-                          style={{
-                            marginBottom: '0.75rem',
-                            padding: '8px 10px',
-                            borderRadius: '8px',
-                            background: 'rgba(245, 158, 11, 0.10)',
-                            border: '1px solid rgba(245, 158, 11, 0.28)',
-                            fontSize: '0.74rem',
-                            color: 'var(--text-primary)',
-                            lineHeight: 1.4,
-                          }}
-                        >
-                          🔥 <strong>Para usar Áudio Viral:</strong> baixe o vídeo acima → envie p/ seu celular → no app do Instagram toque em <strong>+ → Reel</strong> → selecione o vídeo → toque em <strong>🎵 Áudio → Em Alta</strong> e escolha uma música com a setinha <strong>↗</strong>!
-                        </div>
-                      )}
-                      <div style={{ display: 'flex', justifyContent: 'center', background: '#0f172a', borderRadius: '12px', padding: '10px' }}>
-                        <video
-                          src={generatedVideo.url}
-                          controls
-                          loop
-                          playsInline
-                          style={{ maxHeight: '380px', borderRadius: '10px', aspectRatio: '9 / 16' }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                    <h3 style={{ margin: 0, fontSize: '1rem' }}>
-                      2. Revisar, Copiar ou Agendar {editingPostId ? '(Editando Post)' : ''}
-                    </h3>
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      <button
-                        type="button"
-                        className="btn-outline btn-sm"
-                        onClick={() => copyText([draft.caption, draft.hashtags].filter(Boolean).join('\n\n'), 'caption')}
-                        disabled={!draft.caption}
-                      >
-                        {copiedFlag === 'caption' ? <><Check size={14} /> Copiado!</> : <><Copy size={14} /> Copiar Legenda</>}
-                      </button>
-                      {selectedProduct && (
-                        <button
-                          type="button"
-                          className="btn-outline btn-sm"
-                          onClick={() => copyText(selectedProduct.url, 'link')}
-                        >
-                          {copiedFlag === 'link' ? <><Check size={14} /> Link Copiado!</> : '🔗 Copiar Link Produto'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Legenda do Post</label>
-                    <textarea
-                      rows={7}
-                      value={draft.caption}
-                      onChange={(e) => setDraft((p) => ({ ...p, caption: e.target.value }))}
-                      placeholder='Clique em "Gerar Post & Roteiro com IA" ao lado ou escreva sua legenda aqui...'
-                      style={{ ...inputStyle, fontFamily: 'inherit', resize: 'vertical', lineHeight: 1.5 }}
-                    />
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Hashtags</label>
-                    <input
-                      type="text"
-                      value={draft.hashtags}
-                      onChange={(e) => setDraft((p) => ({ ...p, hashtags: e.target.value }))}
-                      placeholder="#impressao3d #aem3d ..."
-                      style={inputStyle}
-                    />
-                  </div>
-
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                      <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>🎬 Roteiro de Reels (20–25s)</label>
-                      {draft.reels_script && (
-                        <button
-                          type="button"
-                          className="btn-outline btn-sm"
-                          style={{ padding: '2px 8px', fontSize: '0.72rem' }}
-                          onClick={() => copyText(draft.reels_script, 'reels')}
-                        >
-                          {copiedFlag === 'reels' ? '✅ Copiado!' : '📋 Copiar Roteiro'}
-                        </button>
-                      )}
-                    </div>
-                    <textarea
-                      rows={5}
-                      value={draft.reels_script}
-                      onChange={(e) => setDraft((p) => ({ ...p, reels_script: e.target.value }))}
-                      placeholder="Roteiro cena por cena gerado automaticamente pela IA..."
-                      style={{ ...inputStyle, fontFamily: 'inherit', resize: 'vertical', fontSize: '0.82rem', lineHeight: 1.45 }}
-                    />
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
-                      URLs de Mídia (1 por linha — para Carrossel coloque de 2 a 10 fotos; para Reels coloque URL pública do vídeo .mp4)
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={draft.mediaUrlsText}
-                      onChange={(e) => setDraft((p) => ({ ...p, mediaUrlsText: e.target.value }))}
-                      placeholder="https://..."
-                      style={{ ...inputStyle, fontFamily: 'monospace', fontSize: '0.78rem' }}
-                    />
-                  </div>
-
-                  {/* Barra de Ação / Agendamento */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'flex-end',
-                      flexWrap: 'wrap',
-                      gap: '10px',
-                      paddingTop: '10px',
-                      borderTop: '1px solid var(--border-color)',
-                    }}
-                  >
-                    <div>
-                      <label style={{ fontSize: '0.76rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
-                        📅 Data e Hora para Agendamento
-                      </label>
-                      <input
-                        type="datetime-local"
-                        value={draft.scheduledAt}
-                        onChange={(e) => setDraft((p) => ({ ...p, scheduledAt: e.target.value }))}
-                        style={{ ...inputStyle, width: '215px' }}
-                      />
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn-outline"
-                        disabled={savingPost}
-                        onClick={() => handleSavePost('draft')}
-                      >
-                        💾 Salvar Rascunho
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={savingPost}
-                        onClick={() => handleSavePost('scheduled')}
-                      >
-                        📅 Agendar no Calendário
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={publishingNow || !draft.caption}
-                        onClick={() =>
-                          handlePublishPostNow({
-                            id: editingPostId,
-                            title: draft.title,
-                            post_type: postType,
-                            caption: draft.caption,
-                            hashtags: draft.hashtags,
-                            media_urls: draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean),
-                          })
-                        }
-                        style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                      >
-                        <Send size={14} /> {publishingNow ? 'Publicando...' : 'Publicar Agora'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                </div>
-              </div>
-            </div>
+            <MarketingStudioWizard
+              studioStep={studioStep}
+              setStudioStep={setStudioStep}
+              reelsMode={reelsMode}
+              setReelsMode={setReelsMode}
+              lightboxImage={lightboxImage}
+              setLightboxImage={setLightboxImage}
+              previewSlideIdx={previewSlideIdx}
+              setPreviewSlideIdx={setPreviewSlideIdx}
+              showAdvancedUrls={showAdvancedUrls}
+              setShowAdvancedUrls={setShowAdvancedUrls}
+              showReelsScriptBox={showReelsScriptBox}
+              setShowReelsScriptBox={setShowReelsScriptBox}
+              weeklySuggestions={weeklySuggestions}
+              filteredCatalog={filteredCatalog}
+              selectedFtId={selectedFtId}
+              selectedProduct={selectedProduct}
+              baseSelectedProduct={baseSelectedProduct}
+              selectedVariationKey={selectedVariationKey}
+              productSearch={productSearch}
+              setProductSearch={setProductSearch}
+              selectProductInStudio={selectProductInStudio}
+              handleSelectVariation={handleSelectVariation}
+              getProductPhotosForSelection={getProductPhotosForSelection}
+              getVariationPhotos={getVariationPhotos}
+              buildVariationCleanTitle={buildVariationCleanTitle}
+              getRealProductPhotos={getRealProductPhotos}
+              fmtBRL={fmtBRL}
+              postType={postType}
+              setPostType={setPostType}
+              tone={tone}
+              setTone={setTone}
+              showPriceInMedia={showPriceInMedia}
+              setShowPriceInMedia={setShowPriceInMedia}
+              customInstructions={customInstructions}
+              setCustomInstructions={setCustomInstructions}
+              editingPostId={editingPostId}
+              mktConfig={mktConfig}
+              setActiveTab={setActiveTab}
+              aiImageCount={aiImageCount}
+              setAiImageCount={setAiImageCount}
+              includeClosingSlide={includeClosingSlide}
+              setIncludeClosingSlide={setIncludeClosingSlide}
+              aiSlideSpecs={aiSlideSpecs}
+              setAiSlideSpecs={setAiSlideSpecs}
+              generatingAiArt={generatingAiArt}
+              generatingCarousel={generatingCarousel}
+              carouselSlides={carouselSlides}
+              regeneratingSlideIdx={regeneratingSlideIdx}
+              slideRefineInputs={slideRefineInputs}
+              setSlideRefineInputs={setSlideRefineInputs}
+              savingToGallery={savingToGallery}
+              uploadingMedia={uploadingMedia}
+              selectedProductBatches={selectedProductBatches}
+              setGalleryFilterFt={setGalleryFilterFt}
+              handleGenerateAiCarousel={handleGenerateAiCarousel}
+              handleGenerateCarousel={handleGenerateCarousel}
+              handleRegenerateSingleAiSlide={handleRegenerateSingleAiSlide}
+              handleMoveCarouselSlide={handleMoveCarouselSlide}
+              handleRemoveCarouselSlide={handleRemoveCarouselSlide}
+              handleSaveCurrentCarouselToGallery={handleSaveCurrentCarouselToGallery}
+              handleDownloadAllCarousel={handleDownloadAllCarousel}
+              handleUploadCarouselToPost={handleUploadCarouselToPost}
+              handleLoadGalleryBatchIntoStudio={handleLoadGalleryBatchIntoStudio}
+              handleDownloadArt={handleDownloadArt}
+              handleDownloadRemoteAsset={handleDownloadRemoteAsset}
+              triggerBlobDownload={triggerBlobDownload}
+              showManualTextAdjust={showManualTextAdjust}
+              setShowManualTextAdjust={setShowManualTextAdjust}
+              creativeTheme={creativeTheme}
+              setCreativeTheme={setCreativeTheme}
+              creativeBadge={creativeBadge}
+              setCreativeBadge={setCreativeBadge}
+              scene1Sub={scene1Sub}
+              setScene1Sub={setScene1Sub}
+              scene2Text={scene2Text}
+              setScene2Text={setScene2Text}
+              scene3Text={scene3Text}
+              setScene3Text={setScene3Text}
+              reelsAudioTrack={reelsAudioTrack}
+              setReelsAudioTrack={setReelsAudioTrack}
+              customAudioFile={customAudioFile}
+              setCustomAudioFile={setCustomAudioFile}
+              previewingAudio={previewingAudio}
+              stopAudioPreview={stopAudioPreview}
+              handleToggleAudioPreview={handleToggleAudioPreview}
+              generatingVideo={generatingVideo}
+              videoProgress={videoProgress}
+              generatedVideo={generatedVideo}
+              handleGenerateReelsVideo={handleGenerateReelsVideo}
+              handleUploadVideoToPost={handleUploadVideoToPost}
+              meshyUserIdea={meshyUserIdea}
+              setMeshyUserIdea={setMeshyUserIdea}
+              meshyCameraStyle={meshyCameraStyle}
+              setMeshyCameraStyle={setMeshyCameraStyle}
+              meshyDuration={meshyDuration}
+              setMeshyDuration={setMeshyDuration}
+              generatingMeshyPrompt={generatingMeshyPrompt}
+              meshyPromptResult={meshyPromptResult}
+              meshyAddOutro={meshyAddOutro}
+              setMeshyAddOutro={setMeshyAddOutro}
+              importingMeshyVideo={importingMeshyVideo}
+              handleGenerateMeshyPrompt={handleGenerateMeshyPrompt}
+              handleDownloadBasePhotoForMeshy={handleDownloadBasePhotoForMeshy}
+              handleImportMeshyVideo={handleImportMeshyVideo}
+              draft={draft}
+              setDraft={setDraft}
+              generatingAi={generatingAi}
+              handleGenerateAi={handleGenerateAi}
+              suggestedHashtags={suggestedHashtags}
+              selectedHashtags={selectedHashtags}
+              customHashtagInput={customHashtagInput}
+              setCustomHashtagInput={setCustomHashtagInput}
+              toggleHashtagSelection={toggleHashtagSelection}
+              handleAddCustomHashtag={handleAddCustomHashtag}
+              handleClearSelectedHashtags={handleClearSelectedHashtags}
+              copiedFlag={copiedFlag}
+              copyText={copyText}
+              savingPost={savingPost}
+              publishingNow={publishingNow}
+              handleSavePost={handleSavePost}
+              handlePublishPostNow={handlePublishPostNow}
+              inputStyle={inputStyle}
+            />
           )}
 
           {/* ================================================================
