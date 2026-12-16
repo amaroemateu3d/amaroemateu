@@ -1868,3 +1868,278 @@ export async function convertImageToOptimizedJpegBlob(
     if (objUrl) URL.revokeObjectURL(objUrl);
   }
 }
+
+// ============================================================================
+// IMPORTADOR DE VÍDEO EXTERNO (MESHY .MP4) + ENCERRAMENTO OFICIAL A&M 3D (+3s)
+// ============================================================================
+export async function composeMeshyVideoWithOutro({
+  videoFile,
+  product,
+  scene3Text = 'Conheça esse e outros modelos no site!',
+  logoUrl = '/logo.png',
+  themeKey = 'dark_premium',
+  igUsername = 'aem3d_',
+  addOutro = true,
+  audioTrackKey = 'none',
+  customAudioFile = null,
+  audioVolume = 0.78,
+  onProgress = () => {},
+}) {
+  if (!videoFile) throw new Error('Selecione um arquivo de vídeo (.mp4 ou .webm) do Meshy.');
+
+  // Se NÃO quiser encerramento nem trocar trilha, usa o .mp4 original do Meshy direto (zero reencode, 100% qualidade original!)
+  if (!addOutro && (!audioTrackKey || audioTrackKey === 'none')) {
+    const ext = (videoFile.name?.split('.').pop() || 'mp4').toLowerCase();
+    const url = URL.createObjectURL(videoFile);
+    onProgress(100);
+    return {
+      blob: videoFile,
+      url,
+      mimeType: videoFile.type || 'video/mp4',
+      ext,
+      durationSec: 0,
+      hasAudio: false,
+      audioTrackKey: 'none',
+      audioTrackLabel: 'Original do Meshy (ou mudo p/ viral)',
+      filename: `AM3D_${product?.ft_id || 'meshy'}_reels.${ext}`,
+    };
+  }
+
+  if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
+    throw new Error('Seu navegador não suporta composição de vídeo (use Chrome ou Edge).');
+  }
+
+  const theme = CREATIVE_THEMES[themeKey] || CREATIVE_THEMES.dark_premium;
+  const W = 720;
+  const H = 1280;
+  const FPS = 30;
+  const OUTRO_MS = addOutro ? 3200 : 0;
+
+  const wantsSynthOrCustomAudio = Boolean(
+    audioTrackKey && audioTrackKey !== 'none' && (audioTrackKey !== 'custom' || customAudioFile)
+  );
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  let audioDest = null;
+  if (wantsSynthOrCustomAudio && AudioCtx) {
+    try {
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      audioDest = audioCtx.createMediaStreamDestination();
+    } catch {
+      audioCtx = null;
+      audioDest = null;
+    }
+  }
+
+  const srcUrl = URL.createObjectURL(videoFile);
+  const videoEl = document.createElement('video');
+  videoEl.src = srcUrl;
+  videoEl.muted = true;
+  videoEl.playsInline = true;
+  videoEl.crossOrigin = 'anonymous';
+
+  const [logoImg] = await Promise.all([
+    loadSafeImage(logoUrl),
+    new Promise((resolve, reject) => {
+      videoEl.onloadedmetadata = () => resolve();
+      videoEl.onerror = () => reject(new Error('Não foi possível ler o arquivo de vídeo selecionado.'));
+    }),
+  ]);
+
+  const rawDurMs = Math.round((videoEl.duration || 6) * 1000);
+  const mainMs = Math.max(1500, Math.min(30000, rawDurMs));
+  const totalMs = mainMs + OUTRO_MS;
+
+  let hasActiveAudio = false;
+  if (audioCtx && audioDest) {
+    try {
+      if (audioTrackKey === 'custom' && customAudioFile) {
+        await scheduleCustomAudioFile(audioCtx, audioDest, customAudioFile, totalMs / 1000, audioVolume);
+        hasActiveAudio = true;
+      } else if (audioTrackKey && audioTrackKey !== 'none') {
+        scheduleProceduralTrack(audioCtx, audioDest, audioTrackKey, totalMs / 1000, audioVolume);
+        hasActiveAudio = true;
+      }
+    } catch {
+      hasActiveAudio = false;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const mimeCandidates = hasActiveAudio
+    ? [
+        { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+        { mime: 'video/mp4', ext: 'mp4' },
+        { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+        { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+        { mime: 'video/webm', ext: 'webm' },
+      ]
+    : [
+        { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+        { mime: 'video/mp4', ext: 'mp4' },
+        { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+        { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+        { mime: 'video/webm', ext: 'webm' },
+      ];
+  const chosen = mimeCandidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) || { mime: '', ext: 'webm' };
+
+  const canvasStream = canvas.captureStream(FPS);
+  const stream = hasActiveAudio && audioDest
+    ? new MediaStream([...canvasStream.getVideoTracks(), ...audioDest.stream.getAudioTracks()])
+    : canvasStream;
+
+  const recorder = chosen.mime
+    ? new MediaRecorder(stream, {
+        mimeType: chosen.mime,
+        videoBitsPerSecond: 5_000_000,
+        ...(hasActiveAudio ? { audioBitsPerSecond: 128_000 } : {}),
+      })
+    : new MediaRecorder(stream);
+
+  const chunks = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const easeOutCubic = (t) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+  const customScene3 = (scene3Text || 'Conheça esse e outros modelos no site!').trim();
+
+  const drawVideoCover = () => {
+    const vw = videoEl.videoWidth || W;
+    const vh = videoEl.videoHeight || H;
+    const scale = Math.max(W / vw, H / vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(videoEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  };
+
+  const drawOutroFrame = (outroElapsed) => {
+    const p = Math.min(1, outroElapsed / Math.max(1, OUTRO_MS));
+    const enter = easeOutCubic(Math.min(1, p * 2.8));
+    paintBrandBg(ctx, W, H, theme);
+
+    ctx.save();
+    ctx.globalAlpha = enter;
+    const sc = 0.90 + enter * 0.10;
+    const cardW = 360 * sc;
+    const cardH = 210 * sc;
+    const cardX = (W - cardW) / 2;
+    const cardY = 230 + (210 - cardH) / 2;
+
+    drawRoundRect(ctx, cardX, cardY, cardW, cardH, 30);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    if (logoImg) {
+      drawContainImage(ctx, logoImg, cardX + 26, cardY + 20, cardW - 52, cardH - 40);
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 38px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    const c3Lines = wrapTextLines(ctx, customScene3, W - 90, 2);
+    let c3y = c3Lines.length > 1 ? 520 : 548;
+    c3Lines.forEach((ln) => {
+      ctx.fillText(ln, W / 2, c3y);
+      c3y += 46;
+    });
+
+    ctx.fillStyle = theme.textSub;
+    ctx.font = '600 23px Inter, sans-serif';
+    ctx.fillText('Acesse nossa loja oficial no link da bio:', W / 2, 622);
+
+    const btnW = 540;
+    const btnH = 90;
+    const btnX = (W - btnW) / 2;
+    const btnY = 662;
+    const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
+    btnGrad.addColorStop(0, theme.accent);
+    btnGrad.addColorStop(1, theme.accent2);
+    drawRoundRect(ctx, btnX, btnY, btnW, btnH, 45);
+    ctx.fillStyle = btnGrad;
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 35px Inter, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🛍️  aem3d.com.br', W / 2, btnY + btnH / 2);
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 23px Inter, sans-serif';
+    ctx.fillText('✨ Impressão 3D  •  📦 Envio p/ todo o Brasil', W / 2, 825);
+    ctx.fillStyle = theme.textSub;
+    ctx.font = '800 25px Inter, sans-serif';
+    ctx.fillText(`📸 @${igUsername || 'aem3d_'}`, W / 2, 888);
+    ctx.restore();
+  };
+
+  const cleanup = () => {
+    videoEl.pause();
+    URL.revokeObjectURL(srcUrl);
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+  };
+
+  return await new Promise((resolve, reject) => {
+    recorder.onerror = (err) => {
+      cleanup();
+      reject(err?.error || new Error('Erro ao compor vídeo do Meshy.'));
+    };
+    recorder.onstop = () => {
+      cleanup();
+      const blob = new Blob(chunks, { type: chosen.mime || 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      onProgress(100);
+      const trackInfo = REELS_AUDIO_TRACKS[audioTrackKey] || REELS_AUDIO_TRACKS.none;
+      resolve({
+        blob,
+        url,
+        mimeType: blob.type,
+        ext: chosen.ext,
+        durationSec: Math.round(totalMs / 1000),
+        hasAudio: hasActiveAudio,
+        audioTrackKey: hasActiveAudio ? audioTrackKey : 'none',
+        audioTrackLabel: hasActiveAudio
+          ? (audioTrackKey === 'custom' && customAudioFile?.name ? customAudioFile.name : trackInfo.shortLabel)
+          : 'Sem áudio (p/ Áudio Viral)',
+        filename: `AM3D_${product?.ft_id || 'meshy'}_reels.${chosen.ext}`,
+      });
+    };
+
+    videoEl.currentTime = 0;
+    videoEl.play().catch(() => {});
+    recorder.start(250);
+    const startPerf = performance.now();
+
+    const step = () => {
+      const elapsed = performance.now() - startPerf;
+      if (elapsed >= totalMs) {
+        if (addOutro) drawOutroFrame(OUTRO_MS);
+        onProgress(99);
+        setTimeout(() => {
+          if (recorder.state !== 'inactive') recorder.stop();
+        }, 120);
+        return;
+      }
+
+      if (elapsed < mainMs) {
+        drawVideoCover();
+      } else if (addOutro) {
+        drawOutroFrame(elapsed - mainMs);
+      }
+
+      onProgress(Math.min(98, Math.round((elapsed / totalMs) * 100)));
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}

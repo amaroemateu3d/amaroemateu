@@ -585,6 +585,107 @@ ${safeCustomPrompt ? `- Ajuste/correção específica solicitada pelo lojista (o
       });
     }
 
+    if (action === 'generate_meshy_prompt') {
+      const {
+        product = {},
+        userIdea = '',
+        cameraStyle = 'orbit_smooth',
+        durationSec = 6,
+        geminiApiKey = '',
+      } = body;
+
+      const nome = product.titulo || product.nome || product.ft_id || '3D printed decorative product';
+      const medidas = String(product.medidas || '').trim();
+      const corAtiva = product.activeVariation?.nome || '';
+      const isKeychain = /chaveiro/i.test(nome);
+      const isArticulated = /articulad|flex|fidget|caranguejo|drag[aã]o|polvo/i.test(nome);
+
+      const styleMap = {
+        orbit_smooth: 'Slow, silky 180-degree cinematic camera orbit around the single stationary 3D-printed product, keeping the piece sharp and centered',
+        macro_zoom: 'Ultra-smooth slow push-in dolly zoom highlighting the crisp matte 3D-printed finish, fine edges, and craftsmanship details',
+        lifestyle_warm: 'Warm golden-hour natural window light gently shifting across a minimalist light wood tabletop, subtle shallow depth-of-field bokeh',
+        studio_luxury: 'High-end commercial product studio turntable reveal with soft diffused key light, subtle rim highlight, and clean modern backdrop',
+      };
+      const chosenCam = styleMap[cameraStyle] || styleMap.orbit_smooth;
+
+      const defaultNeg =
+        'morphing, melting plastic, distorted geometry, extra copies, duplicate products, changing colors, floating disconnected parts, human hands, random text, gibberish letters, watermark, logo overlay, jerky camera, flicker, low resolution';
+
+      const fallbackResult = {
+        prompt_en: `Cinematic vertical 9:16 commercial product video of the exact single 3D-printed item shown in the reference image (${nome}${corAtiva ? `, ${corAtiva} color` : ''}${medidas ? `, true-to-life scale approx. ${medidas}` : ''}). ${chosenCam}. Preserve 100% of the original shape, exact geometry, proportions, and matte PLA colors without morphing or duplicating the object. ${isKeychain ? 'Keep the metal keyring naturally attached and still.' : 'Do not add keychains, rings, hands, or extra copies.'} ${isArticulated ? 'Keep the articulated segments solid and cleanly defined.' : 'Keep the piece completely rigid and solid.'} Clean minimalist warm wood tabletop, soft studio daylight, shallow depth of field, 4K photorealistic commercial footage, smooth continuous motion, no text or watermarks.`,
+        negative_prompt_en: defaultNeg,
+        scene_summary_pt: `Vídeo vertical 9:16 focado 100% na peça única "${nome}"${corAtiva ? ` (${corAtiva})` : ''} com movimento de câmera fluido, luz natural/estúdio suave e preservação total do formato real da impressão 3D (sem deformar nem duplicar).`,
+        meshy_settings_pt: `No Meshy Web (meshy.ai → aba Video / Image-to-Video): suba a foto limpa do produto (ou sua Capa IA da Galeria), escolha proporção 9:16 (Vertical Reels), duração ${durationSec}s, cole o Prompt em inglês acima e clique em Gerar.`,
+      };
+
+      const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        return res.status(200).json({ ok: true, ...fallbackResult });
+      }
+
+      const metaPrompt = `You are a world-class commercial product videographer and prompt engineer specializing in Meshy AI Image-to-Video (powered by Veo / Kling / Seedance) for e-commerce 3D-printed products (brand: A&M 3D, Brazil).
+
+Create an ultra-effective Image-to-Video prompt based on:
+- Product name: ${nome}
+- Active color/variation: ${corAtiva || 'Exact color from reference image'}
+- Real physical dimensions: ${medidas || 'Tabletop decorative scale (~10-15 cm)'}
+- Is keychain?: ${isKeychain ? 'Yes (keep original keyring)' : 'No (NEVER add keychains or rings)'}
+- Is articulated/fidget?: ${isArticulated ? 'Yes (keep solid clean segments)' : 'No (completely solid rigid object)'}
+- Desired camera style: ${chosenCam}
+- Target video duration: ${durationSec} seconds, vertical 9:16 (Instagram Reels)
+- Seller's custom idea (in Portuguese, translate & elevate into cinematic English): ${userIdea.trim() || 'Choose the single most flattering, clean commercial tabletop scene for this product.'}
+
+STRICT RULES for the generated prompt_en:
+1. Must be in crisp, natural cinematic ENGLISH (65-115 words), optimized for Image-to-Video fidelity.
+2. Explicitly enforce: EXACTLY ONE single unit matching the reference image 100% (no morphing, no melting, no extra copies, no size changes, no invented hands unless the seller explicitly asked for a hand).
+3. Describe concrete lighting, surface texture (wood, stone, soft linen, studio backdrop), smooth slow camera motion (e.g. slow dolly-in, gentle arc orbit, soft rack focus), and photorealistic 4K commercial look.
+4. Explicitly forbid on-screen text, logos, watermarks, or split screens (we add our own crisp brand outro afterwards).
+5. Respect the real physical scale (${medidas || 'realistic tabletop scale'}) relative to subtle background props.
+
+Return ONLY valid JSON (no markdown fences) with these exact keys:
+{
+  "prompt_en": "the cinematic English prompt ready to paste in Meshy",
+  "negative_prompt_en": "concise comma-separated negative prompt in English",
+  "scene_summary_pt": "1-2 sentences in Portuguese explaining clearly what the video will show",
+  "meshy_settings_pt": "1 concise sentence in Portuguese with recommended Meshy Web settings (Image-to-Video, 9:16, duration, best reference photo)"
+}`;
+
+      try {
+        const gemResp = await fetch(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: metaPrompt }] }],
+              generationConfig: { temperature: 0.65, responseMimeType: 'application/json' },
+            }),
+          }
+        );
+        const gemJson = await gemResp.json().catch(() => ({}));
+        if (!gemResp.ok) throw new Error(gemJson?.error?.message || `Gemini HTTP ${gemResp.status}`);
+        const rawText = gemJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const cleanJson = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const parsed = JSON.parse(cleanJson);
+        return res.status(200).json({
+          ok: true,
+          prompt_en: parsed.prompt_en || fallbackResult.prompt_en,
+          negative_prompt_en: parsed.negative_prompt_en || fallbackResult.negative_prompt_en,
+          scene_summary_pt: parsed.scene_summary_pt || fallbackResult.scene_summary_pt,
+          meshy_settings_pt: parsed.meshy_settings_pt || fallbackResult.meshy_settings_pt,
+        });
+      } catch (aiErr) {
+        return res.status(200).json({
+          ok: true,
+          ...fallbackResult,
+          aiWarning: aiErr?.message || 'Fallback local usado',
+        });
+      }
+    }
+
     if (action === 'publish_now') {
       const { postId, igAccountId, igAccessToken, postType, caption, hashtags, mediaUrls } = body;
       const fullCaption = [caption, hashtags].filter(Boolean).join('\n\n').trim();

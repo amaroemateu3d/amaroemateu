@@ -17,6 +17,7 @@ import {
   generateReelsVideo,
   startAudioPreview,
   convertImageToOptimizedJpegBlob,
+  composeMeshyVideoWithOutro,
 } from '../services/marketingMediaGenerator';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -131,6 +132,16 @@ export default function MarketingIa() {
   const [customAudioFile, setCustomAudioFile] = useState(null);
   const [previewingAudio, setPreviewingAudio] = useState(false);
   const audioPreviewRef = useRef(null);
+
+  // Estúdio Meshy Pro (Prompt Cinematográfico em Inglês + Importar Vídeo .mp4 p/ Reels)
+  const [showMeshyStudio, setShowMeshyStudio] = useState(false);
+  const [meshyUserIdea, setMeshyUserIdea] = useState('');
+  const [meshyCameraStyle, setMeshyCameraStyle] = useState('orbit_smooth');
+  const [meshyDuration, setMeshyDuration] = useState(6);
+  const [generatingMeshyPrompt, setGeneratingMeshyPrompt] = useState(false);
+  const [meshyPromptResult, setMeshyPromptResult] = useState(null);
+  const [meshyAddOutro, setMeshyAddOutro] = useState(true);
+  const [importingMeshyVideo, setImportingMeshyVideo] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -1102,6 +1113,88 @@ export default function MarketingIa() {
     } catch (err) {
       setPreviewingAudio(false);
       alert('Não foi possível reproduzir o áudio: ' + (err?.message || String(err)));
+    }
+  };
+
+  const handleGenerateMeshyPrompt = async () => {
+    if (!selectedProduct) return alert('Selecione um produto primeiro.');
+    setGeneratingMeshyPrompt(true);
+    try {
+      const resp = await fetch('/api/instagram-publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_meshy_prompt',
+          product: selectedProduct,
+          userIdea: meshyUserIdea,
+          cameraStyle: meshyCameraStyle,
+          durationSec: meshyDuration,
+          geminiApiKey: mktConfig.geminiApiKey || '',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Falha ao gerar prompt para o Meshy.');
+      setMeshyPromptResult(data);
+    } catch (err) {
+      alert('Erro ao gerar prompt Meshy: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingMeshyPrompt(false);
+    }
+  };
+
+  const handleDownloadBasePhotoForMeshy = async () => {
+    if (!selectedProduct) return;
+    // Se acabou de gerar Slide 1 com IA, prioriza ele; senão usa a 1ª foto real do produto/variação
+    const aiCover = carouselSlides.find((s) => s.index === 1 && s.isAi);
+    if (aiCover?.blob) {
+      triggerBlobDownload(aiCover.blob, `AM3D_${selectedProduct.ft_id}_base_meshy.jpg`);
+      return;
+    }
+    const url = aiCover?.savedPublicUrl || getStudioPhotos()[0];
+    if (!url) return alert('Este produto não tem foto cadastrada.');
+    try {
+      const fetchSrc = !url.includes(window.location.host) && !url.startsWith('data:')
+        ? `/api/instagram-publish?img_proxy=${encodeURIComponent(url)}`
+        : url;
+      const r = await fetch(fetchSrc);
+      const b = await r.blob();
+      triggerBlobDownload(b, `AM3D_${selectedProduct.ft_id}_base_meshy.jpg`);
+    } catch {
+      window.open(url, '_blank');
+    }
+  };
+
+  const handleImportMeshyVideo = async (file) => {
+    if (!file) return;
+    if (!selectedProduct) return alert('Selecione um produto primeiro.');
+    stopAudioPreview();
+    setImportingMeshyVideo(true);
+    setGeneratingVideo(true);
+    setVideoProgress(2);
+    if (generatedVideo?.url) {
+      URL.revokeObjectURL(generatedVideo.url);
+      setGeneratedVideo(null);
+    }
+    try {
+      const res = await composeMeshyVideoWithOutro({
+        videoFile: file,
+        product: selectedProduct,
+        scene3Text,
+        logoUrl: '/logo.png',
+        themeKey: creativeTheme,
+        igUsername: mktConfig.igUsername || 'aem3d_',
+        addOutro: meshyAddOutro,
+        audioTrackKey: reelsAudioTrack,
+        customAudioFile,
+        onProgress: (pct) => setVideoProgress(pct),
+      });
+      setGeneratedVideo(res);
+      setPostType('reels');
+    } catch (err) {
+      alert('Erro ao importar vídeo do Meshy: ' + (err?.message || String(err)));
+    } finally {
+      setImportingMeshyVideo(false);
+      setGeneratingVideo(false);
     }
   };
 
@@ -2309,6 +2402,221 @@ export default function MarketingIa() {
                     {generatingVideo && (
                       <div style={{ width: '100%', height: '6px', borderRadius: '999px', background: 'var(--bg-secondary)', overflow: 'hidden' }}>
                         <div style={{ width: `${videoProgress}%`, height: '100%', background: 'linear-gradient(90deg, #ea580c, #ec4899)', transition: 'width 0.15s' }} />
+                      </div>
+                    )}
+
+                    {/* Estúdio Meshy Pro: Prompt Cinematográfico em Inglês + Importar .mp4 p/ Reels */}
+                    <button
+                      type="button"
+                      onClick={() => setShowMeshyStudio((p) => !p)}
+                      style={{
+                        background: showMeshyStudio ? 'rgba(14, 165, 233, 0.14)' : 'rgba(14, 165, 233, 0.08)',
+                        border: '1.5px solid rgba(14, 165, 233, 0.45)',
+                        borderRadius: '10px',
+                        padding: '8px 10px',
+                        fontSize: '0.78rem',
+                        fontWeight: 800,
+                        color: '#0284c7',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <span>🎥 Vídeo IA via Meshy Pro (Prompt + Importar .mp4)</span>
+                      <span>{showMeshyStudio ? '▲' : '▼'}</span>
+                    </button>
+
+                    {showMeshyStudio && (
+                      <div
+                        style={{
+                          padding: '10px',
+                          borderRadius: '10px',
+                          background: 'var(--bg-secondary)',
+                          border: '1px solid rgba(14, 165, 233, 0.35)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                          Descreva em português o que você imagina e o sistema cria um <strong>prompt cinematográfico em inglês</strong> otimizado p/ o <strong>Meshy Web</strong> (<code>meshy.ai</code>) respeitando a escala real da peça!
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.71rem', fontWeight: 800, display: 'block', marginBottom: '3px' }}>
+                            💬 Sua ideia para o vídeo (opcional — em português)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={meshyUserIdea}
+                            onChange={(e) => setMeshyUserIdea(e.target.value)}
+                            placeholder="Ex.: câmera girando devagar em volta da peça em uma mesa de madeira clara, luz quente de fim de tarde..."
+                            style={{ ...inputStyle, padding: '0.42rem 0.55rem', fontSize: '0.75rem', fontFamily: 'inherit', resize: 'vertical' }}
+                          />
+                        </div>
+
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: '6px' }}>
+                          <div>
+                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                              Estilo de Câmera
+                            </label>
+                            <select
+                              value={meshyCameraStyle}
+                              onChange={(e) => setMeshyCameraStyle(e.target.value)}
+                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.74rem' }}
+                            >
+                              <option value="orbit_smooth">🎥 Órbita Suave (giro)</option>
+                              <option value="macro_zoom">🔍 Zoom Lento / Detalhes 3D</option>
+                              <option value="lifestyle_warm">☀️ Lifestyle / Luz Natural</option>
+                              <option value="studio_luxury">✨ Estúdio Luxo / Vitrine</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.7rem', fontWeight: 700, display: 'block', marginBottom: '2px', color: 'var(--text-secondary)' }}>
+                              Duração
+                            </label>
+                            <select
+                              value={meshyDuration}
+                              onChange={(e) => setMeshyDuration(Number(e.target.value))}
+                              style={{ ...inputStyle, padding: '0.38rem 0.5rem', fontSize: '0.74rem' }}
+                            >
+                              <option value={5}>5 seg</option>
+                              <option value={6}>6 seg</option>
+                              <option value={8}>8 seg</option>
+                              <option value={10}>10 seg</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            onClick={handleGenerateMeshyPrompt}
+                            disabled={!selectedProduct || generatingMeshyPrompt}
+                            style={{ flex: 1, background: 'linear-gradient(135deg, #0284c7, #6366f1)', border: 'none', fontWeight: 800, fontSize: '0.76rem' }}
+                          >
+                            {generatingMeshyPrompt ? 'Criando prompt...' : '✨ Gerar Prompt Top p/ Meshy (Grátis)'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-outline btn-sm"
+                            onClick={handleDownloadBasePhotoForMeshy}
+                            disabled={!selectedProduct}
+                            style={{ fontSize: '0.73rem', fontWeight: 700 }}
+                            title="Baixa a melhor foto de referência para subir no Meshy Web"
+                          >
+                            ⬇️ Foto Base
+                          </button>
+                        </div>
+
+                        {meshyPromptResult && (
+                          <div
+                            style={{
+                              padding: '8px',
+                              borderRadius: '8px',
+                              background: 'var(--bg-primary)',
+                              border: '1px solid rgba(14, 165, 233, 0.35)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                              <strong style={{ fontSize: '0.72rem', color: '#0284c7' }}>🇺🇸 Prompt Cinematográfico (cole no Meshy):</strong>
+                              <button
+                                type="button"
+                                className="btn-outline btn-sm"
+                                style={{ padding: '2px 8px', fontSize: '0.7rem', fontWeight: 800, borderColor: '#0284c7', color: '#0284c7' }}
+                                onClick={() => copyText(meshyPromptResult.prompt_en, 'meshy_en')}
+                              >
+                                {copiedFlag === 'meshy_en' ? '✅ Copiado!' : '📋 Copiar Prompt'}
+                              </button>
+                            </div>
+                            <textarea
+                              readOnly
+                              rows={4}
+                              value={meshyPromptResult.prompt_en || ''}
+                              style={{ ...inputStyle, padding: '0.4rem 0.5rem', fontSize: '0.72rem', fontFamily: 'monospace', lineHeight: 1.38 }}
+                            />
+
+                            {meshyPromptResult.negative_prompt_en && (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  🚫 Negativo: {meshyPromptResult.negative_prompt_en}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  style={{ padding: '2px 7px', fontSize: '0.68rem', flexShrink: 0 }}
+                                  onClick={() => copyText(meshyPromptResult.negative_prompt_en, 'meshy_neg')}
+                                >
+                                  {copiedFlag === 'meshy_neg' ? '✅' : '📋 Negativo'}
+                                </button>
+                              </div>
+                            )}
+
+                            {meshyPromptResult.scene_summary_pt && (
+                              <div style={{ fontSize: '0.71rem', color: 'var(--text-primary)', lineHeight: 1.38 }}>
+                                <strong>🎬 O que vai gerar:</strong> {meshyPromptResult.scene_summary_pt}
+                              </div>
+                            )}
+                            {meshyPromptResult.meshy_settings_pt && (
+                              <div style={{ fontSize: '0.69rem', color: '#059669', fontWeight: 600, lineHeight: 1.35 }}>
+                                ⚙️ {meshyPromptResult.meshy_settings_pt}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Importar vídeo .mp4 pronto do Meshy */}
+                        <div style={{ borderTop: '1px dashed var(--border-color)', paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          <div style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                            📂 Já baixou o vídeo do Meshy? Importe aqui p/ finalizar o Reels:
+                          </div>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={meshyAddOutro}
+                              onChange={(e) => setMeshyAddOutro(e.target.checked)}
+                              style={{ accentColor: '#0284c7' }}
+                            />
+                            <span>🏷️ Colar encerramento oficial A&amp;M 3D (+3s com Logo &amp; aem3d.com.br)</span>
+                          </label>
+                          <label
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: '6px',
+                              padding: '7px 10px',
+                              borderRadius: '8px',
+                              border: '1.5px dashed #0284c7',
+                              background: 'var(--bg-primary)',
+                              color: '#0284c7',
+                              fontSize: '0.76rem',
+                              fontWeight: 800,
+                              cursor: importingMeshyVideo ? 'wait' : 'pointer',
+                            }}
+                          >
+                            <UploadCloud size={14} />
+                            {importingMeshyVideo
+                              ? `Finalizando Reels (${videoProgress}%)...`
+                              : 'Selecionar vídeo .mp4 do Meshy'}
+                            <input
+                              type="file"
+                              accept="video/mp4,video/webm,video/*"
+                              disabled={importingMeshyVideo || !selectedProduct}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                if (f) handleImportMeshyVideo(f);
+                              }}
+                              style={{ display: 'none' }}
+                            />
+                          </label>
+                        </div>
                       </div>
                     )}
 
