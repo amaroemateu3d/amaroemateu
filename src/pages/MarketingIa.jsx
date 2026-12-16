@@ -113,6 +113,14 @@ export default function MarketingIa() {
   const [showManualTextAdjust, setShowManualTextAdjust] = useState(false);
   const [generatingCarousel, setGeneratingCarousel] = useState(false);
   const [generatingAiArt, setGeneratingAiArt] = useState(false);
+  const [aiImageCount, setAiImageCount] = useState(2); // 1, 2, 3 ou 4 imagens de IA
+  const [includeClosingSlide, setIncludeClosingSlide] = useState(true); // slide final oficial com Logo & Site (Grátis)
+  const [aiSlideSpecs, setAiSlideSpecs] = useState([
+    { prompt: '', photoIdx: 0 },
+    { prompt: '', photoIdx: 1 },
+    { prompt: '', photoIdx: 2 },
+    { prompt: '', photoIdx: 3 },
+  ]);
   const [regeneratingSlideIdx, setRegeneratingSlideIdx] = useState(null);
   const [carouselSlides, setCarouselSlides] = useState([]); // [{ index, label, filename, dataUrl, blob }]
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -556,9 +564,14 @@ export default function MarketingIa() {
       return alert('Este produto não tem foto cadastrada para servir de referência à IA.');
     }
 
+    const qtyAi = Math.max(1, Math.min(4, Number(aiImageCount || 2)));
     setGeneratingAiArt(true);
     try {
-      const callAiImage = async (slideRole, imageUrl, headlineText, subText) => {
+      const callAiImage = async (slideRole, imageUrl, headlineText, subText, slidePrompt) => {
+        const combinedPrompt = [slidePrompt, customInstructions]
+          .map((s) => String(s || '').trim())
+          .filter(Boolean)
+          .join('. ');
         const resp = await fetch('/api/instagram-publish', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -571,7 +584,7 @@ export default function MarketingIa() {
             headline: headlineText,
             subline: subText,
             showPrice: showPriceInMedia,
-            customPrompt: customInstructions,
+            customPrompt: combinedPrompt,
             geminiApiKey: mktConfig.geminiApiKey,
           }),
         });
@@ -582,48 +595,68 @@ export default function MarketingIa() {
         return data;
       };
 
-      // Gera Slide 1 (Capa IA) + Slide 2 (Ambiente/Detalhe IA) + Slide 3 (Logo oficial A&M 3D + Site)
-      const [ai1, ai2, slide3] = await Promise.all([
-        callAiImage('capa', photos[0], draft.story_headline || selectedProduct.titulo, scene1Sub),
-        callAiImage('detalhe', photos[1] || photos[0], selectedProduct.titulo, scene2Text),
-        generateBrandClosingSlide({
-          product: selectedProduct,
-          scene3Text,
-          logoUrl: '/logo.png',
-          themeKey: creativeTheme,
-          igUsername: mktConfig.igUsername || 'aem3d_',
-          width: 1080,
-          height: 1350,
-        }),
-      ]);
+      const defaultSublines = [
+        scene1Sub,
+        scene2Text,
+        'Acabamento fino em impressão 3D • Conheça na nossa loja aem3d.com.br',
+        'Presente criativo com envio para todo o Brasil • aem3d.com.br',
+      ];
 
-      const [blob1, blob2] = await Promise.all([
-        dataUrlToBlob(ai1.dataUrl),
-        dataUrlToBlob(ai2.dataUrl),
+      const aiPromises = Array.from({ length: qtyAi }, (_, i) => {
+        const spec = aiSlideSpecs[i] || { prompt: '', photoIdx: i };
+        const safePhotoIdx = Number(spec.photoIdx || 0) < photos.length ? Number(spec.photoIdx || 0) : (i % photos.length);
+        const refPhoto = photos[safePhotoIdx] || photos[0];
+        const slideRole = i === 0 ? 'capa' : 'detalhe';
+        const headlineText = i === 0 ? (draft.story_headline || selectedProduct.titulo) : selectedProduct.titulo;
+        const subText = defaultSublines[i] || scene2Text;
+        return callAiImage(slideRole, refPhoto, headlineText, subText, spec.prompt || '').then(async (aiRes) => ({
+          idx: i + 1,
+          dataUrl: aiRes.dataUrl,
+          blob: await dataUrlToBlob(aiRes.dataUrl),
+          refPhoto,
+          slidePrompt: spec.prompt || '',
+        }));
+      });
+
+      const closingPromise = includeClosingSlide
+        ? generateBrandClosingSlide({
+            product: selectedProduct,
+            scene3Text,
+            logoUrl: '/logo.png',
+            themeKey: creativeTheme,
+            igUsername: mktConfig.igUsername || 'aem3d_',
+            width: 1080,
+            height: 1350,
+          })
+        : Promise.resolve(null);
+
+      const [aiGeneratedList, closingSlide] = await Promise.all([
+        Promise.all(aiPromises),
+        closingPromise,
       ]);
 
       const batchId = `ai_${Date.now()}`;
-      const rawSlides = [
-        {
-          index: 1,
-          label: 'Slide 1 — Arte IA (Capa)',
-          filename: `AM3D_${selectedProduct.ft_id}_IA_1_capa.jpg`,
-          dataUrl: ai1.dataUrl,
-          blob: blob1,
-          isAi: true,
+      const rawSlides = aiGeneratedList.map((item) => ({
+        index: item.idx,
+        label: item.idx === 1 ? 'Slide 1 — Arte IA (Capa)' : `Slide ${item.idx} — Arte IA`,
+        filename: `AM3D_${selectedProduct.ft_id}_IA_${item.idx}.jpg`,
+        dataUrl: item.dataUrl,
+        blob: item.blob,
+        isAi: true,
+        refPhoto: item.refPhoto,
+        slidePrompt: item.slidePrompt,
+        batchId,
+      }));
+
+      if (closingSlide) {
+        rawSlides.push({
+          ...closingSlide,
+          index: qtyAi + 1,
+          label: `Slide ${qtyAi + 1} — Logo & Site`,
+          filename: `AM3D_${selectedProduct.ft_id}_slide${qtyAi + 1}_logo.jpg`,
           batchId,
-        },
-        {
-          index: 2,
-          label: 'Slide 2 — Arte IA (Ambiente)',
-          filename: `AM3D_${selectedProduct.ft_id}_IA_2_ambiente.jpg`,
-          dataUrl: ai2.dataUrl,
-          blob: blob2,
-          isAi: true,
-          batchId,
-        },
-        { ...slide3, batchId },
-      ];
+        });
+      }
 
       setCarouselSlides(rawSlides);
 
@@ -638,7 +671,7 @@ export default function MarketingIa() {
             setCarouselSlides(enriched);
             const savedUrls = enriched.map((s) => s.savedPublicUrl).filter(Boolean);
             if (savedUrls.length > 0) {
-              setPostType('carousel');
+              setPostType(savedUrls.length >= 2 ? 'carousel' : 'feed');
               setDraft((prev) => ({
                 ...prev,
                 mediaUrlsText: savedUrls.join('\n'),
@@ -663,9 +696,13 @@ export default function MarketingIa() {
     const photos = getStudioPhotos();
     if (photos.length === 0) return;
 
+    const currentSlide = carouselSlides.find((s) => s.index === slideIdx);
+    const specForSlide = aiSlideSpecs[slideIdx - 1] || {};
+    const initialHint = currentSlide?.slidePrompt || specForSlide.prompt || '';
+
     const fixHint = window.prompt(
-      `Refazer apenas o Slide ${slideIdx} (mantém os outros 2 intactos).\n\nDeseja escrever uma correção para a IA? (Ex: "sem mão puxando, manter a peça exatamente igual à foto original")\nDeixe em branco para apenas gerar uma nova versão:`,
-      ''
+      `Refazer apenas o Slide ${slideIdx} (mantém os outros intactos).\n\nEscreva ou ajuste a descrição para esta imagem (ex.: "peça sozinha sobre mesa de madeira clara com luz suave"):`,
+      initialHint
     );
     if (fixHint === null) return; // Cancelou
 
@@ -673,10 +710,14 @@ export default function MarketingIa() {
     try {
       const isSlide1 = slideIdx === 1;
       const slideRole = isSlide1 ? 'capa' : 'detalhe';
-      const imageUrl = isSlide1 ? photos[0] : (photos[1] || photos[0]);
+      const specPhotoIdx = Number(specForSlide.photoIdx ?? slideIdx - 1);
+      const imageUrl =
+        currentSlide?.refPhoto ||
+        photos[specPhotoIdx < photos.length ? specPhotoIdx : ((slideIdx - 1) % photos.length)] ||
+        photos[0];
       const headlineText = isSlide1 ? (draft.story_headline || selectedProduct.titulo) : selectedProduct.titulo;
       const subText = isSlide1 ? scene1Sub : scene2Text;
-      const combinedCustom = [customInstructions, fixHint.trim()].filter(Boolean).join('. ');
+      const combinedCustom = [fixHint.trim(), customInstructions].filter(Boolean).join('. ');
 
       const resp = await fetch('/api/instagram-publish', {
         method: 'POST',
@@ -710,6 +751,8 @@ export default function MarketingIa() {
         dataUrl: data.dataUrl,
         blob: newBlob,
         isAi: true,
+        refPhoto: imageUrl,
+        slidePrompt: fixHint.trim(),
         batchId: existingBatchId,
         savedAssetId: null,
         savedPublicUrl: null,
@@ -1960,7 +2003,170 @@ export default function MarketingIa() {
                         : '✨ Modo Divulgação (SEM preço — leva ao site)'}
                     </label>
 
-                    {/* Botão Principal: Carrossel de Estúdio com IA (Nano Banana / Gemini Image) */}
+                    {/* Configuração das Imagens de IA: Quantidade (1..4) + Descrição individual + Slide final Logo */}
+                    <div
+                      style={{
+                        padding: '10px',
+                        borderRadius: '10px',
+                        background: 'var(--bg-secondary)',
+                        border: '1px solid rgba(124, 58, 237, 0.25)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                          🎨 Quantas imagens criar com IA:
+                        </span>
+                        <div style={{ display: 'flex', gap: '4px' }}>
+                          {[1, 2, 3, 4].map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => setAiImageCount(n)}
+                              style={{
+                                minWidth: '32px',
+                                padding: '4px 8px',
+                                borderRadius: '7px',
+                                fontSize: '0.76rem',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                                border: aiImageCount === n ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                                background: aiImageCount === n ? '#7c3aed' : 'var(--bg-primary)',
+                                color: aiImageCount === n ? '#ffffff' : 'var(--text-primary)',
+                              }}
+                            >
+                              {n}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Cartões com descrição individual + foto base para cada imagem de IA */}
+                      {(() => {
+                        const availPhotos = selectedProduct ? getStudioPhotos() : [];
+                        const placeholders = [
+                          'Descreva a Capa (opcional). Ex.: peça sobre mesa de madeira clara com luz natural da manhã',
+                          'Descreva a Imagem 2 (opcional). Ex.: close destacando o acabamento 3D em estante minimalista',
+                          'Descreva a Imagem 3 (opcional). Ex.: ambiente aconchegante como sugestão de presente',
+                          'Descreva a Imagem 4 (opcional). Ex.: detalhe em outro ângulo ou combinação de decoração',
+                        ];
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            {Array.from({ length: aiImageCount }, (_, idx) => {
+                              const spec = aiSlideSpecs[idx] || { prompt: '', photoIdx: idx };
+                              const safeIdx = availPhotos.length > 0
+                                ? (Number(spec.photoIdx || 0) < availPhotos.length ? Number(spec.photoIdx || 0) : idx % availPhotos.length)
+                                : 0;
+                              const thumbUrl = availPhotos[safeIdx] || '';
+                              return (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    padding: '7px 8px',
+                                    borderRadius: '8px',
+                                    background: 'var(--bg-primary)',
+                                    border: '1px solid var(--border-color)',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: '5px',
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                    <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#7c3aed' }}>
+                                      {idx === 0 ? '✨ Imagem 1 (Capa)' : `✨ Imagem ${idx + 1}`}
+                                    </span>
+                                    {availPhotos.length > 1 && (
+                                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                                        {thumbUrl && (
+                                          <img
+                                            src={thumbUrl}
+                                            alt=""
+                                            style={{ width: '20px', height: '20px', borderRadius: '4px', objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                                          />
+                                        )}
+                                        <select
+                                          value={safeIdx}
+                                          onChange={(e) => {
+                                            const nextPhotoIdx = Number(e.target.value);
+                                            setAiSlideSpecs((prev) =>
+                                              prev.map((item, i) => (i === idx ? { ...item, photoIdx: nextPhotoIdx } : item))
+                                            );
+                                          }}
+                                          style={{
+                                            padding: '2px 5px',
+                                            borderRadius: '6px',
+                                            border: '1px solid var(--border-color)',
+                                            background: 'var(--bg-secondary)',
+                                            color: 'var(--text-primary)',
+                                            fontSize: '0.69rem',
+                                            fontWeight: 700,
+                                          }}
+                                          title="Escolha qual foto real do produto servirá de referência para esta imagem"
+                                        >
+                                          {availPhotos.map((_, pIdx) => (
+                                            <option key={pIdx} value={pIdx}>
+                                              Foto {pIdx + 1}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <textarea
+                                    rows={2}
+                                    value={spec.prompt || ''}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setAiSlideSpecs((prev) =>
+                                        prev.map((item, i) => (i === idx ? { ...item, prompt: val } : item))
+                                      );
+                                    }}
+                                    placeholder={placeholders[idx]}
+                                    style={{
+                                      ...inputStyle,
+                                      padding: '0.38rem 0.55rem',
+                                      fontSize: '0.75rem',
+                                      fontFamily: 'inherit',
+                                      resize: 'vertical',
+                                      lineHeight: 1.35,
+                                    }}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
+
+                      {/* Último slide oficial com Logo & Site (Grátis) */}
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '7px',
+                          fontSize: '0.73rem',
+                          fontWeight: 700,
+                          color: 'var(--text-primary)',
+                          cursor: 'pointer',
+                          paddingTop: '2px',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={includeClosingSlide}
+                          onChange={(e) => setIncludeClosingSlide(e.target.checked)}
+                          style={{ accentColor: '#7c3aed' }}
+                        />
+                        <span>
+                          🏷️ Incluir último slide com Logo A&amp;M 3D &amp; Site (Grátis • Total:{' '}
+                          <strong>{aiImageCount + (includeClosingSlide ? 1 : 0)} {aiImageCount + (includeClosingSlide ? 1 : 0) === 1 ? 'imagem' : 'slides'}</strong>)
+                        </span>
+                      </label>
+                    </div>
+
+                    {/* Botão Principal: Imagens de Estúdio com IA (Nano Banana / Gemini Image) */}
                     <button
                       type="button"
                       className="btn-primary btn-sm"
@@ -1978,7 +2184,9 @@ export default function MarketingIa() {
                       }}
                     >
                       <Sparkles size={15} />
-                      {generatingAiArt ? 'IA criando cenário e artes (15–25s)...' : '✨ Gerar Carrossel com IA (Cenário Real + Logo)'}
+                      {generatingAiArt
+                        ? `IA criando ${aiImageCount} ${aiImageCount === 1 ? 'imagem' : 'imagens'} (15–30s)...`
+                        : `✨ Gerar ${aiImageCount} ${aiImageCount === 1 ? 'Imagem' : 'Imagens'} com IA${includeClosingSlide ? ' + Logo' : ''}`}
                     </button>
 
                     {/* Botão Carrossel Rápido Gratuito (Full-Bleed 4:5 sem quadradinho) */}
@@ -2267,7 +2475,18 @@ export default function MarketingIa() {
                           </button>
                         </div>
                       </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns:
+                            carouselSlides.length === 1
+                              ? 'minmax(220px, 320px)'
+                              : carouselSlides.length === 2
+                              ? 'repeat(2, 1fr)'
+                              : 'repeat(auto-fill, minmax(195px, 1fr))',
+                          gap: '10px',
+                        }}
+                      >
                         {carouselSlides.map((sl) => (
                           <div key={sl.index} style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'center' }}>
                             <img

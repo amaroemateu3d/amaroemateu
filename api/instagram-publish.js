@@ -449,7 +449,7 @@ Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
           .replace(/\b(?:tela final|gancho forte|cenas r[aá]pidas)\b:?/gi, '')
           .replace(/\s+/g, ' ')
           .trim()
-          .slice(0, 320);
+          .slice(0, 520);
       };
 
       const nome = product.titulo || product.nome || 'Peça em Impressão 3D';
