@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Bot,
   ShieldCheck,
@@ -163,6 +163,7 @@ export default function AdsIa() {
   const [promosAdsCache, setPromosAdsCache] = useState(() => loadPromosAdsCache());
   const [syncingPromosAds, setSyncingPromosAds] = useState(false);
   const [promosAdsNote, setPromosAdsNote] = useState('');
+  const autoSyncAttemptedRef = useRef({});
   const [showCampaignsModal, setShowCampaignsModal] = useState(false);
   const [updatingAdKey, setUpdatingAdKey] = useState(null);
   const [newCampForm, setNewCampForm] = useState({ name: '', acosTarget: 10, dailyBudget: 15 });
@@ -1567,27 +1568,63 @@ export default function AdsIa() {
     }
   };
 
-  const handleSyncPromosAndAds = async () => {
-    setSyncingPromosAds(true);
-    setPromosAdsNote('');
+  const AUTO_SYNC_TTL_MS = 30 * 60 * 1000; // 30 minutos
+  const LAST_SYNC_STORAGE_KEY = 'am3d_ads_ia_last_sync_ts_v1';
+
+  const readChannelLastSyncTs = (ch) => {
     try {
-      if (activeChannel === 'shopee') {
+      const parsed = JSON.parse(localStorage.getItem(LAST_SYNC_STORAGE_KEY) || '{}');
+      return Number(parsed?.[ch] || 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  const writeChannelLastSyncTs = (ch, ts = Date.now()) => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(LAST_SYNC_STORAGE_KEY) || '{}');
+      parsed[ch] = ts;
+      localStorage.setItem(LAST_SYNC_STORAGE_KEY, JSON.stringify(parsed));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSyncPromosAndAds = async (opts = {}) => {
+    const silent = Boolean(opts && typeof opts === 'object' && opts.silent === true);
+    const channelToSync = (opts && typeof opts === 'object' && opts.channel) || activeChannel;
+    if (syncingPromosAds) return;
+
+    setSyncingPromosAds(true);
+    if (!silent) setPromosAdsNote('');
+    try {
+      if (channelToSync === 'shopee') {
         const res = await fetchShopeePromosAndAdsStats({
           empresaId: profile?.empresa_id,
         });
         if (Array.isArray(res.listings) && res.listings.length > 0) {
           setShopeeListings(res.listings);
         }
-        setPromosAdsCache((prev) => ({
-          ...prev,
-          promosByItem: { ...(prev?.promosByItem || {}), ...(res.promosByItem || {}) },
-          adsByItem: { ...(prev?.adsByItem || {}), ...(res.adsByItem || {}) },
-          lastSaleByItem: { ...(prev?.lastSaleByItem || {}), ...(res.lastSaleByItem || {}) },
-        }));
+        setPromosAdsCache((prev) => {
+          const merged = {
+            ...(prev || {}),
+            updatedAt: new Date().toISOString(),
+            promosByItem: { ...(prev?.promosByItem || {}), ...(res.promosByItem || {}) },
+            adsByItem: { ...(prev?.adsByItem || {}), ...(res.adsByItem || {}) },
+            lastSaleByItem: { ...(prev?.lastSaleByItem || {}), ...(res.lastSaleByItem || {}) },
+          };
+          try {
+            localStorage.setItem('am3d_ml_promos_ads_cache_v1', JSON.stringify(merged));
+          } catch {
+            // ignore
+          }
+          return merged;
+        });
+        writeChannelLastSyncTs('shopee');
         const promoCount = Object.values(res.promosByItem || {}).filter((p) => p.promoPerc > 0).length;
         const adsCount = Object.keys(res.adsByItem || {}).length;
         setPromosAdsNote(
-          `✅ Shopee sincronizada: ${res.listings?.length || 0} anúncio(s), ${promoCount} em promoção e ${adsCount} em Shopee Ads.`
+          `${silent ? '🔄 Auto-atualizado' : '✅ Shopee sincronizada'}: ${res.listings?.length || 0} anúncio(s), ${promoCount} em promoção e ${adsCount} em Shopee Ads.`
         );
         return;
       }
@@ -1608,22 +1645,58 @@ export default function AdsIa() {
         mlItemIds: mlIds,
         empresaId: profile?.empresa_id,
       });
-      setPromosAdsCache(res);
+      setPromosAdsCache((prev) => {
+        const merged = {
+          ...(prev || {}),
+          ...res,
+          promosByItem: { ...(prev?.promosByItem || {}), ...(res.promosByItem || {}) },
+          adsByItem: { ...(prev?.adsByItem || {}), ...(res.adsByItem || {}) },
+          lastSaleByItem: { ...(prev?.lastSaleByItem || {}), ...(res.lastSaleByItem || {}) },
+        };
+        try {
+          localStorage.setItem('am3d_ml_promos_ads_cache_v1', JSON.stringify(merged));
+        } catch {
+          // ignore
+        }
+        return merged;
+      });
+      writeChannelLastSyncTs('ml');
       const promoCount = Object.values(res.promosByItem || {}).filter((p) => p.promoPerc > 0).length;
       const adsCount = Object.keys(res.adsByItem || {}).length;
       if (res.adsStatusNote) {
         setPromosAdsNote(res.adsStatusNote);
       } else {
         setPromosAdsNote(
-          `✅ Sincronizado: ${promoCount} anúncio(s) em promoção, ${res.campaigns?.length || 0} campanha(s) e ${adsCount} anúncio(s) em Ads.`
+          `${silent ? '🔄 Auto-atualizado' : '✅ Sincronizado'}: ${promoCount} anúncio(s) em promoção, ${res.campaigns?.length || 0} campanha(s) e ${adsCount} anúncio(s) em Ads.`
         );
       }
     } catch (err) {
-      alert('Erro ao sincronizar promoções e Ads: ' + err.message);
+      if (silent) {
+        console.warn('[AdsIA] Auto-sync silencioso ignorado:', err?.message || err);
+      } else {
+        alert('Erro ao sincronizar promoções e Ads: ' + err.message);
+      }
     } finally {
       setSyncingPromosAds(false);
     }
   };
+
+  // Auto-sync silencioso ao abrir a aba Ads & IA ou alternar entre ML e Shopee (se o cache do canal tiver mais de 30 min)
+  useEffect(() => {
+    if (loading || !session?.user?.id || !profile?.empresa_id) return;
+    if (activeChannel !== 'ml' && activeChannel !== 'shopee') return;
+    if (syncingPromosAds) return;
+
+    const lastTs = readChannelLastSyncTs(activeChannel);
+    const isStale = !lastTs || (Date.now() - lastTs) > AUTO_SYNC_TTL_MS;
+    if (!isStale) return;
+
+    const attemptKey = `${activeChannel}_${Math.floor(Date.now() / (5 * 60 * 1000))}`;
+    if (autoSyncAttemptedRef.current[activeChannel] === attemptKey) return;
+    autoSyncAttemptedRef.current[activeChannel] = attemptKey;
+
+    handleSyncPromosAndAds({ silent: true, channel: activeChannel });
+  }, [loading, activeChannel, session?.user?.id, profile?.empresa_id]);
 
   const handleToggleAdStatus = async (row, nextStatus) => {
     const mlId = row.primaryMl?.ml_item_id;
