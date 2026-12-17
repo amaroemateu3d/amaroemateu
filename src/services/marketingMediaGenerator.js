@@ -1870,6 +1870,101 @@ export async function convertImageToOptimizedJpegBlob(
 }
 
 // ============================================================================
+// EXPORTADOR DE FOTO BASE VERTICAL 9:16 (1080x1920) PARA MESHY IMAGE-TO-VIDEO
+// Garante que o Seedance / Meshy gere o vídeo nativamente na vertical (Reels)!
+// ============================================================================
+export async function exportVerticalMeshyBasePhoto(imageUrl) {
+  if (!imageUrl) throw new Error('Nenhuma foto selecionada para exportar.');
+  const img = await loadSafeImage(imageUrl);
+  if (!img) throw new Error('Não foi possível carregar a foto selecionada.');
+
+  const W = 1080;
+  const H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // Amostra cor média das bordas superior e inferior para extensão limpa sem tarja preta
+  let topColor = '#f8fafc';
+  let botColor = '#f1f5f9';
+  try {
+    const sample = document.createElement('canvas');
+    sample.width = 24;
+    sample.height = 24;
+    const sctx = sample.getContext('2d');
+    sctx.drawImage(img, 0, 0, 24, 24);
+    const data = sctx.getImageData(0, 0, 24, 24).data;
+    const avgRow = (y) => {
+      let r = 0, g = 0, b = 0;
+      for (let x = 0; x < 24; x++) {
+        const idx = (y * 24 + x) * 4;
+        r += data[idx];
+        g += data[idx + 1];
+        b += data[idx + 2];
+      }
+      return `rgb(${Math.round(r / 24)}, ${Math.round(g / 24)}, ${Math.round(b / 24)})`;
+    };
+    topColor = avgRow(1);
+    botColor = avgRow(22);
+  } catch {
+    // fallback branco suave
+  }
+
+  // Se a imagem já for vertical (9:16 ou próxima), preenche cover limpo
+  const ratio = img.width / Math.max(1, img.height);
+  if (ratio <= 0.68) {
+    const sc = Math.max(W / img.width, H / img.height);
+    const dw = img.width * sc;
+    const dh = img.height * sc;
+    ctx.fillStyle = topColor;
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  } else {
+    // Fundo gradiente harmonioso com a cor real das bordas + blur sutil da imagem ao fundo
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, topColor);
+    bgGrad.addColorStop(0.5, topColor);
+    bgGrad.addColorStop(1, botColor);
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Desenha a foto inteira centralizada (sem cortar nenhum detalhe do produto!)
+    const targetW = W;
+    const targetH = Math.min(H * 0.72, Math.round(targetW / ratio));
+    const finalW = Math.round(targetH * ratio);
+    const dx = Math.round((W - finalW) / 2);
+    const dy = Math.round((H - targetH) / 2);
+    ctx.drawImage(img, dx, dy, finalW, targetH);
+
+    // Suaviza levemente as junções superior e inferior para transição invisível pro Meshy
+    const fadeH = 60;
+    const topFade = ctx.createLinearGradient(0, dy, 0, dy + fadeH);
+    topFade.addColorStop(0, topColor);
+    topFade.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = topFade;
+    ctx.fillRect(dx, dy, finalW, fadeH);
+
+    const botFade = ctx.createLinearGradient(0, dy + targetH - fadeH, 0, dy + targetH);
+    botFade.addColorStop(0, 'rgba(255,255,255,0)');
+    botFade.addColorStop(1, botColor);
+    ctx.fillStyle = botFade;
+    ctx.fillRect(dx, dy + targetH - fadeH, finalW, fadeH);
+  }
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return reject(new Error('Falha ao gerar foto 9:16.'));
+        resolve(blob);
+      },
+      'image/jpeg',
+      0.94
+    );
+  });
+}
+
+// ============================================================================
 // IMPORTADOR DE VÍDEO EXTERNO (MESHY .MP4) + ENCERRAMENTO OFICIAL A&M 3D (+3s)
 // ============================================================================
 export async function composeMeshyVideoWithOutro({
@@ -1887,24 +1982,6 @@ export async function composeMeshyVideoWithOutro({
 }) {
   if (!videoFile) throw new Error('Selecione um arquivo de vídeo (.mp4 ou .webm) do Meshy.');
 
-  // Se NÃO quiser encerramento nem trocar trilha, usa o .mp4 original do Meshy direto (zero reencode, 100% qualidade original!)
-  if (!addOutro && (!audioTrackKey || audioTrackKey === 'none')) {
-    const ext = (videoFile.name?.split('.').pop() || 'mp4').toLowerCase();
-    const url = URL.createObjectURL(videoFile);
-    onProgress(100);
-    return {
-      blob: videoFile,
-      url,
-      mimeType: videoFile.type || 'video/mp4',
-      ext,
-      durationSec: 0,
-      hasAudio: false,
-      audioTrackKey: 'none',
-      audioTrackLabel: 'Original do Meshy (ou mudo p/ viral)',
-      filename: `AM3D_${product?.ft_id || 'meshy'}_reels.${ext}`,
-    };
-  }
-
   if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
     throw new Error('Seu navegador não suporta composição de vídeo (use Chrome ou Edge).');
   }
@@ -1915,27 +1992,9 @@ export async function composeMeshyVideoWithOutro({
   const FPS = 30;
   const OUTRO_MS = addOutro ? 3200 : 0;
 
-  const wantsSynthOrCustomAudio = Boolean(
-    audioTrackKey && audioTrackKey !== 'none' && (audioTrackKey !== 'custom' || customAudioFile)
-  );
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  let audioCtx = null;
-  let audioDest = null;
-  if (wantsSynthOrCustomAudio && AudioCtx) {
-    try {
-      audioCtx = new AudioCtx();
-      if (audioCtx.state === 'suspended') await audioCtx.resume();
-      audioDest = audioCtx.createMediaStreamDestination();
-    } catch {
-      audioCtx = null;
-      audioDest = null;
-    }
-  }
-
   const srcUrl = URL.createObjectURL(videoFile);
   const videoEl = document.createElement('video');
   videoEl.src = srcUrl;
-  videoEl.muted = true;
   videoEl.playsInline = true;
   videoEl.crossOrigin = 'anonymous';
 
@@ -1947,23 +2006,68 @@ export async function composeMeshyVideoWithOutro({
     }),
   ]);
 
+  const srcW = videoEl.videoWidth || W;
+  const srcH = videoEl.videoHeight || H;
+  const isWideVideo = srcW / Math.max(1, srcH) > 0.72;
+
+  // Se já for vertical, sem encerramento e sem troca de trilha, usa o .mp4 original direto (zero reencode!)
+  if (!isWideVideo && !addOutro && (!audioTrackKey || audioTrackKey === 'none')) {
+    const ext = (videoFile.name?.split('.').pop() || 'mp4').toLowerCase();
+    onProgress(100);
+    return {
+      blob: videoFile,
+      url: srcUrl,
+      mimeType: videoFile.type || 'video/mp4',
+      ext,
+      durationSec: Math.round(videoEl.duration || 6),
+      hasAudio: true,
+      audioTrackKey: 'none',
+      audioTrackLabel: 'Original do Meshy',
+      filename: `AM3D_${product?.ft_id || 'meshy'}_reels.${ext}`,
+    };
+  }
+
+  const wantsSynthOrCustomAudio = Boolean(
+    audioTrackKey && audioTrackKey !== 'none' && (audioTrackKey !== 'custom' || customAudioFile)
+  );
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  let audioDest = null;
+  let hasActiveAudio = false;
+
   const rawDurMs = Math.round((videoEl.duration || 6) * 1000);
   const mainMs = Math.max(1500, Math.min(30000, rawDurMs));
   const totalMs = mainMs + OUTRO_MS;
 
-  let hasActiveAudio = false;
-  if (audioCtx && audioDest) {
+  if (AudioCtx) {
     try {
-      if (audioTrackKey === 'custom' && customAudioFile) {
-        await scheduleCustomAudioFile(audioCtx, audioDest, customAudioFile, totalMs / 1000, audioVolume);
-        hasActiveAudio = true;
-      } else if (audioTrackKey && audioTrackKey !== 'none') {
-        scheduleProceduralTrack(audioCtx, audioDest, audioTrackKey, totalMs / 1000, audioVolume);
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      audioDest = audioCtx.createMediaStreamDestination();
+      if (wantsSynthOrCustomAudio) {
+        videoEl.muted = true;
+        if (audioTrackKey === 'custom' && customAudioFile) {
+          await scheduleCustomAudioFile(audioCtx, audioDest, customAudioFile, totalMs / 1000, audioVolume);
+          hasActiveAudio = true;
+        } else if (audioTrackKey && audioTrackKey !== 'none') {
+          scheduleProceduralTrack(audioCtx, audioDest, audioTrackKey, totalMs / 1000, audioVolume);
+          hasActiveAudio = true;
+        }
+      } else {
+        // Preserva o áudio original gerado pelo Meshy (silencioso nos alto-falantes, gravado direto no MediaStream!)
+        videoEl.muted = false;
+        const vidSource = audioCtx.createMediaElementSource(videoEl);
+        vidSource.connect(audioDest);
         hasActiveAudio = true;
       }
     } catch {
+      videoEl.muted = true;
+      audioCtx = null;
+      audioDest = null;
       hasActiveAudio = false;
     }
+  } else {
+    videoEl.muted = true;
   }
 
   const canvas = document.createElement('canvas');
@@ -2012,12 +2116,45 @@ export async function composeMeshyVideoWithOutro({
   const drawVideoCover = () => {
     const vw = videoEl.videoWidth || W;
     const vh = videoEl.videoHeight || H;
-    const scale = Math.max(W / vw, H / vh);
-    const dw = vw * scale;
-    const dh = vh * scale;
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, W, H);
-    ctx.drawImage(videoEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+
+    if (isWideVideo) {
+      // Modo Cinema Blur 9:16: preenche topo e base com o próprio vídeo desfocado + peça inteira nítida no centro sem cortar!
+      const coverScale = Math.max(W / vw, H / vh);
+      const cw = vw * coverScale;
+      const ch = vh * coverScale;
+      ctx.save();
+      ctx.filter = 'blur(28px) brightness(0.65) saturate(1.12)';
+      ctx.drawImage(videoEl, (W - cw) / 2 - 16, (H - ch) / 2 - 16, cw + 32, ch + 32);
+      ctx.restore();
+
+      // Vídeo original inteiro nítido ocupando 100% da largura (zero corte lateral!)
+      const fitScale = Math.min(W / vw, (H * 0.78) / vh);
+      const fw = Math.round(vw * fitScale);
+      const fh = Math.round(vh * fitScale);
+      const fx = Math.round((W - fw) / 2);
+      const fy = Math.round((H - fh) / 2);
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = 32;
+      ctx.drawImage(videoEl, fx, fy, fw, fh);
+      ctx.restore();
+
+      // Selo discreto da marca no rodapé inferior (área segura do Reels)
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.font = '700 22px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`@${igUsername}  •  aem3d.com.br`, W / 2, H - 150);
+      ctx.restore();
+    } else {
+      const scale = Math.max(W / vw, H / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      ctx.drawImage(videoEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    }
   };
 
   const drawOutroFrame = (outroElapsed) => {

@@ -160,6 +160,11 @@ export default function MarketingStudioWizard({
   meshyAddOutro,
   setMeshyAddOutro,
   importingMeshyVideo,
+  meshyPhotoIdx,
+  setMeshyPhotoIdx,
+  exportingMeshyPhoto,
+  sceneSuggestionsMap,
+  handleCycleSceneSuggestion,
   handleGenerateMeshyPrompt,
   handleDownloadBasePhotoForMeshy,
   handleImportMeshyVideo,
@@ -1040,31 +1045,104 @@ export default function MarketingStudioWizard({
                         )}
                       </div>
 
-                      {/* Campo GRANDE para descrever a cena */}
-                      <div>
-                        <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '5px' }}>
-                          📝 O que você quer nesta cena? <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>(opcional)</span>
-                        </label>
-                        <textarea
-                          rows={3}
-                          value={spec.prompt || ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setAiSlideSpecs((prev) =>
-                              prev.map((item, i) => (i === idx ? { ...item, prompt: val } : item))
-                            );
-                          }}
-                          placeholder={placeholders[idx]}
-                          style={{
-                            ...inputStyle,
-                            padding: '0.7rem 0.85rem',
-                            fontSize: '0.9rem',
-                            fontFamily: 'inherit',
-                            resize: 'vertical',
-                            lineHeight: 1.45,
-                          }}
-                        />
-                      </div>
+                      {/* Campo GRANDE para descrever a cena + Botão de Trocar Sugestão IA */}
+                      {(() => {
+                        const slotKey = `slide_${idx}`;
+                        const sugCtxKey = `${selectedProduct.ft_id}__${selectedVariationKey}__image`;
+                        const sugState = sceneSuggestionsMap?.[slotKey];
+                        const hasLoadedIdeas =
+                          sugState?.ctxKey === sugCtxKey &&
+                          Array.isArray(sugState?.ideas) &&
+                          sugState.ideas.length > 0;
+                        const isLoadingIdeas = Boolean(sugState?.loading);
+                        const chosenRefUrl = realPhotos[safeIdx] || '';
+
+                        return (
+                          <div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                              <label style={{ fontSize: '0.82rem', fontWeight: 700 }}>
+                                📝 Descrição desta cena <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>(edite ou escreva a sua)</span>
+                              </label>
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  disabled={isLoadingIdeas}
+                                  onClick={() =>
+                                    handleCycleSceneSuggestion(slotKey, {
+                                      mediaMode: 'image',
+                                      slideIndex: idx + 1,
+                                      imageUrl: chosenRefUrl,
+                                      forceNew: false,
+                                      applyValue: (text) =>
+                                        setAiSlideSpecs((prev) =>
+                                          prev.map((item, i) => (i === idx ? { ...item, prompt: text } : item))
+                                        ),
+                                    })
+                                  }
+                                  style={{
+                                    padding: '4px 10px',
+                                    fontSize: '0.76rem',
+                                    fontWeight: 800,
+                                    borderColor: '#7c3aed',
+                                    color: '#7c3aed',
+                                    background: 'rgba(124, 58, 237, 0.08)',
+                                  }}
+                                  title="A IA analisa esta foto + descrição do produto e cria 5 sugestões diferentes para você escolher ou editar"
+                                >
+                                  {isLoadingIdeas
+                                    ? '⏳ Criando 5 sugestões...'
+                                    : hasLoadedIdeas
+                                    ? `🔄 Trocar sugestão (${(sugState.cursor || 0) + 1}/${sugState.ideas.length})`
+                                    : '✨ Sugerir cena com IA'}
+                                </button>
+                                {hasLoadedIdeas && (
+                                  <button
+                                    type="button"
+                                    className="btn-outline btn-sm"
+                                    disabled={isLoadingIdeas}
+                                    onClick={() =>
+                                      handleCycleSceneSuggestion(slotKey, {
+                                        mediaMode: 'image',
+                                        slideIndex: idx + 1,
+                                        imageUrl: chosenRefUrl,
+                                        forceNew: true,
+                                        applyValue: (text) =>
+                                          setAiSlideSpecs((prev) =>
+                                            prev.map((item, i) => (i === idx ? { ...item, prompt: text } : item))
+                                          ),
+                                      })
+                                    }
+                                    style={{ padding: '4px 8px', fontSize: '0.73rem', fontWeight: 700 }}
+                                    title="Pedir mais 5 ideias inéditas à IA"
+                                  >
+                                    ✨ +5 novas
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={spec.prompt || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAiSlideSpecs((prev) =>
+                                  prev.map((item, i) => (i === idx ? { ...item, prompt: val } : item))
+                                );
+                              }}
+                              placeholder={placeholders[idx]}
+                              style={{
+                                ...inputStyle,
+                                padding: '0.7rem 0.85rem',
+                                fontSize: '0.9rem',
+                                fontFamily: 'inherit',
+                                resize: 'vertical',
+                                lineHeight: 1.45,
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -1276,95 +1354,218 @@ export default function MarketingStudioWizard({
 
               {reelsMode === 'meshy' ? (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: '1.25rem' }}>
-                  {/* Esquerda: Briefing em Português + Estilo de Câmera */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '1.1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid rgba(14, 165, 233, 0.3)' }}>
-                    <h4 style={{ margin: 0, fontSize: '0.98rem', color: '#0284c7' }}>1. Criar Prompt Cinematográfico p/ Meshy Web</h4>
-                    <div>
-                      <label style={{ fontSize: '0.84rem', fontWeight: 700, display: 'block', marginBottom: '5px' }}>
-                        💬 Descreva em português o vídeo que você imagina (opcional):
-                      </label>
-                      <textarea
-                        rows={4}
-                        value={meshyUserIdea}
-                        onChange={(e) => setMeshyUserIdea(e.target.value)}
-                        placeholder="Ex.: câmera girando bem devagar em volta da peça sobre uma mesa de madeira clara, luz natural suave de fim de tarde entrando pela janela..."
-                        style={{ ...inputStyle, padding: '0.75rem 0.9rem', fontSize: '0.92rem', fontFamily: 'inherit', resize: 'vertical', lineHeight: 1.45 }}
-                      />
-                    </div>
+                  {/* Esquerda: Foto Base 9:16 + Briefing em Português com Sugestões IA + Estilo de Câmera */}
+                  {(() => {
+                    const aiCover = carouselSlides.find((s) => s.index === 1 && s.isAi);
+                    const meshyCandidatePhotos = [
+                      ...(aiCover?.dataUrl ? [{ url: aiCover.savedPublicUrl || aiCover.dataUrl, tag: '✨ Capa IA' }] : []),
+                      ...realPhotos.map((u, idx) => ({ url: u, tag: `Foto ${idx + 1}` })),
+                    ];
+                    const safeMeshyIdx = meshyCandidatePhotos.length > 0
+                      ? Math.min(meshyPhotoIdx, meshyCandidatePhotos.length - 1)
+                      : 0;
+                    const chosenMeshyPhotoUrl = meshyCandidatePhotos[safeMeshyIdx]?.url || '';
 
-                    <div>
-                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '6px' }}>🎬 Estilo de Câmera</label>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                        {MESHY_CAMERAS.map((cam) => (
-                          <button
-                            key={cam.key}
-                            type="button"
-                            onClick={() => setMeshyCameraStyle(cam.key)}
-                            style={{
-                              padding: '10px',
-                              borderRadius: '10px',
-                              textAlign: 'left',
-                              cursor: 'pointer',
-                              border: meshyCameraStyle === cam.key ? '2px solid #0284c7' : '1px solid var(--border-color)',
-                              background: meshyCameraStyle === cam.key ? 'rgba(14,165,233,0.12)' : 'var(--bg-primary)',
-                            }}
-                          >
-                            <div style={{ fontSize: '0.84rem', fontWeight: 800, color: meshyCameraStyle === cam.key ? '#0284c7' : 'var(--text-primary)' }}>
-                              {cam.icon} {cam.label}
+                    const vidSlotKey = 'meshy_video';
+                    const vidCtxKey = `${selectedProduct.ft_id}__${selectedVariationKey}__video`;
+                    const vidSug = sceneSuggestionsMap?.[vidSlotKey];
+                    const hasVidIdeas =
+                      vidSug?.ctxKey === vidCtxKey &&
+                      Array.isArray(vidSug?.ideas) &&
+                      vidSug.ideas.length > 0;
+                    const isLoadingVidIdeas = Boolean(vidSug?.loading);
+
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '1.1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid rgba(14, 165, 233, 0.3)' }}>
+                        <h4 style={{ margin: 0, fontSize: '0.98rem', color: '#0284c7' }}>1. Escolher Foto Base (9:16) &amp; Criar Prompt p/ Meshy</h4>
+
+                        {/* Seletor visual de foto limpa p/ exportar em 9:16 vertical */}
+                        {meshyCandidatePhotos.length > 0 && (
+                          <div>
+                            <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                              📷 Escolha uma foto limpa (sem textos) para baixar já em <strong>9:16 vertical</strong> p/ o Meshy:
                             </div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '2px' }}>{cam.desc}</div>
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                              {meshyCandidatePhotos.map((ph, pIdx) => {
+                                const isChosen = safeMeshyIdx === pIdx;
+                                return (
+                                  <button
+                                    key={pIdx}
+                                    type="button"
+                                    onClick={() => setMeshyPhotoIdx(pIdx)}
+                                    style={{
+                                      padding: 0,
+                                      border: isChosen ? '3px solid #0284c7' : '2px solid var(--border-color)',
+                                      borderRadius: '10px',
+                                      overflow: 'hidden',
+                                      width: '72px',
+                                      height: '72px',
+                                      position: 'relative',
+                                      cursor: 'pointer',
+                                      background: '#fff',
+                                    }}
+                                    title={`Usar ${ph.tag} como base 9:16 no Meshy`}
+                                  >
+                                    <img src={ph.url} alt={ph.tag} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                                    {isChosen && (
+                                      <span style={{ position: 'absolute', top: '3px', right: '3px', width: '18px', height: '18px', borderRadius: '50%', background: '#0284c7', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                        <Check size={11} />
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                            <label style={{ fontSize: '0.84rem', fontWeight: 700 }}>
+                              💬 Ideia do vídeo em português <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>(edite ou escreva)</span>
+                            </label>
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="btn-outline btn-sm"
+                                disabled={isLoadingVidIdeas}
+                                onClick={() =>
+                                  handleCycleSceneSuggestion(vidSlotKey, {
+                                    mediaMode: 'video',
+                                    slideIndex: 1,
+                                    imageUrl: chosenMeshyPhotoUrl,
+                                    forceNew: false,
+                                    applyValue: (text) => setMeshyUserIdea(text),
+                                  })
+                                }
+                                style={{
+                                  padding: '4px 10px',
+                                  fontSize: '0.76rem',
+                                  fontWeight: 800,
+                                  borderColor: '#0284c7',
+                                  color: '#0284c7',
+                                  background: 'rgba(14, 165, 233, 0.10)',
+                                }}
+                                title="A IA analisa a foto selecionada e a descrição do produto para sugerir 5 roteiros de cena de vídeo"
+                              >
+                                {isLoadingVidIdeas
+                                  ? '⏳ Criando 5 ideias...'
+                                  : hasVidIdeas
+                                  ? `🔄 Trocar sugestão (${(vidSug.cursor || 0) + 1}/${vidSug.ideas.length})`
+                                  : '✨ Sugerir cena com IA'}
+                              </button>
+                              {hasVidIdeas && (
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  disabled={isLoadingVidIdeas}
+                                  onClick={() =>
+                                    handleCycleSceneSuggestion(vidSlotKey, {
+                                      mediaMode: 'video',
+                                      slideIndex: 1,
+                                      imageUrl: chosenMeshyPhotoUrl,
+                                      forceNew: true,
+                                      applyValue: (text) => setMeshyUserIdea(text),
+                                    })
+                                  }
+                                  style={{ padding: '4px 8px', fontSize: '0.73rem', fontWeight: 700 }}
+                                >
+                                  ✨ +5 novas
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <textarea
+                            rows={4}
+                            value={meshyUserIdea}
+                            onChange={(e) => setMeshyUserIdea(e.target.value)}
+                            placeholder="Clique em '✨ Sugerir cena com IA' acima ou descreva sua própria cena (ex.: câmera girando bem devagar em volta da peça sobre mesa de madeira clara...)"
+                            style={{ ...inputStyle, padding: '0.75rem 0.9rem', fontSize: '0.92rem', fontFamily: 'inherit', resize: 'vertical', lineHeight: 1.45 }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '6px' }}>🎬 Estilo de Câmera</label>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                            {MESHY_CAMERAS.map((cam) => (
+                              <button
+                                key={cam.key}
+                                type="button"
+                                onClick={() => setMeshyCameraStyle(cam.key)}
+                                style={{
+                                  padding: '10px',
+                                  borderRadius: '10px',
+                                  textAlign: 'left',
+                                  cursor: 'pointer',
+                                  border: meshyCameraStyle === cam.key ? '2px solid #0284c7' : '1px solid var(--border-color)',
+                                  background: meshyCameraStyle === cam.key ? 'rgba(14,165,233,0.12)' : 'var(--bg-primary)',
+                                }}
+                              >
+                                <div style={{ fontSize: '0.84rem', fontWeight: 800, color: meshyCameraStyle === cam.key ? '#0284c7' : 'var(--text-primary)' }}>
+                                  {cam.icon} {cam.label}
+                                </div>
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '2px' }}>{cam.desc}</div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>⏱️ Duração:</span>
+                          {[5, 6, 8, 10].map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => setMeshyDuration(sec)}
+                              style={{
+                                padding: '6px 12px',
+                                borderRadius: '8px',
+                                fontWeight: 800,
+                                fontSize: '0.82rem',
+                                cursor: 'pointer',
+                                border: meshyDuration === sec ? '2px solid #0284c7' : '1px solid var(--border-color)',
+                                background: meshyDuration === sec ? '#0284c7' : 'var(--bg-primary)',
+                                color: meshyDuration === sec ? '#fff' : 'var(--text-primary)',
+                              }}
+                            >
+                              {sec}s
+                            </button>
+                          ))}
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            onClick={handleGenerateMeshyPrompt}
+                            disabled={generatingMeshyPrompt}
+                            style={{ flex: 1, background: 'linear-gradient(135deg, #0284c7, #6366f1)', border: 'none', fontWeight: 800, padding: '0.75rem' }}
+                          >
+                            {generatingMeshyPrompt ? 'Criando prompt...' : '✨ Gerar Prompt Top p/ Meshy (Grátis)'}
                           </button>
-                        ))}
+                          <button
+                            type="button"
+                            className="btn-outline"
+                            disabled={exportingMeshyPhoto || !chosenMeshyPhotoUrl}
+                            onClick={() => handleDownloadBasePhotoForMeshy(chosenMeshyPhotoUrl)}
+                            style={{ fontWeight: 800, borderColor: '#0284c7', color: '#0284c7' }}
+                            title="Baixa a foto escolhida já enquadrada em 9:16 vertical (1080×1920) para o Meshy gerar o vídeo em pé!"
+                          >
+                            {exportingMeshyPhoto ? '⏳ Preparando 9:16...' : '⬇️ Baixar Foto Base 9:16'}
+                          </button>
+                          <a
+                            href="https://www.meshy.ai/pt-BR/video"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn-outline"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none', fontWeight: 700 }}
+                          >
+                            Abrir Meshy <ExternalLink size={14} />
+                          </a>
+                        </div>
                       </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>⏱️ Duração:</span>
-                      {[5, 6, 8, 10].map((sec) => (
-                        <button
-                          key={sec}
-                          type="button"
-                          onClick={() => setMeshyDuration(sec)}
-                          style={{
-                            padding: '6px 12px',
-                            borderRadius: '8px',
-                            fontWeight: 800,
-                            fontSize: '0.82rem',
-                            cursor: 'pointer',
-                            border: meshyDuration === sec ? '2px solid #0284c7' : '1px solid var(--border-color)',
-                            background: meshyDuration === sec ? '#0284c7' : 'var(--bg-primary)',
-                            color: meshyDuration === sec ? '#fff' : 'var(--text-primary)',
-                          }}
-                        >
-                          {sec}s
-                        </button>
-                      ))}
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={handleGenerateMeshyPrompt}
-                        disabled={generatingMeshyPrompt}
-                        style={{ flex: 1, background: 'linear-gradient(135deg, #0284c7, #6366f1)', border: 'none', fontWeight: 800, padding: '0.75rem' }}
-                      >
-                        {generatingMeshyPrompt ? 'Criando prompt...' : '✨ Gerar Prompt Top p/ Meshy (Grátis)'}
-                      </button>
-                      <button type="button" className="btn-outline" onClick={handleDownloadBasePhotoForMeshy} style={{ fontWeight: 700 }}>
-                        ⬇️ Baixar Foto Base
-                      </button>
-                      <a
-                        href="https://www.meshy.ai/pt-BR/video"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="btn-outline"
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none', fontWeight: 700 }}
-                      >
-                        Abrir Meshy <ExternalLink size={14} />
-                      </a>
-                    </div>
-                  </div>
+                    );
+                  })()}
 
                   {/* Direita: Prompt Gerado + Importar .mp4 com Encerramento Logo */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '1.1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)' }}>
@@ -1403,6 +1604,9 @@ export default function MarketingStudioWizard({
                     <div style={{ borderTop: '1px dashed var(--border-color)', paddingTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                       <div style={{ fontSize: '0.86rem', fontWeight: 800 }}>
                         📂 Baixou o vídeo do Meshy? Suba aqui para finalizar o Reels:
+                      </div>
+                      <div style={{ fontSize: '0.78rem', padding: '7px 10px', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.10)', color: '#059669', fontWeight: 700 }}>
+                        ✅ Vídeos horizontais (16:9) são adaptados automaticamente para <strong>Reels 9:16 Cinema Blur</strong> sem cortar a peça (e preservando o áudio original do Meshy)!
                       </div>
                       <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 700, cursor: 'pointer' }}>
                         <input

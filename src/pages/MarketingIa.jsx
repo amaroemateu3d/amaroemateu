@@ -18,6 +18,7 @@ import {
   startAudioPreview,
   convertImageToOptimizedJpegBlob,
   composeMeshyVideoWithOutro,
+  exportVerticalMeshyBasePhoto,
 } from '../services/marketingMediaGenerator';
 import MarketingStudioWizard from '../components/marketing/MarketingStudioWizard';
 
@@ -172,6 +173,9 @@ export default function MarketingIa() {
   const [meshyPromptResult, setMeshyPromptResult] = useState(null);
   const [meshyAddOutro, setMeshyAddOutro] = useState(true);
   const [importingMeshyVideo, setImportingMeshyVideo] = useState(false);
+  const [meshyPhotoIdx, setMeshyPhotoIdx] = useState(0);
+  const [exportingMeshyPhoto, setExportingMeshyPhoto] = useState(false);
+  const [sceneSuggestionsMap, setSceneSuggestionsMap] = useState({}); // { [slotKey]: { ideas, cursor, ctxKey, loading } }
 
   useEffect(() => {
     return () => {
@@ -1273,25 +1277,78 @@ export default function MarketingIa() {
     }
   };
 
-  const handleDownloadBasePhotoForMeshy = async () => {
+  const handleDownloadBasePhotoForMeshy = async (overrideUrl = null) => {
     if (!selectedProduct) return;
-    // Se acabou de gerar Slide 1 com IA, prioriza ele; senão usa a 1ª foto real do produto/variação
-    const aiCover = carouselSlides.find((s) => s.index === 1 && s.isAi);
-    if (aiCover?.blob) {
-      triggerBlobDownload(aiCover.blob, `AM3D_${selectedProduct.ft_id}_base_meshy.jpg`);
+    const realList = getRealProductPhotos();
+    const safeIdx = realList.length > 0 ? Math.min(meshyPhotoIdx, realList.length - 1) : 0;
+    const url = overrideUrl || realList[safeIdx] || getStudioPhotos()[0];
+    if (!url) return alert('Este produto não tem foto cadastrada.');
+    setExportingMeshyPhoto(true);
+    try {
+      const verticalBlob = await exportVerticalMeshyBasePhoto(url);
+      triggerBlobDownload(verticalBlob, `AM3D_${selectedProduct.ft_id}_vertical_9x16_meshy.jpg`);
+    } catch (err) {
+      alert('Erro ao preparar foto 9:16 para o Meshy: ' + (err?.message || String(err)));
+    } finally {
+      setExportingMeshyPhoto(false);
+    }
+  };
+
+  const handleCycleSceneSuggestion = async (slotKey, { mediaMode = 'image', slideIndex = 1, imageUrl = '', forceNew = false, applyValue }) => {
+    if (!selectedProduct) return alert('Selecione um produto primeiro.');
+    const ctxKey = `${selectedProduct.ft_id}__${selectedVariationKey}__${mediaMode}`;
+    const existing = sceneSuggestionsMap[slotKey];
+
+    // Se já carregou sugestões para este produto/slot e não pediu novas, apenas avança para a próxima instantaneamente!
+    if (!forceNew && existing && existing.ctxKey === ctxKey && Array.isArray(existing.ideas) && existing.ideas.length > 0) {
+      const nextCursor = (existing.cursor + 1) % existing.ideas.length;
+      setSceneSuggestionsMap((prev) => ({
+        ...prev,
+        [slotKey]: { ...existing, cursor: nextCursor },
+      }));
+      if (typeof applyValue === 'function') applyValue(existing.ideas[nextCursor]);
       return;
     }
-    const url = aiCover?.savedPublicUrl || getStudioPhotos()[0];
-    if (!url) return alert('Este produto não tem foto cadastrada.');
+
+    setSceneSuggestionsMap((prev) => ({
+      ...prev,
+      [slotKey]: { ...(prev[slotKey] || {}), ctxKey, loading: true },
+    }));
     try {
-      const fetchSrc = !url.includes(window.location.host) && !url.startsWith('data:')
-        ? `/api/instagram-publish?img_proxy=${encodeURIComponent(url)}`
-        : url;
-      const r = await fetch(fetchSrc);
-      const b = await r.blob();
-      triggerBlobDownload(b, `AM3D_${selectedProduct.ft_id}_base_meshy.jpg`);
-    } catch {
-      window.open(url, '_blank');
+      const resp = await fetch('/api/instagram-publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'suggest_scene_ideas',
+          product: selectedProduct,
+          imageUrl,
+          mediaMode,
+          slideIndex,
+          tone,
+          existingIdeas: existing?.ctxKey === ctxKey ? (existing.ideas || []) : [],
+          geminiApiKey: mktConfig.geminiApiKey || '',
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !Array.isArray(data.suggestions) || data.suggestions.length === 0) {
+        throw new Error(data.error || 'Não foi possível gerar sugestões de cena.');
+      }
+      setSceneSuggestionsMap((prev) => ({
+        ...prev,
+        [slotKey]: {
+          ideas: data.suggestions,
+          cursor: 0,
+          ctxKey,
+          loading: false,
+        },
+      }));
+      if (typeof applyValue === 'function') applyValue(data.suggestions[0]);
+    } catch (err) {
+      setSceneSuggestionsMap((prev) => ({
+        ...prev,
+        [slotKey]: { ...(prev[slotKey] || {}), loading: false },
+      }));
+      alert('Erro ao gerar sugestões de cena: ' + (err?.message || String(err)));
     }
   };
 
@@ -2055,6 +2112,11 @@ export default function MarketingIa() {
               meshyAddOutro={meshyAddOutro}
               setMeshyAddOutro={setMeshyAddOutro}
               importingMeshyVideo={importingMeshyVideo}
+              meshyPhotoIdx={meshyPhotoIdx}
+              setMeshyPhotoIdx={setMeshyPhotoIdx}
+              exportingMeshyPhoto={exportingMeshyPhoto}
+              sceneSuggestionsMap={sceneSuggestionsMap}
+              handleCycleSceneSuggestion={handleCycleSceneSuggestion}
               handleGenerateMeshyPrompt={handleGenerateMeshyPrompt}
               handleDownloadBasePhotoForMeshy={handleDownloadBasePhotoForMeshy}
               handleImportMeshyVideo={handleImportMeshyVideo}

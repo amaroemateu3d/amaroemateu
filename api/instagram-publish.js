@@ -686,6 +686,144 @@ Return ONLY valid JSON (no markdown fences) with these exact keys:
       }
     }
 
+    // Gera 5 sugestões criativas de cena em português com base na FOTO real + descrição do produto (p/ Foto IA ou Vídeo Meshy)
+    if (action === 'suggest_scene_ideas') {
+      const {
+        product = {},
+        imageUrl = '',
+        mediaMode = 'image', // 'image' | 'video'
+        slideIndex = 1,
+        tone = 'venda_direta',
+        existingIdeas = [],
+        geminiApiKey = '',
+      } = body;
+
+      const nome = String(product.titulo || product.nome || product.ft_id || 'Peça 3D').trim();
+      const corAtiva = String(product.activeVariation?.nome || '').trim();
+      const medidas = String(product.medidas || '').trim();
+      const desc = String(product.descricao || '').replace(/\s+/g, ' ').trim().slice(0, 700);
+      const isVideo = mediaMode === 'video';
+      const slideRoleLabel = isVideo
+        ? 'Vídeo Reels Cinematográfico (5–8s)'
+        : slideIndex === 1
+        ? 'Imagem 1 (Capa principal de alto impacto)'
+        : `Imagem ${slideIndex} (cena complementar mostrando uso, ambiente ou detalhe)`;
+
+      const fallbackSuggestions = isVideo
+        ? [
+            `Câmera girando bem devagar em torno da peça ${nome}${corAtiva ? ` (${corAtiva})` : ''} sobre mesa de madeira clara com luz quente de fim de tarde entrando pela janela.`,
+            `Aproximação lenta (zoom macro) destacando o acabamento fino da impressão 3D e os detalhes exclusivos de ${nome}, com fundo suave desfocado.`,
+            `Cena aconchegante de estante decorada e iluminada com luz indireta destacando ${nome} como peça central do ambiente.`,
+            `Revelação elegante em estúdio minimalista com luz lateral suave valorizando o relevo e a silhueta de ${nome}.`,
+            `Ambiente real de uso cotidiano mostrando ${nome} integrado a uma mesa organizada e moderna, movimento de câmera fluido e contínuo.`,
+          ]
+        : [
+            `${nome}${corAtiva ? ` na cor ${corAtiva}` : ''} em destaque sobre mesa de madeira clara com luz natural suave da manhã e plantas desfocadas ao fundo.`,
+            `Close sofisticado valorizando o acabamento impecável da impressão 3D de ${nome} sobre superfície de pedra clara minimalista.`,
+            `Ambiente acolhedor de sala ou escritório moderno mostrando ${nome} decorando o espaço com iluminação quente de fim de tarde.`,
+            `Composição clean estilo revista de decoração destacando ${nome} como sugestão criativa e memorável de presente.`,
+            `Cenário de estúdio contemporâneo com fundo neutro suave, luz lateral elegante e foco total na peça única ${nome}.`,
+          ];
+
+      const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        return res.status(200).json({ ok: true, suggestions: fallbackSuggestions });
+      }
+
+      // Opcionalmente baixa a foto real para Gemini enxergar a peça antes de sugerir as cenas!
+      let inlineImgPart = null;
+      if (imageUrl && /^https?:\/\//i.test(imageUrl)) {
+        try {
+          const parsedUrl = new URL(imageUrl);
+          if (isAllowedImageHost(parsedUrl.hostname)) {
+            const imgResp = await fetch(imageUrl);
+            if (imgResp.ok) {
+              const mime = (imgResp.headers.get('content-type') || 'image/jpeg').split(';')[0];
+              if (['image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
+                const buf = Buffer.from(await imgResp.arrayBuffer());
+                if (buf.length > 0 && buf.length < 4 * 1024 * 1024) {
+                  inlineImgPart = {
+                    inlineData: {
+                      mimeType: mime,
+                      data: buf.toString('base64'),
+                    },
+                  };
+                }
+              }
+            }
+          }
+        } catch {
+          // Segue apenas com texto se a imagem falhar
+        }
+      }
+
+      const avoidBlock =
+        Array.isArray(existingIdeas) && existingIdeas.length > 0
+          ? `\n- EVITE repetir ideias já sugeridas antes: ${existingIdeas.slice(0, 6).join(' | ')}`
+          : '';
+
+      const promptText = `Você é diretor criativo de fotografia e vídeo para e-commerce de impressão 3D (A&M 3D, Brasil).
+Analise ${inlineImgPart ? 'a FOTO REAL anexada e ' : ''}as informações do produto abaixo e crie EXATAMENTE 5 sugestões DIFERENTES, criativas e super concretas de cena em português do Brasil para o lojista escolher.
+
+Dados do produto:
+- Produto: ${nome}
+- Cor/variação ativa: ${corAtiva || 'conforme foto'}
+- Medidas reais: ${medidas || 'proporção realista de mesa/decoração'}
+- Descrição do produto no site: ${desc || 'Peça exclusiva produzida em impressão 3D pela A&M 3D'}
+- Objetivo desta cena: ${slideRoleLabel}
+- Tom da campanha: ${tone}${avoidBlock}
+
+Regras obrigatórias:
+1. Cada sugestão deve ter 1 a 2 frases curtas (100 a 190 caracteres), prontas para o usuário usar direto ou editar facilmente.
+2. As 5 sugestões precisam variar bastante entre si (ex.: 1 lifestyle luz natural, 1 close/detalhe do acabamento, 1 uso real do produto de acordo com a função descrita, 1 clima presente/aconchego, 1 estúdio moderno).
+3. ${isVideo ? 'Descreva também o movimento de câmera suave (ex.: giro lento, aproximação suave, fumaça ou brilho sutil se fizer sentido com a peça) adequado para vídeo vertical.' : 'Foque em enquadramento fotográfico lindo, superfície, iluminação e ambiente coerente com a função real da peça — sem textos sobre a foto e mantendo sempre 1 única unidade fiel à foto.'}
+4. Responda EXCLUSIVAMENTE um JSON válido no formato:
+{
+  "suggestions": ["ideia 1", "ideia 2", "ideia 3", "ideia 4", "ideia 5"]
+}`;
+
+      const parts = inlineImgPart ? [inlineImgPart, { text: promptText }] : [{ text: promptText }];
+      const modelCandidates = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest'];
+
+      try {
+        let parsed = null;
+        let lastErr = '';
+        for (const m of modelCandidates) {
+          const gemResp = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig: { temperature: 0.9, responseMimeType: 'application/json' },
+              }),
+            }
+          );
+          const gemJson = await gemResp.json().catch(() => ({}));
+          if (!gemResp.ok) {
+            lastErr = gemJson?.error?.message || `HTTP ${gemResp.status}`;
+            continue;
+          }
+          const rawText = gemJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const clean = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+          parsed = JSON.parse(clean);
+          break;
+        }
+        const list = Array.isArray(parsed?.suggestions)
+          ? parsed.suggestions.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 5)
+          : [];
+        if (list.length === 0) throw new Error(lastErr || 'Sem sugestões retornadas.');
+        return res.status(200).json({ ok: true, suggestions: list });
+      } catch (aiErr) {
+        return res.status(200).json({
+          ok: true,
+          suggestions: fallbackSuggestions,
+          aiWarning: aiErr?.message || 'Fallback local usado',
+        });
+      }
+    }
+
     if (action === 'publish_now') {
       const { postId, igAccountId, igAccessToken, postType, caption, hashtags, mediaUrls } = body;
       const fullCaption = [caption, hashtags].filter(Boolean).join('\n\n').trim();
