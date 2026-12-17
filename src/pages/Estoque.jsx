@@ -60,6 +60,24 @@ export default function Estoque() {
   const [productionQueue, setProductionQueue] = useState([]);
   const [recentOrders30d, setRecentOrders30d] = useState([]);
   const [siteSyncing, setSiteSyncing] = useState(false);
+  const [splitSyncing, setSplitSyncing] = useState(false);
+
+  // Regra 50/50 entre Mercado Livre e Shopee (somente produtos simples e variações de cor; ignora KITs e ML Full):
+  // - 0 un -> 0 ML / 0 SHP
+  // - 1 un -> 1 ML / 1 SHP (ao vender 1, o robô a cada 10 min zera o outro!)
+  // - >= 2 un -> Math.ceil(n / 2) ML / Math.floor(n / 2) SHP
+  // - 1 canal só -> 100% do físico naquele canal
+  const computeSplit5050 = (physicalStock, hasMl, hasShopee) => {
+    const phys = Math.max(0, Math.floor(Number(physicalStock || 0)));
+    if (hasMl && hasShopee) {
+      if (phys === 0) return { mlTarget: 0, shopeeTarget: 0 };
+      if (phys === 1) return { mlTarget: 1, shopeeTarget: 1 };
+      return { mlTarget: Math.ceil(phys / 2), shopeeTarget: Math.floor(phys / 2) };
+    }
+    if (hasMl) return { mlTarget: phys, shopeeTarget: null };
+    if (hasShopee) return { mlTarget: null, shopeeTarget: phys };
+    return { mlTarget: null, shopeeTarget: null };
+  };
   const [shopeeToken, setShopeeToken] = useState(null);
   const [shopeeListings, setShopeeListings] = useState([]);
   const [shopeeSyncing, setShopeeSyncing] = useState(false);
@@ -136,6 +154,7 @@ export default function Estoque() {
     rowKey: null,
     location: 'galpao',
     inputValue: '',
+    syncMarketplaces: true,
   });
 
   useEffect(() => {
@@ -1223,6 +1242,110 @@ export default function Estoque() {
     setLocationModal({ isOpen: false, mode: 'single', targetKey: null });
   };
 
+  // Aplica a divisão 50/50 (ou 100% se 1 canal) para um item simples/variação no ML (não-Full) e Shopee
+  const handleSplitItemStock5050 = async (item, overridePhysical = null, { silent = false } = {}) => {
+    if (!item || item.isKit) return { updatedMl: 0, updatedShopee: 0 };
+    const phys = overridePhysical !== null
+      ? Math.max(0, Math.floor(Number(overridePhysical || 0)))
+      : Math.max(0, Math.floor(Number(item.galpao || 0) + Number(item.casa || 0)));
+
+    const mlNonFull = (item.mlLinkedItems || []).filter(
+      (r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment'
+    );
+    const shLinked = item.shopeeLinkedItems || [];
+    const hasMl = mlNonFull.length > 0;
+    const hasSh = shLinked.length > 0;
+    if (!hasMl && !hasSh) return { updatedMl: 0, updatedShopee: 0 };
+
+    const { mlTarget, shopeeTarget } = computeSplit5050(phys, hasMl, hasSh);
+    let updatedMl = 0;
+    let updatedShopee = 0;
+
+    if (mlTarget !== null) {
+      for (const mlRef of mlNonFull) {
+        if (Number(mlRef.stock_ml) === mlTarget) continue;
+        try {
+          await handleUpdateMlStock(mlRef.listing, mlTarget, mlRef.variationId);
+          updatedMl += 1;
+        } catch (err) {
+          if (!silent) console.warn('[Split5050 ML]', err);
+        }
+      }
+    }
+
+    if (shopeeTarget !== null) {
+      for (const shRef of shLinked) {
+        if (Number(shRef.stock_shopee) === shopeeTarget) continue;
+        try {
+          await handleUpdateShopeeStock({
+            itemId: shRef.ml_item_id,
+            modelId: shRef.variationId || 0,
+            availableQuantity: shopeeTarget
+          });
+          updatedShopee += 1;
+        } catch (err) {
+          if (!silent) console.warn('[Split5050 Shopee]', err);
+        }
+      }
+    }
+
+    return { updatedMl, updatedShopee };
+  };
+
+  // Divide 50/50 em lote todos os produtos simples e variações visíveis que estão desalinhados
+  const handleSplitAllMarketplaces5050 = async () => {
+    const candidates = filteredRows.filter((item) => {
+      if (item.isKit) return false;
+      const phys = Number(item.galpao || 0) + Number(item.casa || 0);
+      const mlNonFull = (item.mlLinkedItems || []).filter(
+        (r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment'
+      );
+      const shLinked = item.shopeeLinkedItems || [];
+      if (mlNonFull.length === 0 && shLinked.length === 0) return false;
+      const { mlTarget, shopeeTarget } = computeSplit5050(phys, mlNonFull.length > 0, shLinked.length > 0);
+      const mlNeeds = mlTarget !== null && mlNonFull.some((r) => Number(r.stock_ml) !== mlTarget);
+      const shNeeds = shopeeTarget !== null && shLinked.some((r) => Number(r.stock_shopee) !== shopeeTarget);
+      return mlNeeds || shNeeds;
+    });
+
+    if (candidates.length === 0) {
+      alert('✅ Todos os produtos simples e variações filtrados já estão com o estoque 50/50 sincronizado no ML e na Shopee!');
+      return;
+    }
+
+    const previewLines = candidates.slice(0, 6).map((item) => {
+      const phys = Number(item.galpao || 0) + Number(item.casa || 0);
+      const mlNonFull = (item.mlLinkedItems || []).filter((r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment');
+      const shLinked = item.shopeeLinkedItems || [];
+      const { mlTarget, shopeeTarget } = computeSplit5050(phys, mlNonFull.length > 0, shLinked.length > 0);
+      const parts = [];
+      if (mlTarget !== null) parts.push(`ML: ${mlTarget}`);
+      if (shopeeTarget !== null) parts.push(`SHP: ${shopeeTarget}`);
+      return `• ${item.displayId} (${phys} un) → ${parts.join(' / ')}`;
+    });
+
+    const ok = window.confirm(
+      `⚖️ Dividir estoque 50/50 nos Marketplaces (ML + Shopee) para ${candidates.length} item(ns) simples/variações?\n\nRegra: 50/50 entre ML e Shopee (1 un = 1 em cada; KITs e ML Full são ignorados).\n\nExemplos:\n${previewLines.join('\n')}${candidates.length > 6 ? `\n... e mais ${candidates.length - 6} item(ns).` : ''}`
+    );
+    if (!ok) return;
+
+    setSplitSyncing(true);
+    let totalMl = 0;
+    let totalShp = 0;
+    try {
+      for (const item of candidates) {
+        const res = await handleSplitItemStock5050(item, null, { silent: true });
+        totalMl += res.updatedMl;
+        totalShp += res.updatedShopee;
+      }
+      alert(`✅ Divisão 50/50 concluída!\n\n• Mercado Livre: ${totalMl} anúncio(s) atualizados\n• Shopee: ${totalShp} anúncio(s)/variações atualizados`);
+    } catch (e) {
+      alert('Erro na divisão 50/50 em lote: ' + (e?.message || String(e)));
+    } finally {
+      setSplitSyncing(false);
+    }
+  };
+
   const openDirectStockModal = (rowKey, location) => {
     setDirectStockModal({
       isOpen: true,
@@ -1230,6 +1353,7 @@ export default function Estoque() {
       rowKey,
       location,
       inputValue: '',
+      syncMarketplaces: true,
     });
   };
 
@@ -1240,6 +1364,7 @@ export default function Estoque() {
       rowKey: null,
       location: 'galpao',
       inputValue: '',
+      syncMarketplaces: true,
     });
   };
 
@@ -1258,14 +1383,21 @@ export default function Estoque() {
   };
 
   const handleDirectStockConfirm = async () => {
-    const { rowKey, location, inputValue } = directStockModal;
+    const { rowKey, location, inputValue, syncMarketplaces } = directStockModal;
     const item = allRows.find(r => r.rowKey === rowKey);
     closeDirectStockModal();
     if (!item || !inputValue) return;
 
+    const currentLocVal = location === 'galpao' ? Number(item.galpao || 0) : Number(item.casa || 0);
+    const otherLocVal = location === 'galpao' ? Number(item.casa || 0) : Number(item.galpao || 0);
+    const nextPhysicalTotal = calculateNewStock(currentLocVal, inputValue) + otherLocVal;
+
     setSaving(true);
     try {
       await updateRowInSupabase(item, location, inputValue);
+      if (syncMarketplaces && !item.isKit) {
+        await handleSplitItemStock5050(item, nextPhysicalTotal, { silent: true });
+      }
       await fetchEstoque();
     } catch (e) {
       console.error('Erro ao salvar ajuste direto de estoque:', e);
@@ -1703,6 +1835,29 @@ export default function Estoque() {
 
               <button
                 type="button"
+                onClick={handleSplitAllMarketplaces5050}
+                disabled={splitSyncing || mlUpdatingKey !== null}
+                style={{
+                  background: '#F5F3FF',
+                  color: '#6D28D9',
+                  border: '1px solid #C4B5FD',
+                  borderRadius: '10px',
+                  padding: '0.55rem 0.95rem',
+                  fontWeight: 700,
+                  fontSize: '0.84rem',
+                  cursor: splitSyncing ? 'wait' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+                title="Dividir estoque físico 50/50 entre Mercado Livre e Shopee para todos os itens simples e variações filtrados (1 un = 1 em cada; auto-rebalanceia a cada 10 min)"
+              >
+                <RefreshCw size={14} className={splitSyncing ? 'spin' : ''} />
+                {splitSyncing ? 'Dividindo 50/50...' : '⚖️ Dividir 50/50 (ML + SHP)'}
+              </button>
+
+              <button
+                type="button"
                 onClick={handleSyncAllStockToSite}
                 disabled={siteSyncing}
                 style={{
@@ -1937,107 +2092,154 @@ export default function Estoque() {
                                 <span style={{ color: 'var(--text-secondary)', opacity: 0.45, fontSize: '0.8rem' }}>—</span>
                               )}
 
-                              {item.mlLinkedItems.length > 0 && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center' }}>
-                                  {item.mlLinkedItems.map((mlRef) => {
-                                    const isFull = mlRef.logistic_type === 'fulfillment';
-                                    const diffFromPhysical = mlRef.stock_ml !== totalItem;
-                                    return (
-                                      <div
-                                        key={`${mlRef.ml_item_id}_${mlRef.variationId || 'root'}`}
-                                        style={{
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          gap: '4px',
-                                          background: '#FEF9C3',
-                                          border: '1px solid #FDE047',
-                                          color: '#854D0E',
-                                          borderRadius: '6px',
-                                          padding: '2px 6px',
-                                          fontSize: '0.71rem',
-                                          fontWeight: 700
-                                        }}
-                                        title={`${mlRef.ml_item_id}${mlRef.variationName ? ` (${mlRef.variationName})` : ''} — Estoque no Mercado Livre: ${mlRef.stock_ml} un`}
-                                      >
-                                        <span>📦 ML: {mlRef.stock_ml} un</span>
-                                        {isFull && <span style={{ color: '#15803D' }}>(Full)</span>}
-                                        {!isFull && diffFromPhysical && (
-                                          <button
-                                            type="button"
-                                            onClick={() => handleUpdateMlStock(mlRef.listing, totalItem, mlRef.variationId)}
-                                            disabled={mlUpdatingKey !== null}
-                                            style={{
-                                              background: '#EAB308',
-                                              color: '#0F172A',
-                                              border: 'none',
-                                              borderRadius: '4px',
-                                              padding: '1px 5px',
-                                              fontSize: '0.67rem',
-                                              fontWeight: 800,
-                                              cursor: 'pointer'
-                                            }}
-                                            title={`Enviar saldo físico (${totalItem} un) para o anúncio ${mlRef.ml_item_id} no Mercado Livre`}
-                                          >
-                                            Igualar ({totalItem})
-                                          </button>
-                                        )}
+                              {(() => {
+                                const mlNonFull = (item.mlLinkedItems || []).filter(
+                                  (r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment'
+                                );
+                                const shLinked = item.shopeeLinkedItems || [];
+                                const isDualSimple = !item.isKit && mlNonFull.length > 0 && shLinked.length > 0;
+                                const { mlTarget: splitMlTarget, shopeeTarget: splitShTarget } = computeSplit5050(
+                                  totalItem,
+                                  mlNonFull.length > 0,
+                                  shLinked.length > 0
+                                );
+                                const needsSplitBoth = isDualSimple && (
+                                  mlNonFull.some((r) => Number(r.stock_ml) !== splitMlTarget) ||
+                                  shLinked.some((r) => Number(r.stock_shopee) !== splitShTarget)
+                                );
+                                return (
+                                  <>
+                                    {item.mlLinkedItems.length > 0 && (
+                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center' }}>
+                                        {item.mlLinkedItems.map((mlRef) => {
+                                          const isFull = mlRef.logistic_type === 'fulfillment';
+                                          const targetQtyMl = isDualSimple ? splitMlTarget : totalItem;
+                                          const diffFromTarget = Number(mlRef.stock_ml) !== targetQtyMl;
+                                          return (
+                                            <div
+                                              key={`${mlRef.ml_item_id}_${mlRef.variationId || 'root'}`}
+                                              style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '4px',
+                                                background: '#FEF9C3',
+                                                border: '1px solid #FDE047',
+                                                color: '#854D0E',
+                                                borderRadius: '6px',
+                                                padding: '2px 6px',
+                                                fontSize: '0.71rem',
+                                                fontWeight: 700
+                                              }}
+                                              title={`${mlRef.ml_item_id}${mlRef.variationName ? ` (${mlRef.variationName})` : ''} — Estoque no Mercado Livre: ${mlRef.stock_ml} un`}
+                                            >
+                                              <span>📦 ML: {mlRef.stock_ml} un</span>
+                                              {isFull && <span style={{ color: '#15803D' }}>(Full)</span>}
+                                              {!isFull && diffFromTarget && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleUpdateMlStock(mlRef.listing, targetQtyMl, mlRef.variationId)}
+                                                  disabled={mlUpdatingKey !== null}
+                                                  style={{
+                                                    background: '#EAB308',
+                                                    color: '#0F172A',
+                                                    border: 'none',
+                                                    borderRadius: '4px',
+                                                    padding: '1px 5px',
+                                                    fontSize: '0.67rem',
+                                                    fontWeight: 800,
+                                                    cursor: 'pointer'
+                                                  }}
+                                                  title={isDualSimple
+                                                    ? `Enviar metade 50/50 (${targetQtyMl} un de ${totalItem}) para ${mlRef.ml_item_id} no ML`
+                                                    : `Enviar saldo físico (${targetQtyMl} un) para o anúncio ${mlRef.ml_item_id} no Mercado Livre`}
+                                                >
+                                                  {isDualSimple ? `50% (${targetQtyMl})` : `Igualar (${targetQtyMl})`}
+                                                </button>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
                                       </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                                    )}
 
-                              {item.shopeeLinkedItems && item.shopeeLinkedItems.length > 0 && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center' }}>
-                                  {item.shopeeLinkedItems.map((shRef) => {
-                                    const diffFromPhysical = shRef.stock_shopee !== totalItem;
-                                    return (
-                                      <div
-                                        key={`sh_${shRef.ml_item_id}_${shRef.variationId || '0'}`}
-                                        style={{
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          gap: '4px',
-                                          background: '#FFF7ED',
-                                          border: '1px solid #FDBA74',
-                                          color: '#9A3412',
-                                          borderRadius: '6px',
-                                          padding: '2px 6px',
-                                          fontSize: '0.71rem',
-                                          fontWeight: 700
-                                        }}
-                                        title={`Shopee ${shRef.ml_item_id}${shRef.variationName ? ` (${shRef.variationName})` : ''} — Estoque na Shopee: ${shRef.stock_shopee} un`}
-                                      >
-                                        <span>🛍️ SHP: {shRef.stock_shopee} un</span>
-                                        {diffFromPhysical && (
-                                          <button
-                                            type="button"
-                                            onClick={() => handleUpdateShopeeStock({
-                                              itemId: shRef.ml_item_id,
-                                              modelId: shRef.variationId || 0,
-                                              availableQuantity: totalItem
-                                            })}
-                                            disabled={mlUpdatingKey !== null}
-                                            style={{
-                                              background: '#EE4D2D',
-                                              color: '#FFFFFF',
-                                              border: 'none',
-                                              borderRadius: '4px',
-                                              padding: '1px 5px',
-                                              fontSize: '0.67rem',
-                                              fontWeight: 800,
-                                              cursor: 'pointer'
-                                            }}
-                                            title={`Enviar saldo físico (${totalItem} un) para o anúncio ${shRef.ml_item_id} na Shopee`}
-                                          >
-                                            Igualar ({totalItem})
-                                          </button>
-                                        )}
+                                    {shLinked.length > 0 && (
+                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', justifyContent: 'center' }}>
+                                        {shLinked.map((shRef) => {
+                                          const targetQtySh = isDualSimple ? splitShTarget : totalItem;
+                                          const diffFromTarget = Number(shRef.stock_shopee) !== targetQtySh;
+                                          return (
+                                            <div
+                                              key={`sh_${shRef.ml_item_id}_${shRef.variationId || '0'}`}
+                                              style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '4px',
+                                                background: '#FFF7ED',
+                                                border: '1px solid #FDBA74',
+                                                color: '#9A3412',
+                                                borderRadius: '6px',
+                                                padding: '2px 6px',
+                                                fontSize: '0.71rem',
+                                                fontWeight: 700
+                                              }}
+                                              title={`Shopee ${shRef.ml_item_id}${shRef.variationName ? ` (${shRef.variationName})` : ''} — Estoque na Shopee: ${shRef.stock_shopee} un`}
+                                            >
+                                              <span>🛍️ SHP: {shRef.stock_shopee} un</span>
+                                              {diffFromTarget && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleUpdateShopeeStock({
+                                                    itemId: shRef.ml_item_id,
+                                                    modelId: shRef.variationId || 0,
+                                                    availableQuantity: targetQtySh
+                                                  })}
+                                                  disabled={mlUpdatingKey !== null}
+                                                  style={{
+                                                    background: '#EE4D2D',
+                                                    color: '#FFFFFF',
+                                                    border: 'none',
+                                                    borderRadius: '4px',
+                                                    padding: '1px 5px',
+                                                    fontSize: '0.67rem',
+                                                    fontWeight: 800,
+                                                    cursor: 'pointer'
+                                                  }}
+                                                  title={isDualSimple
+                                                    ? `Enviar metade 50/50 (${targetQtySh} un de ${totalItem}) para ${shRef.ml_item_id} na Shopee`
+                                                    : `Enviar saldo físico (${targetQtySh} un) para o anúncio ${shRef.ml_item_id} na Shopee`}
+                                                >
+                                                  {isDualSimple ? `50% (${targetQtySh})` : `Igualar (${targetQtySh})`}
+                                                </button>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
                                       </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                                    )}
+
+                                    {needsSplitBoth && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSplitItemStock5050(item)}
+                                        disabled={mlUpdatingKey !== null}
+                                        style={{
+                                          background: '#7C3AED',
+                                          color: '#FFFFFF',
+                                          border: 'none',
+                                          borderRadius: '6px',
+                                          padding: '2px 8px',
+                                          fontSize: '0.69rem',
+                                          fontWeight: 800,
+                                          cursor: 'pointer'
+                                        }}
+                                        title={`Dividir ${totalItem} un automaticamente: ${splitMlTarget} no ML e ${splitShTarget} na Shopee`}
+                                      >
+                                        ⚖️ Dividir 50/50 ({splitMlTarget} ML / {splitShTarget} SHP)
+                                      </button>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
@@ -3054,6 +3256,28 @@ export default function Estoque() {
                       </span>
                     </div>
                   </div>
+
+                  {!directItem.isKit && (() => {
+                    const mlNF = (directItem.mlLinkedItems || []).filter((r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment');
+                    const shL = directItem.shopeeLinkedItems || [];
+                    if (mlNF.length === 0 && shL.length === 0) return null;
+                    const { mlTarget, shopeeTarget } = computeSplit5050(previewLocStock, mlNF.length > 0, shL.length > 0);
+                    const splitDesc = [
+                      mlTarget !== null ? `ML: ${mlTarget} un` : null,
+                      shopeeTarget !== null ? `Shopee: ${shopeeTarget} un` : null
+                    ].filter(Boolean).join(' • ');
+                    return (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 12px', borderRadius: '8px', background: '#F5F3FF', border: '1px solid #C4B5FD', color: '#5B21B6', fontSize: '0.84rem', fontWeight: 700, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={directStockModal.syncMarketplaces !== false}
+                          onChange={(e) => setDirectStockModal(prev => ({ ...prev, syncMarketplaces: e.target.checked }))}
+                          style={{ width: '17px', height: '17px', accentColor: '#7C3AED' }}
+                        />
+                        <span>⚖️ Já atualizar e dividir 50/50 nos Marketplaces ({splitDesc})</span>
+                      </label>
+                    );
+                  })()}
 
                   <div className="cm-warning" style={{ background: '#FEF3C7', color: '#92400E', borderColor: '#FDE68A' }}>
                     ⚠️ Confirma a atualização do estoque de <strong>{directItem.displayId}</strong> para <strong>{previewLocStock} unidades</strong>?
