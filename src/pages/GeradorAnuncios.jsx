@@ -248,7 +248,9 @@ export default function GeradorAnuncios() {
           data: d,
         };
       });
-      setFtsList(fts);
+      setFtsList(
+        fts.sort((a, b) => (a.id || '').localeCompare(b.id || '', undefined, { numeric: true }))
+      );
       setListingsList(listRes.data || []);
       setLojaCategorias(Array.isArray(cats) ? cats : []);
 
@@ -362,7 +364,7 @@ export default function GeradorAnuncios() {
       medidaSemCaixa: String(d.medidaSemCaixa || ''),
       medidaComCaixa: String(siteOv.medidaComCaixa || d.medidaComCaixa || ''),
       pesoComCaixa: String(siteOv.pesoComCaixa || d.pesoComCaixa || ''),
-      estoqueInicial: String(Math.max(1, Number(ftObj.estoque || 5))),
+      estoqueInicial: String(Math.max(0, Number(ftObj.estoque || 0))),
       coresText: varsNames,
     });
 
@@ -507,7 +509,7 @@ export default function GeradorAnuncios() {
             estoque: totalStock,
             data: updatedData,
           },
-          { onConflict: 'id' }
+          { onConflict: 'id,empresa_id' }
         );
       if (error) throw error;
 
