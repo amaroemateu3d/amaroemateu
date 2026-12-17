@@ -1,0 +1,2209 @@
+import { useState, useEffect, useMemo } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import {
+  Sparkles, Package, Image as ImageIcon, FileText, DollarSign, Rocket,
+  Search, Plus, Check, ChevronLeft, ChevronRight, ZoomIn, X, Download,
+  Copy, Trash2, UploadCloud, ExternalLink, AlertCircle, CheckCircle2,
+  PauseCircle, PlayCircle, RefreshCw, Megaphone
+} from 'lucide-react';
+import { supabase } from '../supabaseClient';
+import { useAuth } from '../contexts/AuthContext';
+import { getResultados, parseNumber } from '../utils/financeCalculators';
+import { fetchLojaCategorias } from '../services/lojaAdmin';
+import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre';
+import {
+  generateDimensionsInfographic,
+  normalizeToSquareMarketplaceBlob,
+} from '../services/listingImageGenerator';
+
+const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
+
+const fmtBRL = (v) =>
+  Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+const AI_PHOTO_SLOTS = [
+  {
+    key: 'white_bg',
+    label: 'Foto 1 — Capa Fundo Branco Puro (#FFFFFF)',
+    badge: 'Obrigatória ML',
+    desc: 'Remove o fundo do celular, limpa luz e sombras e deixa a peça impecável no padrão oficial do Mercado Livre.',
+    defaultEnabled: true,
+    hasCustomScene: false,
+  },
+  {
+    key: 'lifestyle',
+    label: 'Foto 2 — Ambientada / Lifestyle',
+    badge: 'Alta Conversão',
+    desc: 'Coloca a peça em um cenário real bonito (mesa, estante, escritório) para gerar desejo de compra.',
+    defaultEnabled: true,
+    hasCustomScene: true,
+  },
+  {
+    key: 'detail',
+    label: 'Foto 3 — Close / Detalhe Acabamento 3D',
+    badge: 'Qualidade',
+    desc: 'Aproxima a peça destacando a textura fina, relevo e qualidade da impressão 3D.',
+    defaultEnabled: false,
+    hasCustomScene: true,
+  },
+  {
+    key: 'gift',
+    label: 'Foto 4 — Uso Real / Sugestão de Presente',
+    badge: 'Opcional',
+    desc: 'Ambiente acolhedor valorizando o produto como opção criativa de presente.',
+    defaultEnabled: false,
+    hasCustomScene: true,
+  },
+];
+
+// Resolve preço saudável (30% margem) e piso (15%) para um canal específico usando a calculadora oficial getResultados()
+function solveChannelPrices(rawFt, channelDefault = {}) {
+  const base = {
+    ...rawFt,
+    custoEmbalagem: channelDefault.custoEmbalagem ?? 2,
+    custoExtra: channelDefault.custoExtra ?? 0,
+    custoEnvio: channelDefault.custoEnvio ?? 0,
+    custoEnvioPerc: channelDefault.custoEnvioPerc ?? 0,
+    taxaFixaVenda: channelDefault.taxaFixaVenda ?? 0,
+    impostosNF: channelDefault.impostosNF ?? 0,
+    taxaMLPerc: channelDefault.taxaMLPerc ?? 0,
+  };
+  const probe = getResultados({ ...base, precoVendaManual: '100' });
+  const custoBase = Number(probe.custoFisicoUnit || 0) + Number(probe.custosExtras || 0) + parseNumber(base.taxaFixaVenda);
+  const taxasPerc = (parseNumber(base.impostosNF) + parseNumber(base.taxaMLPerc) + parseNumber(base.custoEnvioPerc)) / 100;
+
+  const calcForMargin = (marginPct) => {
+    const denom = 1 - taxasPerc - marginPct / 100;
+    if (denom <= 0.05) return Math.max(10, custoBase * 2);
+    return Number((custoBase / denom).toFixed(2));
+  };
+
+  const piso15 = calcForMargin(15);
+  const saudavel30 = calcForMargin(30);
+  const cadastroDe = Number((saudavel30 / 0.7).toFixed(2)); // Preço cheio p/ entrar com 30% OFF
+  return {
+    custoUnitario: Number(probe.custoFisicoUnit || 0),
+    piso15,
+    saudavel30,
+    cadastroDe,
+    baseCalc: base,
+  };
+}
+
+export default function GeradorAnuncios() {
+  const { profile } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const empresaId = profile?.empresa_id || DEFAULT_EMPRESA_ID;
+
+  const [loading, setLoading] = useState(true);
+  const [step, setStep] = useState(1); // 1..5
+  const [lightbox, setLightbox] = useState(null);
+
+  // Dados carregados do Supabase
+  const [ftsList, setFtsList] = useState([]);
+  const [listingsList, setListingsList] = useState([]);
+  const [overridesMap, setOverridesMap] = useState({ site: {}, ml: {}, shopee: {} });
+  const [channelDefaults, setChannelDefaults] = useState({});
+  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [lojaCategorias, setLojaCategorias] = useState([]);
+
+  // Passo 1: Seleção de FT ou Criação do Zero
+  const [ftFilter, setFtFilter] = useState('unannounced'); // 'unannounced' | 'no_site' | 'all'
+  const [ftSearch, setFtSearch] = useState('');
+  const [creatingNewFt, setCreatingNewFt] = useState(false);
+  const [selectedFtId, setSelectedFtId] = useState('');
+  const [savingFt, setSavingFt] = useState(false);
+  const [ftForm, setFtForm] = useState({
+    indiceFt: '',
+    nomePeca: '',
+    quantidade: '1',
+    pesoGramas: '50',
+    tempoImpressao: '02:00',
+    precoKgMaterial: '95',
+    material: 'PLA Premium',
+    medidaSemCaixa: '',
+    medidaComCaixa: '',
+    pesoComCaixa: '',
+    estoqueInicial: '5',
+    coresText: '',
+  });
+
+  // Passo 2: Fotos (Uploads do Celular + IA Nano Banana + Infográfico Grátis)
+  const [sourcePhotos, setSourcePhotos] = useState([]); // [{ id, url, isLocal, label }]
+  const [selectedSourceIdx, setSelectedSourceIdx] = useState(0);
+  const [enabledAiSlots, setEnabledAiSlots] = useState({
+    white_bg: true,
+    lifestyle: true,
+    detail: false,
+    gift: false,
+  });
+  const [includeInfographic, setIncludeInfographic] = useState(true);
+  const [aiSlotPrompts, setAiSlotPrompts] = useState({
+    white_bg: '',
+    lifestyle: '',
+    detail: '',
+    gift: '',
+  });
+  const [sceneSuggestions, setSceneSuggestions] = useState({}); // { [slotKey]: { ideas, cursor, loading } }
+  const [generatingPhotos, setGeneratingPhotos] = useState(false);
+  const [generatingPhotoStatus, setGeneratingPhotoStatus] = useState('');
+  const [finalPhotos, setFinalPhotos] = useState([]); // [{ id, label, dataUrl, blob, mode, isAi, prompt, publicUrl }]
+  const [refiningPhotoId, setRefiningPhotoId] = useState(null);
+  const [refineInputs, setRefineInputs] = useState({});
+
+  // Passo 3: Títulos SEO, Descrição & Ficha Técnica
+  const [generatingCopy, setGeneratingCopy] = useState(false);
+  const [extraCopyNotes, setExtraCopyNotes] = useState('');
+  const [mlTitleOptions, setMlTitleOptions] = useState([]);
+  const [shopeeTitleOptions, setShopeeTitleOptions] = useState([]);
+  const [copyForm, setCopyForm] = useState({
+    mlTitle: '',
+    shopeeTitle: '',
+    siteTitle: '',
+    description: '',
+    brand: 'A&M 3D',
+    model: '',
+    material: 'PLA',
+    color: '',
+    warranty: '30 dias contra defeitos de fabricação',
+    siteCategoryIds: [],
+  });
+
+  // Passo 4: Precificação nos 3 Canais
+  const [pricingForm, setPricingForm] = useState({
+    sitePrice: '',
+    mlPrice: '',
+    mlBasePrice: '',
+    shopeePrice: '',
+    shopeeBasePrice: '',
+    stockQty: '5',
+  });
+
+  // Passo 5: Publicação (Site + ML Pausado/Ativo + Kit Shopee)
+  const [publishingSite, setPublishingSite] = useState(false);
+  const [sitePublishedUrl, setSitePublishedUrl] = useState('');
+  const [mlCategoryQuery, setMlCategoryQuery] = useState('');
+  const [predictingMlCat, setPredictingMlCat] = useState(false);
+  const [mlCategories, setMlCategories] = useState([]);
+  const [selectedMlCatId, setSelectedMlCatId] = useState('');
+  const [mlCatPath, setMlCatPath] = useState('');
+  const [mlRequiredAttrs, setMlRequiredAttrs] = useState([]);
+  const [mlExtraAttrValues, setMlExtraAttrValues] = useState({});
+  const [mlListingType, setMlListingType] = useState('gold_special'); // Clássico
+  const [mlUseBasePrice, setMlUseBasePrice] = useState(false);
+  const [mlPublishPaused, setMlPublishPaused] = useState(true); // PADRÃO: entrar PAUSADO p/ revisão!
+  const [publishingMl, setPublishingMl] = useState(false);
+  const [mlPublishedInfo, setMlPublishedInfo] = useState(null);
+  const [savingShopeePrice, setSavingShopeePrice] = useState(false);
+  const [copiedFlag, setCopiedFlag] = useState('');
+
+  const inputStyle = {
+    width: '100%',
+    padding: '0.62rem 0.85rem',
+    borderRadius: '10px',
+    border: '1px solid var(--border-color)',
+    background: 'var(--bg-primary)',
+    color: 'var(--text-primary)',
+    fontSize: '0.9rem',
+    boxSizing: 'border-box',
+  };
+
+  const copyText = (txt, key) => {
+    if (!txt) return;
+    navigator.clipboard.writeText(String(txt)).then(() => {
+      setCopiedFlag(key);
+      setTimeout(() => setCopiedFlag(''), 1800);
+    });
+  };
+
+  const loadInitialData = async () => {
+    setLoading(true);
+    try {
+      const [ftsRes, listRes, ovRes, defRes, cats] = await Promise.all([
+        supabase
+          .from('fichas_tecnicas')
+          .select('id, name, estoque, data')
+          .eq('empresa_id', empresaId)
+          .order('id', { ascending: true }),
+        supabase
+          .from('marketplace_listings')
+          .select('platform, ml_item_id, ft_id, status, thumbnail_url, variations')
+          .eq('empresa_id', empresaId),
+        supabase.from('ecommerce_overrides').select('channel_id, ft_id, settings'),
+        supabase.from('ecommerce_channel_defaults').select('channel_id, settings'),
+        fetchLojaCategorias().catch(() => []),
+      ]);
+
+      const fts = (ftsRes.data || []).map((row) => {
+        const d = row.data || {};
+        const vars = Array.isArray(d.variacoesEstoque) ? d.variacoesEstoque : [];
+        const est = vars.length > 0
+          ? vars.reduce((s, v) => s + parseNumber(v.estoqueGalpao) + parseNumber(v.estoqueCasa), 0)
+          : (parseNumber(d.estoqueGalpao) + parseNumber(d.estoqueCasa) || parseNumber(row.estoque));
+        return {
+          id: row.id,
+          name: d.nomePeca || row.name || row.id,
+          estoque: est,
+          data: d,
+        };
+      });
+      setFtsList(fts);
+      setListingsList(listRes.data || []);
+      setLojaCategorias(Array.isArray(cats) ? cats : []);
+
+      const ovMap = { site: {}, ml: {}, shopee: {} };
+      (ovRes.data || []).forEach((o) => {
+        if (!ovMap[o.channel_id]) ovMap[o.channel_id] = {};
+        ovMap[o.channel_id][o.ft_id] = o.settings || {};
+      });
+      setOverridesMap(ovMap);
+
+      const defs = {};
+      (defRes.data || []).forEach((d) => {
+        defs[d.channel_id] = d.settings || {};
+      });
+      setChannelDefaults(defs);
+      setGeminiApiKey(String(defs.marketing_config?.geminiApiKey || '').trim());
+
+      // Se veio ?ft=FT-XXX pela URL (atalho do Cadastro de FTs), já seleciona automaticamente!
+      const urlFt = searchParams.get('ft');
+      if (urlFt) {
+        const found = fts.find((f) => f.id === urlFt);
+        if (found) {
+          hydrateFromFt(found, ovMap, listRes.data || [], defs);
+        }
+      }
+    } catch (err) {
+      console.error('[GeradorAnuncios] Erro ao carregar:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadInitialData();
+  }, [empresaId]);
+
+  // Mapeia em quais canais cada FT já está anunciada
+  const channelPresenceByFt = useMemo(() => {
+    const map = {};
+    const ensure = (id) => {
+      if (!map[id]) map[id] = { site: false, ml: false, shopee: false };
+      return map[id];
+    };
+    Object.entries(overridesMap.site || {}).forEach(([ftId, st]) => {
+      if (st?.cadastrado) ensure(ftId).site = true;
+    });
+    listingsList.forEach((l) => {
+      if (l.status !== 'active' && l.status !== 'NORMAL') return;
+      const base = String(l.ft_id || '').split('__var__')[0].trim();
+      if (base) ensure(base)[l.platform === 'shopee' ? 'shopee' : 'ml'] = true;
+      if (Array.isArray(l.variations)) {
+        l.variations.forEach((v) => {
+          const vf = String(v?.ft_id || '').split('__var__')[0].trim();
+          if (vf) ensure(vf)[l.platform === 'shopee' ? 'shopee' : 'ml'] = true;
+        });
+      }
+    });
+    return map;
+  }, [overridesMap, listingsList]);
+
+  const ftCounts = useMemo(() => {
+    let unannounced = 0;
+    let noSite = 0;
+    ftsList.forEach((f) => {
+      const p = channelPresenceByFt[f.id] || {};
+      if (!p.ml && !p.shopee) unannounced++;
+      if (!p.site) noSite++;
+    });
+    return { total: ftsList.length, unannounced, noSite };
+  }, [ftsList, channelPresenceByFt]);
+
+  const filteredFts = useMemo(() => {
+    const q = ftSearch.trim().toLowerCase();
+    return ftsList.filter((f) => {
+      const p = channelPresenceByFt[f.id] || {};
+      if (ftFilter === 'unannounced' && (p.ml || p.shopee)) return false;
+      if (ftFilter === 'no_site' && p.site) return false;
+      if (q) {
+        return f.id.toLowerCase().includes(q) || f.name.toLowerCase().includes(q);
+      }
+      return true;
+    });
+  }, [ftsList, channelPresenceByFt, ftFilter, ftSearch]);
+
+  const selectedFtObj = useMemo(
+    () => ftsList.find((f) => f.id === selectedFtId) || null,
+    [ftsList, selectedFtId]
+  );
+
+  const hydrateFromFt = (ftObj, ovMapArg = overridesMap, listingsArg = listingsList, defsArg = channelDefaults) => {
+    if (!ftObj) return;
+    setCreatingNewFt(false);
+    setSelectedFtId(ftObj.id);
+    const d = ftObj.data || {};
+    const siteOv = ovMapArg.site?.[ftObj.id] || {};
+    const mlOv = ovMapArg.ml?.[ftObj.id] || {};
+    const shopeeOv = ovMapArg.shopee?.[ftObj.id] || {};
+
+    const varsNames = Array.isArray(d.variacoesEstoque) && d.variacoesEstoque.length > 0
+      ? d.variacoesEstoque.map((v) => v.nome).filter(Boolean).join(', ')
+      : '';
+
+    setFtForm({
+      indiceFt: ftObj.id,
+      nomePeca: d.nomePeca || ftObj.name || '',
+      quantidade: String(d.quantidade || '1'),
+      pesoGramas: String(d.pesoGramas || '50'),
+      tempoImpressao: String(d.tempoImpressao || '02:00'),
+      precoKgMaterial: String(d.precoKgMaterial || '95'),
+      material: String(d.material || 'PLA Premium'),
+      medidaSemCaixa: String(d.medidaSemCaixa || ''),
+      medidaComCaixa: String(siteOv.medidaComCaixa || d.medidaComCaixa || ''),
+      pesoComCaixa: String(siteOv.pesoComCaixa || d.pesoComCaixa || ''),
+      estoqueInicial: String(Math.max(1, Number(ftObj.estoque || 5))),
+      coresText: varsNames,
+    });
+
+    // Coleta fotos já existentes no Site ou ML como fotos base iniciais
+    const existingPhotos = [];
+    const seenUrls = new Set();
+    const pushPhoto = (url, label) => {
+      const clean = String(url || '').trim();
+      if (!clean || seenUrls.has(clean)) return;
+      seenUrls.add(clean);
+      existingPhotos.push({ id: `src_${existingPhotos.length}`, url: clean, isLocal: false, label });
+    };
+    (Array.isArray(siteOv.fotosLoja) ? siteOv.fotosLoja : []).forEach((u, i) => pushPhoto(u, `Foto Site ${i + 1}`));
+    listingsArg
+      .filter((l) => String(l.ft_id || '').split('__var__')[0] === ftObj.id && l.thumbnail_url)
+      .forEach((l, i) => pushPhoto(l.thumbnail_url.replace('-I.', '-O.'), `Foto ${l.platform.toUpperCase()} ${i + 1}`));
+
+    setSourcePhotos(existingPhotos);
+    setSelectedSourceIdx(0);
+    setFinalPhotos([]);
+    setSceneSuggestions({});
+    setSitePublishedUrl('');
+    setMlPublishedInfo(null);
+
+    // Preenche textos iniciais
+    const baseName = d.nomePeca || ftObj.name || '';
+    setCopyForm({
+      mlTitle: baseName.slice(0, 60),
+      shopeeTitle: baseName.slice(0, 120),
+      siteTitle: siteOv.tituloLoja || baseName,
+      description: siteOv.descricaoLoja || '',
+      brand: 'A&M 3D',
+      model: baseName.slice(0, 45),
+      material: 'PLA',
+      color: varsNames ? varsNames.split(',')[0].trim() : '',
+      warranty: '30 dias contra defeitos de fabricação',
+      siteCategoryIds: Array.isArray(siteOv.categoriasLoja) ? siteOv.categoriasLoja : [],
+    });
+    setMlCategoryQuery(baseName);
+
+    // Calcula preços saudáveis nos 3 canais usando a calculadora oficial!
+    const pSite = solveChannelPrices(d, defsArg.site || { custoEmbalagem: 2, taxaMLPerc: 4.99 });
+    const pMl = solveChannelPrices(d, defsArg.ml || { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 });
+    const pShopee = solveChannelPrices(d, defsArg.shopee || { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 });
+
+    setPricingForm({
+      sitePrice: String(parseNumber(siteOv.precoVendaManual) > 0 ? parseNumber(siteOv.precoVendaManual).toFixed(2) : pSite.saudavel30.toFixed(2)),
+      mlPrice: String(parseNumber(mlOv.precoVendaManual) > 0 ? parseNumber(mlOv.precoVendaManual).toFixed(2) : pMl.saudavel30.toFixed(2)),
+      mlBasePrice: String(pMl.cadastroDe.toFixed(2)),
+      shopeePrice: String(parseNumber(shopeeOv.precoVendaManual) > 0 ? parseNumber(shopeeOv.precoVendaManual).toFixed(2) : pShopee.saudavel30.toFixed(2)),
+      shopeeBasePrice: String(pShopee.cadastroDe.toFixed(2)),
+      stockQty: String(Math.max(1, Number(ftObj.estoque || 5))),
+    });
+  };
+
+  const handleStartNewFtFromZero = () => {
+    // Descobre o próximo código FT-XXX sequencial
+    let maxNum = 0;
+    ftsList.forEach((f) => {
+      const m = String(f.id || '').match(/^FT-(\d+)$/i);
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    });
+    const nextCode = `FT-${maxNum + 1}`;
+    setCreatingNewFt(true);
+    setSelectedFtId('');
+    setFtForm({
+      indiceFt: nextCode,
+      nomePeca: '',
+      quantidade: '1',
+      pesoGramas: '60',
+      tempoImpressao: '02:30',
+      precoKgMaterial: '95',
+      material: 'PLA Premium',
+      medidaSemCaixa: '',
+      medidaComCaixa: '',
+      pesoComCaixa: '',
+      estoqueInicial: '5',
+      coresText: '',
+    });
+    setSourcePhotos([]);
+    setFinalPhotos([]);
+    setSitePublishedUrl('');
+    setMlPublishedInfo(null);
+  };
+
+  const handleSaveFtAndContinue = async () => {
+    if (!ftForm.nomePeca.trim()) {
+      return alert('Informe o nome da peça antes de continuar.');
+    }
+    setSavingFt(true);
+    try {
+      const ftId = ftForm.indiceFt.trim() || selectedFtId;
+      const existingRaw = selectedFtObj?.data || {};
+      const coresArr = ftForm.coresText
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
+
+      // Mantém variacoesEstoque existentes ou cria novas se o usuário listou cores
+      let nextVars = Array.isArray(existingRaw.variacoesEstoque) ? existingRaw.variacoesEstoque : [];
+      if (coresArr.length > 0 && nextVars.length === 0) {
+        const initQty = Math.max(1, parseInt(ftForm.estoqueInicial, 10) || 1);
+        nextVars = coresArr.map((cor, i) => ({
+          id: `v_${Date.now()}_${i}`,
+          nome: cor,
+          sku: `${ftId.replace('-', ' ')} ${cor}`,
+          estoqueGalpao: initQty,
+          estoqueCasa: 0,
+        }));
+      }
+
+      const totalStock = nextVars.length > 0
+        ? nextVars.reduce((s, v) => s + parseNumber(v.estoqueGalpao) + parseNumber(v.estoqueCasa), 0)
+        : Math.max(0, parseInt(ftForm.estoqueInicial, 10) || 0);
+
+      const updatedData = {
+        ...existingRaw,
+        indiceFt: ftId,
+        nomePeca: ftForm.nomePeca.trim(),
+        quantidade: String(ftForm.quantidade || '1'),
+        pesoGramas: String(ftForm.pesoGramas || '50'),
+        tempoImpressao: String(ftForm.tempoImpressao || '02:00'),
+        precoKgMaterial: String(ftForm.precoKgMaterial || '95'),
+        custoKwh: existingRaw.custoKwh || '0.95',
+        custoDepreciacao: existingRaw.custoDepreciacao || '0.50',
+        material: ftForm.material || 'PLA Premium',
+        medidaSemCaixa: ftForm.medidaSemCaixa.trim(),
+        medidaComCaixa: ftForm.medidaComCaixa.trim(),
+        pesoComCaixa: ftForm.pesoComCaixa.trim(),
+        estoqueGalpao: totalStock,
+        estoqueCasa: 0,
+        variacoesEstoque: nextVars,
+      };
+
+      const { error } = await supabase
+        .from('fichas_tecnicas')
+        .upsert(
+          {
+            id: ftId,
+            empresa_id: empresaId,
+            name: updatedData.nomePeca,
+            estoque: totalStock,
+            data: updatedData,
+          },
+          { onConflict: 'id' }
+        );
+      if (error) throw error;
+
+      const updatedObj = { id: ftId, name: updatedData.nomePeca, estoque: totalStock, data: updatedData };
+      setFtsList((prev) => {
+        const exists = prev.some((f) => f.id === ftId);
+        return exists ? prev.map((f) => (f.id === ftId ? updatedObj : f)) : [...prev, updatedObj];
+      });
+      setSelectedFtId(ftId);
+      setCreatingNewFt(false);
+      setSearchParams({ ft: ftId });
+
+      // Recalcula preços sugeridos com os dados atualizados
+      const pSite = solveChannelPrices(updatedData, channelDefaults.site || { custoEmbalagem: 2, taxaMLPerc: 4.99 });
+      const pMl = solveChannelPrices(updatedData, channelDefaults.ml || { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 });
+      const pShopee = solveChannelPrices(updatedData, channelDefaults.shopee || { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 });
+
+      setPricingForm((prev) => ({
+        sitePrice: prev.sitePrice || pSite.saudavel30.toFixed(2),
+        mlPrice: prev.mlPrice || pMl.saudavel30.toFixed(2),
+        mlBasePrice: pMl.cadastroDe.toFixed(2),
+        shopeePrice: prev.shopeePrice || pShopee.saudavel30.toFixed(2),
+        shopeeBasePrice: pShopee.cadastroDe.toFixed(2),
+        stockQty: String(Math.max(1, totalStock || 5)),
+      }));
+      setCopyForm((prev) => ({
+        ...prev,
+        mlTitle: prev.mlTitle || updatedData.nomePeca.slice(0, 60),
+        shopeeTitle: prev.shopeeTitle || updatedData.nomePeca.slice(0, 120),
+        siteTitle: prev.siteTitle || updatedData.nomePeca,
+        model: prev.model || updatedData.nomePeca.slice(0, 45),
+      }));
+      setMlCategoryQuery(updatedData.nomePeca);
+      setStep(2);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      alert('Erro ao salvar Ficha Técnica: ' + (err?.message || String(err)));
+    } finally {
+      setSavingFt(false);
+    }
+  };
+
+  // Upload de fotos do celular/PC no Passo 2
+  const handleAddLocalPhotos = async (fileList) => {
+    const files = Array.from(fileList || []).slice(0, 6);
+    if (files.length === 0) return;
+    const readAsDataUrl = (file) =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+
+    const added = [];
+    for (const f of files) {
+      try {
+        const dataUrl = await readAsDataUrl(f);
+        added.push({
+          id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          url: dataUrl,
+          isLocal: true,
+          label: f.name,
+        });
+      } catch {
+        // ignore
+      }
+    }
+    if (added.length > 0) {
+      setSourcePhotos((prev) => [...added, ...prev].slice(0, 10));
+      setSelectedSourceIdx(0);
+    }
+  };
+
+  // Trocar sugestão de cena por IA (5 ideias rotativas!)
+  const handleCyclePhotoScene = async (slotKey, forceNew = false) => {
+    const existing = sceneSuggestions[slotKey];
+    if (!forceNew && existing?.ideas?.length > 0) {
+      const nextIdx = (existing.cursor + 1) % existing.ideas.length;
+      setSceneSuggestions((p) => ({ ...p, [slotKey]: { ...existing, cursor: nextIdx } }));
+      setAiSlotPrompts((p) => ({ ...p, [slotKey]: existing.ideas[nextIdx] }));
+      return;
+    }
+
+    const activeRef = sourcePhotos[selectedSourceIdx] || sourcePhotos[0];
+    setSceneSuggestions((p) => ({ ...p, [slotKey]: { ...(p[slotKey] || {}), loading: true } }));
+    try {
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'suggest_photo_scenes',
+          product: {
+            nome: ftForm.nomePeca,
+            medidas: ftForm.medidaSemCaixa,
+            descricao: copyForm.description,
+          },
+          imageUrl: activeRef && !activeRef.isLocal ? activeRef.url : '',
+          imageDataUrl: activeRef && activeRef.isLocal ? activeRef.url : '',
+          photoMode: slotKey,
+          existingIdeas: existing?.ideas || [],
+          geminiApiKey,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !data.suggestions?.length) {
+        throw new Error(data.error || 'Falha ao gerar sugestões de cena.');
+      }
+      setSceneSuggestions((p) => ({
+        ...p,
+        [slotKey]: { ideas: data.suggestions, cursor: 0, loading: false },
+      }));
+      setAiSlotPrompts((p) => ({ ...p, [slotKey]: data.suggestions[0] }));
+    } catch (err) {
+      setSceneSuggestions((p) => ({ ...p, [slotKey]: { ...(p[slotKey] || {}), loading: false } }));
+      alert('Erro ao sugerir cena: ' + err.message);
+    }
+  };
+
+  // Gerar todas as Fotos IA selecionadas + Infográfico Grátis de Medidas
+  const handleGenerateMarketplacePhotos = async () => {
+    const refPhoto = sourcePhotos[selectedSourceIdx] || sourcePhotos[0];
+    if (!refPhoto) {
+      return alert('Envie pelo menos 1 foto real da peça (mesmo tirada no celular) antes de gerar as imagens!');
+    }
+    const activeSlots = AI_PHOTO_SLOTS.filter((s) => enabledAiSlots[s.key]);
+    if (activeSlots.length === 0 && !includeInfographic) {
+      return alert('Marque pelo menos 1 foto IA ou o Infográfico de Medidas para gerar.');
+    }
+    if (activeSlots.length > 0 && !geminiApiKey) {
+      return alert('Cole sua Chave Gemini API na aba Marketing & Insta IA → Tráfego & Conexão para gerar fotos com IA (ou desmarque as fotos IA para usar só o Infográfico + suas fotos reais).');
+    }
+
+    setGeneratingPhotos(true);
+    const created = [];
+    try {
+      for (let i = 0; i < activeSlots.length; i++) {
+        const slot = activeSlots[i];
+        setGeneratingPhotoStatus(`Gerando ${slot.label} (${i + 1}/${activeSlots.length})...`);
+        const resp = await fetch('/api/listing-generator', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'generate_marketplace_photo',
+            product: {
+              nome: ftForm.nomePeca,
+              medidas: ftForm.medidaSemCaixa,
+              material: ftForm.material,
+            },
+            imageUrl: !refPhoto.isLocal ? refPhoto.url : '',
+            imageDataUrl: refPhoto.isLocal ? refPhoto.url : '',
+            photoMode: slot.key,
+            customPrompt: aiSlotPrompts[slot.key] || '',
+            geminiApiKey,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok || !data.dataUrl) {
+          throw new Error(data.error || `Falha ao gerar ${slot.label}`);
+        }
+        const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
+        created.push({
+          id: `gen_${slot.key}_${Date.now()}`,
+          label: slot.label,
+          mode: slot.key,
+          isAi: true,
+          prompt: aiSlotPrompts[slot.key] || '',
+          dataUrl: URL.createObjectURL(squareBlob),
+          blob: squareBlob,
+          publicUrl: null,
+        });
+      }
+
+      if (includeInfographic) {
+        setGeneratingPhotoStatus('Montando Infográfico de Medidas Reais (Grátis)...');
+        // Usa a Capa Fundo Branco recém-criada se existir, senão a foto base selecionada!
+        const bestForInfo = created.find((c) => c.mode === 'white_bg')?.dataUrl || refPhoto.url;
+        const info = await generateDimensionsInfographic({
+          photoUrl: bestForInfo,
+          productName: ftForm.nomePeca,
+          medidasSemCaixa: ftForm.medidaSemCaixa,
+          pesoGramas: ftForm.pesoGramas,
+          material: ftForm.material,
+          cor: ftForm.coresText,
+        });
+        created.push({
+          id: `info_${Date.now()}`,
+          label: 'Infográfico — Medidas & Especificações (Grátis)',
+          mode: 'infographic',
+          isAi: false,
+          prompt: '',
+          dataUrl: info.dataUrl,
+          blob: info.blob,
+          publicUrl: null,
+        });
+      }
+
+      setFinalPhotos((prev) => [...created, ...prev.filter((p) => p.mode === 'original')]);
+    } catch (err) {
+      alert('Erro ao gerar fotos: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingPhotos(false);
+      setGeneratingPhotoStatus('');
+    }
+  };
+
+  // Refazer só 1 foto IA inline
+  const handleRefineSinglePhoto = async (photo) => {
+    const refPhoto = sourcePhotos[selectedSourceIdx] || sourcePhotos[0];
+    if (!refPhoto || !geminiApiKey) return;
+    setRefiningPhotoId(photo.id);
+    try {
+      const nextPrompt = refineInputs[photo.id] ?? photo.prompt ?? '';
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_marketplace_photo',
+          product: { nome: ftForm.nomePeca, medidas: ftForm.medidaSemCaixa, material: ftForm.material },
+          imageUrl: !refPhoto.isLocal ? refPhoto.url : '',
+          imageDataUrl: refPhoto.isLocal ? refPhoto.url : '',
+          photoMode: photo.mode,
+          customPrompt: nextPrompt,
+          geminiApiKey,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !data.dataUrl) throw new Error(data.error || 'Erro ao refazer foto.');
+      const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
+      setFinalPhotos((prev) =>
+        prev.map((p) =>
+          p.id === photo.id
+            ? { ...p, dataUrl: URL.createObjectURL(squareBlob), blob: squareBlob, prompt: nextPrompt, publicUrl: null }
+            : p
+        )
+      );
+    } catch (err) {
+      alert('Erro ao refazer foto: ' + err.message);
+    } finally {
+      setRefiningPhotoId(null);
+    }
+  };
+
+  const handleUseOriginalPhotosDirectly = async () => {
+    if (sourcePhotos.length === 0) return alert('Envie pelo menos 1 foto primeiro.');
+    const added = [];
+    for (let i = 0; i < sourcePhotos.length; i++) {
+      const sp = sourcePhotos[i];
+      try {
+        const blob = await normalizeToSquareMarketplaceBlob(sp.url, 1200, 0.92);
+        added.push({
+          id: `orig_${Date.now()}_${i}`,
+          label: `Foto Real ${i + 1}`,
+          mode: 'original',
+          isAi: false,
+          prompt: '',
+          dataUrl: URL.createObjectURL(blob),
+          blob,
+          publicUrl: !sp.isLocal ? sp.url : null,
+        });
+      } catch {
+        // ignore
+      }
+    }
+    setFinalPhotos((prev) => [...prev, ...added]);
+  };
+
+  const moveFinalPhoto = (idx, dir) => {
+    setFinalPhotos((prev) => {
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  };
+
+  const downloadBlob = (blob, filename) => {
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = u;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(u), 4000);
+  };
+
+  const handleDownloadAllPhotos = () => {
+    const list = finalPhotos.length > 0 ? finalPhotos : [];
+    if (list.length === 0) return alert('Gere ou adicione fotos primeiro no Passo 2.');
+    list.forEach((ph, idx) => {
+      setTimeout(() => {
+        if (ph.blob) {
+          downloadBlob(ph.blob, `AM3D_${selectedFtId || 'anuncio'}_foto${idx + 1}.jpg`);
+        } else if (ph.dataUrl) {
+          window.open(ph.dataUrl, '_blank');
+        }
+      }, idx * 250);
+    });
+  };
+
+  // Passo 3: Gerar Títulos SEO, Descrição e Atributos com IA
+  const handleGenerateListingCopy = async () => {
+    setGeneratingCopy(true);
+    try {
+      const refPhoto = sourcePhotos[selectedSourceIdx] || sourcePhotos[0];
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_listing_copy',
+          product: {
+            nome: ftForm.nomePeca,
+            medidas: ftForm.medidaSemCaixa,
+            peso: ftForm.pesoGramas,
+            material: ftForm.material,
+            cores: ftForm.coresText.split(',').map((c) => c.trim()).filter(Boolean),
+          },
+          imageUrl: refPhoto && !refPhoto.isLocal ? refPhoto.url : '',
+          imageDataUrl: refPhoto && refPhoto.isLocal ? refPhoto.url : '',
+          extraNotes: extraCopyNotes,
+          geminiApiKey,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Falha ao gerar textos SEO.');
+      setMlTitleOptions(data.ml_titles || []);
+      setShopeeTitleOptions(data.shopee_titles || []);
+      setCopyForm((prev) => ({
+        ...prev,
+        mlTitle: data.ml_titles?.[0] || prev.mlTitle,
+        shopeeTitle: data.shopee_titles?.[0] || prev.shopeeTitle,
+        siteTitle: data.site_title || prev.siteTitle,
+        description: data.description || prev.description,
+        brand: data.attributes?.brand || prev.brand,
+        model: data.attributes?.model || prev.model,
+        material: data.attributes?.material || prev.material,
+        color: data.attributes?.color || prev.color,
+        warranty: data.attributes?.warranty || prev.warranty,
+      }));
+      if (data.ml_titles?.[0]) setMlCategoryQuery(data.ml_titles[0]);
+    } catch (err) {
+      alert('Erro ao gerar textos com IA: ' + err.message);
+    } finally {
+      setGeneratingCopy(false);
+    }
+  };
+
+  // Garante upload de todas as fotos finais para o Supabase Storage (URLs públicas 1200x1200 JPEG)
+  const ensurePublicPhotoUrls = async () => {
+    const listToUpload = finalPhotos.length > 0
+      ? finalPhotos
+      : sourcePhotos.map((sp, i) => ({
+          id: sp.id,
+          label: sp.label || `Foto ${i + 1}`,
+          dataUrl: sp.url,
+          blob: null,
+          publicUrl: !sp.isLocal ? sp.url : null,
+        }));
+
+    if (listToUpload.length === 0) {
+      throw new Error('Adicione ou gere pelo menos 1 foto no Passo 2 antes de publicar.');
+    }
+
+    const ftSlug = String(selectedFtId || ftForm.indiceFt || 'novo').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const updated = [];
+    const urls = [];
+
+    for (let i = 0; i < listToUpload.length; i++) {
+      const ph = listToUpload[i];
+      if (ph.publicUrl && /^https?:\/\//i.test(ph.publicUrl)) {
+        updated.push(ph);
+        urls.push(ph.publicUrl);
+        continue;
+      }
+      const uploadBlob = ph.blob || (await normalizeToSquareMarketplaceBlob(ph.dataUrl, 1200, 0.92));
+      const path = `${empresaId}/${ftSlug}/anuncio_${Date.now()}_${i + 1}.jpg`;
+      const { error: upErr } = await supabase.storage
+        .from('produtos')
+        .upload(path, uploadBlob, { contentType: 'image/jpeg', upsert: true });
+      if (upErr) throw upErr;
+      const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+      const pubUrl = pubData?.publicUrl;
+      if (pubUrl) {
+        updated.push({ ...ph, publicUrl: pubUrl });
+        urls.push(pubUrl);
+      }
+    }
+
+    if (finalPhotos.length > 0) setFinalPhotos(updated);
+    return urls;
+  };
+
+  // Passo 5A: Publicar 100% Automático no Site Oficial (aem3d.com.br)
+  const handlePublishToSite = async () => {
+    if (!selectedFtId) return alert('Salve a FT no Passo 1 primeiro.');
+    setPublishingSite(true);
+    try {
+      const publicUrls = await ensurePublicPhotoUrls();
+      const prevSite = overridesMap.site?.[selectedFtId] || {};
+      const nextSettings = {
+        ...prevSite,
+        cadastrado: true,
+        tituloLoja: copyForm.siteTitle.trim() || ftForm.nomePeca,
+        descricaoLoja: copyForm.description.trim(),
+        fotosLoja: publicUrls,
+        categoriasLoja: copyForm.siteCategoryIds,
+        precoVendaManual: String(parseNumber(pricingForm.sitePrice).toFixed(2)),
+        medidaComCaixa: ftForm.medidaComCaixa.trim(),
+        pesoComCaixa: ftForm.pesoComCaixa.trim(),
+      };
+
+      const { error } = await supabase
+        .from('ecommerce_overrides')
+        .upsert(
+          { channel_id: 'site', ft_id: selectedFtId, settings: nextSettings },
+          { onConflict: 'channel_id,ft_id' }
+        );
+      if (error) throw error;
+
+      setOverridesMap((prev) => ({
+        ...prev,
+        site: { ...(prev.site || {}), [selectedFtId]: nextSettings },
+      }));
+      const url = `https://aem3d.com.br/?produto=${encodeURIComponent(selectedFtId)}`;
+      setSitePublishedUrl(url);
+      alert(`🚀 Produto ${selectedFtId} publicado no Site Oficial (aem3d.com.br) com ${publicUrls.length} foto(s)!`);
+    } catch (err) {
+      alert('Erro ao publicar no Site: ' + (err?.message || String(err)));
+    } finally {
+      setPublishingSite(false);
+    }
+  };
+
+  // Passo 5B: Preditor de Categoria ML
+  const handlePredictMlCategory = async (overrideQ = null) => {
+    const q = String(overrideQ ?? mlCategoryQuery ?? copyForm.mlTitle ?? ftForm.nomePeca).trim();
+    if (!q) return;
+    setPredictingMlCat(true);
+    try {
+      let token = '';
+      try {
+        const tokObj = await getValidMlToken(empresaId);
+        token = tokObj?.access_token || '';
+      } catch {
+        // preditor funciona mesmo sem token em fallback
+      }
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'predict_ml_category', query: q, accessToken: token }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Erro ao buscar categoria no ML.');
+      setMlCategories(data.categories || []);
+      if (data.categories?.[0]?.category_id) {
+        setSelectedMlCatId(data.categories[0].category_id);
+      }
+      setMlCatPath(data.topCategoryPath || '');
+      setMlRequiredAttrs(data.requiredAttributes || []);
+    } catch (err) {
+      alert('Erro ao consultar categoria ML: ' + err.message);
+    } finally {
+      setPredictingMlCat(false);
+    }
+  };
+
+  // Passo 5B: Publicar Direto no Mercado Livre (com confirmação Pausado vs Ativo!)
+  const handlePublishToMl = async () => {
+    if (!selectedFtId) return alert('Salve a FT no Passo 1 primeiro.');
+    if (!selectedMlCatId) return alert('Busque e selecione uma Categoria do Mercado Livre primeiro.');
+    if (!copyForm.mlTitle.trim()) return alert('Preencha o título do Mercado Livre no Passo 3.');
+
+    const chosenPrice = mlUseBasePrice ? parseNumber(pricingForm.mlBasePrice) : parseNumber(pricingForm.mlPrice);
+    if (chosenPrice <= 0) return alert('Informe um preço válido no Passo 4.');
+
+    const modeMsg = mlPublishPaused
+      ? '⏸️ PAUSADO (para você revisar no Mercado Livre antes de ativar)'
+      : '🟢 JÁ ATIVO AO VIVO (disponível para venda imediatamente!)';
+
+    const ok = window.confirm(
+      `Confirmar criação de anúncio no Mercado Livre?\n\n• Produto: ${selectedFtId} — ${copyForm.mlTitle.trim()}\n• Categoria: ${selectedMlCatId}\n• Preço: ${fmtBRL(chosenPrice)}\n• Estoque: ${pricingForm.stockQty} un\n• Status inicial: ${modeMsg}`
+    );
+    if (!ok) return;
+
+    setPublishingMl(true);
+    try {
+      const tokObj = await getValidMlToken(empresaId);
+      if (!tokObj?.access_token) {
+        throw new Error('Mercado Livre não conectado. Conecte sua conta em Vendas Multi-Canal.');
+      }
+      const publicUrls = await ensurePublicPhotoUrls();
+      const skuStr = selectedFtId.replace('-', ' ');
+      const extraAttrsArr = Object.entries(mlExtraAttrValues)
+        .filter(([, v]) => String(v || '').trim())
+        .map(([id, value_name]) => ({ id, value_name: String(value_name).trim() }));
+
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'publish_ml_item',
+          accessToken: tokObj.access_token,
+          title: copyForm.mlTitle.trim(),
+          categoryId: selectedMlCatId,
+          price: chosenPrice,
+          availableQuantity: Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
+          listingTypeId: mlListingType,
+          description: copyForm.description.trim(),
+          pictureUrls: publicUrls,
+          sku: skuStr,
+          attributes: {
+            brand: copyForm.brand,
+            model: copyForm.model,
+            material: copyForm.material,
+            color: copyForm.color,
+          },
+          extraAttributes: extraAttrsArr,
+          publishPaused: mlPublishPaused,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || 'Falha ao publicar no Mercado Livre.');
+      }
+
+      // Salva vínculo automático em marketplace_listings + preço em ecommerce_overrides (ml)
+      await upsertMlListingsToDb(
+        [
+          {
+            ml_item_id: data.itemId,
+            title: copyForm.mlTitle.trim(),
+            sku: skuStr,
+            thumbnail_url: data.thumbnail || publicUrls[0],
+            permalink: data.permalink,
+            status: data.status,
+            price: data.price,
+            price_promo: 0,
+            stock_ml: Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
+            ft_id: selectedFtId,
+            variations: [],
+          },
+        ],
+        empresaId
+      );
+
+      const prevMlOv = overridesMap.ml?.[selectedFtId] || {};
+      await supabase.from('ecommerce_overrides').upsert(
+        {
+          channel_id: 'ml',
+          ft_id: selectedFtId,
+          settings: {
+            ...prevMlOv,
+            cadastrado: true,
+            precoVendaManual: String(parseNumber(pricingForm.mlPrice).toFixed(2)),
+          },
+        },
+        { onConflict: 'channel_id,ft_id' }
+      );
+
+      setMlPublishedInfo(data);
+      alert(
+        `✅ Anúncio ${data.itemId} criado no Mercado Livre (${data.status === 'paused' ? 'PAUSADO para revisão' : 'ATIVO'}) e vinculado automaticamente à ${selectedFtId}!`
+      );
+    } catch (err) {
+      alert('Erro ao publicar no Mercado Livre: ' + (err?.message || String(err)));
+    } finally {
+      setPublishingMl(false);
+    }
+  };
+
+  // Salva preço alvo da Shopee no sistema (ecommerce_overrides) para o kit Shopee
+  const handleSaveShopeeOverride = async () => {
+    if (!selectedFtId) return;
+    setSavingShopeePrice(true);
+    try {
+      const prevSh = overridesMap.shopee?.[selectedFtId] || {};
+      const nextSh = {
+        ...prevSh,
+        precoVendaManual: String(parseNumber(pricingForm.shopeePrice).toFixed(2)),
+      };
+      const { error } = await supabase
+        .from('ecommerce_overrides')
+        .upsert({ channel_id: 'shopee', ft_id: selectedFtId, settings: nextSh }, { onConflict: 'channel_id,ft_id' });
+      if (error) throw error;
+      setOverridesMap((p) => ({ ...p, shopee: { ...(p.shopee || {}), [selectedFtId]: nextSh } }));
+      alert('✅ Preço alvo da Shopee salvo no sistema! (A publicação direta via API Shopee entra na Fase 2.)');
+    } catch (err) {
+      alert('Erro ao salvar preço Shopee: ' + err.message);
+    } finally {
+      setSavingShopeePrice(false);
+    }
+  };
+
+  // Cálculos ao vivo para o Passo 4
+  const liveChannelCalc = useMemo(() => {
+    const rawFt = {
+      ...(selectedFtObj?.data || {}),
+      pesoGramas: ftForm.pesoGramas,
+      tempoImpressao: ftForm.tempoImpressao,
+      quantidade: ftForm.quantidade,
+      precoKgMaterial: ftForm.precoKgMaterial,
+      custoKwh: selectedFtObj?.data?.custoKwh || '0.95',
+      custoDepreciacao: selectedFtObj?.data?.custoDepreciacao || '0.50',
+    };
+    const buildSummary = (chId, fallbackDef, currentPriceStr) => {
+      const solved = solveChannelPrices(rawFt, channelDefaults[chId] || fallbackDef);
+      const chosen = parseNumber(currentPriceStr) || solved.saudavel30;
+      const res = getResultados({ ...solved.baseCalc, precoVendaManual: String(chosen) });
+      return {
+        ...solved,
+        chosen,
+        margemAtual: Number(res.margemContribuicaoPerc || 0),
+        lucroAtual: Number(res.lucroLiquido || 0),
+      };
+    };
+    return {
+      site: buildSummary('site', { custoEmbalagem: 2, taxaMLPerc: 4.99 }, pricingForm.sitePrice),
+      ml: buildSummary('ml', { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 }, pricingForm.mlPrice),
+      shopee: buildSummary('shopee', { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 }, pricingForm.shopeePrice),
+    };
+  }, [selectedFtObj, ftForm, channelDefaults, pricingForm]);
+
+  const goToStep = (n) => {
+    if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
+    setStep(n);
+    if (n === 5 && mlCategories.length === 0 && (copyForm.mlTitle || ftForm.nomePeca)) {
+      handlePredictMlCategory(copyForm.mlTitle || ftForm.nomePeca);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const stepsMeta = [
+    { num: 1, icon: <Package size={16} />, title: '1. Produto & FT', sub: 'Escolher FT ou criar do 0' },
+    { num: 2, icon: <ImageIcon size={16} />, title: '2. Fotos IA (1:1)', sub: 'Fundo branco + cenas + medidas' },
+    { num: 3, icon: <FileText size={16} />, title: '3. Textos SEO IA', sub: 'Títulos ML, Shopee & descrição' },
+    { num: 4, icon: <DollarSign size={16} />, title: '4. Preços & Margem', sub: 'Site, ML e Shopee lado a lado' },
+    { num: 5, icon: <Rocket size={16} />, title: '5. Revisar & Publicar', sub: 'Site 1-clique + ML Pausado/Ativo' },
+  ];
+
+  return (
+    <div style={{ padding: '1.25rem 1.5rem 2.5rem', maxWidth: '1480px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      {/* Cabeçalho */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: '1.55rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <Rocket size={26} color="#7c3aed" /> Gerador de Anúncios com IA
+          </h1>
+          <p style={{ margin: '4px 0 0', fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+            Transforme suas FTs paradas em anúncios profissionais para <strong>Site Oficial, Mercado Livre e Shopee</strong> em minutos.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <span style={{ padding: '6px 12px', borderRadius: '999px', background: 'rgba(245,158,11,0.14)', color: '#b45309', fontSize: '0.8rem', fontWeight: 800 }}>
+            📌 {ftCounts.unannounced} FTs sem Marketplace
+          </span>
+          <span style={{ padding: '6px 12px', borderRadius: '999px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed', fontSize: '0.8rem', fontWeight: 800 }}>
+            🌐 {ftCounts.noSite} FTs fora do Site
+          </span>
+        </div>
+      </div>
+
+      {/* Barra de 5 Passos Clicáveis */}
+      <div className="card" style={{ padding: '0.85rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '10px' }}>
+        {stepsMeta.map((st) => {
+          const isActive = step === st.num;
+          const isDone = step > st.num;
+          const isLocked = st.num > 1 && !selectedFtId;
+          return (
+            <button
+              key={st.num}
+              type="button"
+              disabled={isLocked}
+              onClick={() => goToStep(st.num)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                padding: '0.7rem 0.9rem',
+                borderRadius: '12px',
+                border: isActive
+                  ? '1.5px solid #7c3aed'
+                  : isDone
+                  ? '1.5px solid rgba(16,185,129,0.45)'
+                  : '1px solid var(--border-color)',
+                background: isActive
+                  ? 'linear-gradient(135deg, #7c3aed, #2563eb)'
+                  : isDone
+                  ? 'rgba(16,185,129,0.08)'
+                  : 'var(--bg-secondary)',
+                color: isActive ? '#ffffff' : 'var(--text-primary)',
+                cursor: isLocked ? 'not-allowed' : 'pointer',
+                opacity: isLocked ? 0.5 : 1,
+                textAlign: 'left',
+              }}
+            >
+              <span
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  borderRadius: '50%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                  background: isActive ? 'rgba(255,255,255,0.22)' : isDone ? '#10b981' : 'var(--bg-primary)',
+                  color: isActive || isDone ? '#fff' : '#7c3aed',
+                }}
+              >
+                {isDone ? <Check size={15} /> : st.icon}
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: '0.84rem', fontWeight: 800, lineHeight: 1.2 }}>{st.title}</div>
+                <div style={{ fontSize: '0.71rem', color: isActive ? 'rgba(255,255,255,0.88)' : 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {st.sub}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Faixa de contexto ativo nos Passos 2..5 */}
+      {step > 1 && selectedFtId && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '0.7rem 1rem', borderRadius: '12px', background: 'rgba(124,58,237,0.08)', border: '1px solid rgba(124,58,237,0.25)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            {(finalPhotos[0]?.dataUrl || sourcePhotos[0]?.url) && (
+              <img src={finalPhotos[0]?.dataUrl || sourcePhotos[0]?.url} alt="" style={{ width: '44px', height: '44px', borderRadius: '8px', objectFit: 'cover' }} />
+            )}
+            <div>
+              <div style={{ fontSize: '0.92rem', fontWeight: 800 }}>{selectedFtId} — {ftForm.nomePeca}</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                {ftForm.medidaSemCaixa ? `📐 ${ftForm.medidaSemCaixa} • ` : ''}
+                {ftForm.material} • Estoque: {pricingForm.stockQty} un • {finalPhotos.length || sourcePhotos.length} foto(s)
+              </div>
+            </div>
+          </div>
+          <button type="button" className="btn-outline btn-sm" onClick={() => setStep(1)}>
+            Trocar FT
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="card" style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
+          Carregando FTs, preços de canais e categorias da loja...
+        </div>
+      ) : (
+        <>
+          {/* ==============================================================
+              PASSO 1: ESCOLHER FT EXISTENTE OU CRIAR DO ZERO
+          ============================================================== */}
+          {step === 1 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {[
+                      { key: 'unannounced', label: `📌 Ainda não anunciadas (${ftCounts.unannounced})` },
+                      { key: 'no_site', label: `🌐 Faltam no Site (${ftCounts.noSite})` },
+                      { key: 'all', label: `📋 Todas as FTs (${ftCounts.total})` },
+                    ].map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        onClick={() => setFtFilter(f.key)}
+                        style={{
+                          padding: '8px 14px',
+                          borderRadius: '999px',
+                          fontSize: '0.82rem',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          border: ftFilter === f.key ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                          background: ftFilter === f.key ? '#7c3aed' : 'var(--bg-secondary)',
+                          color: ftFilter === f.key ? '#fff' : 'var(--text-primary)',
+                        }}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      placeholder="🔍 Buscar por FT ou nome..."
+                      value={ftSearch}
+                      onChange={(e) => setFtSearch(e.target.value)}
+                      style={{ ...inputStyle, width: '280px' }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={handleStartNewFtFromZero}
+                      style={{ background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <Plus size={16} /> Criar Nova FT do Zero
+                    </button>
+                  </div>
+                </div>
+
+                {/* Grade de FTs */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px', maxHeight: '320px', overflowY: 'auto', paddingRight: '4px' }}>
+                  {filteredFts.map((f) => {
+                    const pres = channelPresenceByFt[f.id] || {};
+                    const isSel = selectedFtId === f.id && !creatingNewFt;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => hydrateFromFt(f)}
+                        style={{
+                          padding: '12px',
+                          borderRadius: '11px',
+                          border: isSel ? '2px solid #7c3aed' : '1px solid var(--border-color)',
+                          background: isSel ? 'rgba(124,58,237,0.10)' : 'var(--bg-secondary)',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '5px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                          <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#7c3aed' }}>{f.id}</span>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: f.estoque > 0 ? '#059669' : 'var(--text-secondary)' }}>
+                            📦 {f.estoque} un
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25 }}>
+                          {f.name}
+                        </div>
+                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '2px' }}>
+                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.site ? 'rgba(16,185,129,0.15)' : 'var(--bg-primary)', color: pres.site ? '#059669' : 'var(--text-muted)', fontWeight: 700 }}>
+                            {pres.site ? '✅ Site' : '— Site'}
+                          </span>
+                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.ml ? 'rgba(234,179,8,0.2)' : 'var(--bg-primary)', color: pres.ml ? '#a16207' : 'var(--text-muted)', fontWeight: 700 }}>
+                            {pres.ml ? '✅ ML' : '— ML'}
+                          </span>
+                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.shopee ? 'rgba(234,88,12,0.15)' : 'var(--bg-primary)', color: pres.shopee ? '#c2410c' : 'var(--text-muted)', fontWeight: 700 }}>
+                            {pres.shopee ? '✅ Shopee' : '— Shopee'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Formulário Técnico da FT Selecionada ou Nova FT */}
+              {(selectedFtId || creatingNewFt) && (
+                <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(124,58,237,0.32)', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
+                    {creatingNewFt ? `✨ Nova Ficha Técnica (${ftForm.indiceFt})` : `📦 Dados Técnicos de ${ftForm.indiceFt}`}
+                  </h3>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+                    <div style={{ gridColumn: 'span 2' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Nome da Peça *</label>
+                      <input type="text" value={ftForm.nomePeca} onChange={(e) => setFtForm((p) => ({ ...p, nomePeca: e.target.value }))} placeholder="Ex.: Organizador de Mesa Geométrico 3D" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Material</label>
+                      <input type="text" value={ftForm.material} onChange={(e) => setFtForm((p) => ({ ...p, material: e.target.value }))} placeholder="PLA Premium" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>📐 Medidas da Peça (sem caixa)</label>
+                      <input type="text" value={ftForm.medidaSemCaixa} onChange={(e) => setFtForm((p) => ({ ...p, medidaSemCaixa: e.target.value }))} placeholder="Ex.: 12 x 8 x 10 cm" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>📦 Medidas Embalado (C×L×A cm)</label>
+                      <input type="text" value={ftForm.medidaComCaixa} onChange={(e) => setFtForm((p) => ({ ...p, medidaComCaixa: e.target.value }))} placeholder="Ex.: 16 x 12 x 12 cm" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>⚖️ Peso Embalado (g)</label>
+                      <input type="text" value={ftForm.pesoComCaixa} onChange={(e) => setFtForm((p) => ({ ...p, pesoComCaixa: e.target.value }))} placeholder="Ex.: 180" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Peso Filamento (g)</label>
+                      <input type="text" value={ftForm.pesoGramas} onChange={(e) => setFtForm((p) => ({ ...p, pesoGramas: e.target.value }))} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Tempo Impressão (HH:MM)</label>
+                      <input type="text" value={ftForm.tempoImpressao} onChange={(e) => setFtForm((p) => ({ ...p, tempoImpressao: e.target.value }))} placeholder="02:30" style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Estoque Inicial (un)</label>
+                      <input type="number" min="0" value={ftForm.estoqueInicial} onChange={(e) => setFtForm((p) => ({ ...p, estoqueInicial: e.target.value }))} style={inputStyle} />
+                    </div>
+                    <div style={{ gridColumn: 'span 2' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>🎨 Cores / Variações (opcional — separe por vírgula)</label>
+                      <input type="text" value={ftForm.coresText} onChange={(e) => setFtForm((p) => ({ ...p, coresText: e.target.value }))} placeholder="Ex.: Preto, Branco, Rosa (deixe vazio se cor única)" style={inputStyle} />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={savingFt}
+                      onClick={handleSaveFtAndContinue}
+                      style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontSize: '0.96rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                    >
+                      {savingFt ? 'Salvando FT...' : <>Salvar Dados &amp; Ir p/ Fotos IA <ChevronRight size={18} /></>}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ==============================================================
+              PASSO 2: ESTÚDIO DE FOTOS DE MARKETPLACE (IA PAGA + INFOGRÁFICO)
+          ============================================================== */}
+          {step === 2 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              {/* Upload / Escolha da Foto Real do Celular */}
+              <div className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.08rem' }}>1. Suba Foto(s) Real da Peça (mesmo do celular!)</h3>
+                    <p style={{ margin: '3px 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                      A IA usa sua foto real como referência para criar fotos de estúdio <strong>1200×1200</strong> preservando 100% do produto.
+                    </p>
+                  </div>
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '10px 18px',
+                      borderRadius: '10px',
+                      background: 'linear-gradient(135deg, #2563eb, #7c3aed)',
+                      color: '#fff',
+                      fontWeight: 800,
+                      fontSize: '0.88rem',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <UploadCloud size={18} /> Enviar Fotos do Celular / PC
+                    <input type="file" accept="image/*" multiple onChange={(e) => { handleAddLocalPhotos(e.target.files); e.target.value = ''; }} style={{ display: 'none' }} />
+                  </label>
+                </div>
+
+                {sourcePhotos.length === 0 ? (
+                  <div style={{ padding: '2rem', borderRadius: '12px', border: '2px dashed var(--border-color)', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+                    📷 Nenhuma foto carregada ainda — clique no botão acima para subir 1 ou mais fotos reais de <strong>{ftForm.nomePeca}</strong>!
+                  </div>
+                ) : (
+                  <div>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
+                      Clique na melhor foto real para servir de base principal à IA ({sourcePhotos.length} carregadas):
+                    </div>
+                    <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                      {sourcePhotos.map((sp, idx) => {
+                        const isSel = selectedSourceIdx === idx;
+                        return (
+                          <div key={sp.id} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSourceIdx(idx)}
+                              style={{
+                                padding: 0,
+                                width: '104px',
+                                height: '104px',
+                                borderRadius: '12px',
+                                overflow: 'hidden',
+                                border: isSel ? '3px solid #7c3aed' : '2px solid var(--border-color)',
+                                cursor: 'pointer',
+                                background: '#fff',
+                              }}
+                            >
+                              <img src={sp.url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            </button>
+                            {isSel && (
+                              <span style={{ position: 'absolute', top: '5px', left: '5px', background: '#7c3aed', color: '#fff', fontSize: '0.68rem', fontWeight: 800, padding: '2px 6px', borderRadius: '6px' }}>
+                                Base IA
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSourcePhotos((p) => p.filter((_, i) => i !== idx))}
+                              style={{ position: 'absolute', top: '5px', right: '5px', width: '22px', height: '22px', borderRadius: '50%', border: 'none', background: 'rgba(15,23,42,0.75)', color: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                              title="Remover foto"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Configurar Fotos Pagas por IA (Nano Banana) + Infográfico Grátis */}
+              <div className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.08rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Sparkles size={20} color="#ec4899" /> 2. Gerar Kit de Fotos Profissionais com IA (Nano Banana • 1200×1200)
+                  </h3>
+                  <p style={{ margin: '3px 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                    Usa o <strong>mesmo motor de IA de alta qualidade do Instagram</strong>, mas no formato quadrado oficial de Marketplace e sem textos proibidos!
+                  </p>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: '14px' }}>
+                  {AI_PHOTO_SLOTS.map((slot) => {
+                    const checked = Boolean(enabledAiSlots[slot.key]);
+                    const sug = sceneSuggestions[slot.key];
+                    const hasSug = Array.isArray(sug?.ideas) && sug.ideas.length > 0;
+                    return (
+                      <div
+                        key={slot.key}
+                        style={{
+                          padding: '1rem',
+                          borderRadius: '14px',
+                          border: checked ? '2px solid rgba(124,58,237,0.45)' : '1px solid var(--border-color)',
+                          background: checked ? 'rgba(124,58,237,0.05)' : 'var(--bg-secondary)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px',
+                        }}
+                      >
+                        <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => setEnabledAiSlots((p) => ({ ...p, [slot.key]: e.target.checked }))}
+                            style={{ width: '19px', height: '19px', accentColor: '#7c3aed', marginTop: '2px' }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: '0.9rem' }}>{slot.label}</strong>
+                              <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(124,58,237,0.14)', color: '#7c3aed', fontWeight: 800 }}>
+                                {slot.badge}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '3px' }}>{slot.desc}</div>
+                          </div>
+                        </label>
+
+                        {checked && slot.hasCustomScene && (
+                          <div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', marginBottom: '5px', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)' }}>Cena desejada (opcional):</span>
+                              <div style={{ display: 'flex', gap: '5px' }}>
+                                <button
+                                  type="button"
+                                  className="btn-outline btn-sm"
+                                  disabled={sug?.loading}
+                                  onClick={() => handleCyclePhotoScene(slot.key, false)}
+                                  style={{ padding: '3px 9px', fontSize: '0.74rem', fontWeight: 800, borderColor: '#7c3aed', color: '#7c3aed' }}
+                                >
+                                  {sug?.loading ? '⏳ Sugerindo...' : hasSug ? `🔄 Trocar sugestão (${(sug.cursor || 0) + 1}/${sug.ideas.length})` : '✨ Sugerir cena IA'}
+                                </button>
+                                {hasSug && (
+                                  <button type="button" className="btn-outline btn-sm" onClick={() => handleCyclePhotoScene(slot.key, true)} style={{ padding: '3px 7px', fontSize: '0.71rem' }}>
+                                    ✨ +5
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={aiSlotPrompts[slot.key] || ''}
+                              onChange={(e) => setAiSlotPrompts((p) => ({ ...p, [slot.key]: e.target.value }))}
+                              placeholder="Deixe vazio para a IA criar automaticamente ou clique em ✨ Sugerir cena IA..."
+                              style={{ ...inputStyle, fontSize: '0.84rem', fontFamily: 'inherit', resize: 'vertical' }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Toggle Infográfico Grátis */}
+                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 14px', borderRadius: '12px', background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.35)', cursor: 'pointer', fontSize: '0.88rem', fontWeight: 700 }}>
+                  <input type="checkbox" checked={includeInfographic} onChange={(e) => setIncludeInfographic(e.target.checked)} style={{ width: '18px', height: '18px', accentColor: '#059669' }} />
+                  <span>📐 Incluir Foto Infográfico de Medidas Reais da FT (100% Grátis • sem risco de IA errar números!)</span>
+                </label>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <button type="button" className="btn-outline" onClick={handleUseOriginalPhotosDirectly} disabled={sourcePhotos.length === 0}>
+                    📷 Usar só minhas fotos reais sem IA
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={generatingPhotos || sourcePhotos.length === 0}
+                    onClick={handleGenerateMarketplacePhotos}
+                    style={{ background: 'linear-gradient(135deg, #6366f1, #a855f7, #ec4899)', border: 'none', padding: '0.85rem 1.6rem', fontSize: '0.95rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                  >
+                    <Sparkles size={18} />
+                    {generatingPhotos ? generatingPhotoStatus || 'Gerando fotos com IA...' : '✨ Gerar Kit de Fotos Profissionais'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Galeria Grande das Fotos Prontas para o Anúncio */}
+              {finalPhotos.length > 0 && (
+                <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(16,185,129,0.35)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '1rem' }}>
+                    <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
+                      ✅ Fotos Prontas do Anúncio ({finalPhotos.length} • 1200×1200) — A #1 será a Capa!
+                    </h3>
+                    <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllPhotos}>
+                      <Download size={14} /> Baixar Todas
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))', gap: '16px' }}>
+                    {finalPhotos.map((ph, idx) => (
+                      <div key={ph.id} style={{ padding: '10px', borderRadius: '12px', background: 'var(--bg-secondary)', border: idx === 0 ? '2px solid #059669' : '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <div style={{ position: 'relative', cursor: 'zoom-in', borderRadius: '8px', overflow: 'hidden' }} onClick={() => setLightbox({ url: ph.dataUrl, label: ph.label })}>
+                          <img src={ph.dataUrl} alt={ph.label} style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', display: 'block', background: '#fff' }} />
+                          <span style={{ position: 'absolute', top: '8px', left: '8px', padding: '3px 9px', borderRadius: '999px', background: idx === 0 ? '#059669' : 'rgba(15,23,42,0.78)', color: '#fff', fontSize: '0.73rem', fontWeight: 800 }}>
+                            {idx === 0 ? '⭐ #1 CAPA' : `#${idx + 1}`}
+                          </span>
+                          <span style={{ position: 'absolute', bottom: '8px', right: '8px', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15,23,42,0.75)', color: '#fff', fontSize: '0.72rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                            <ZoomIn size={12} /> Ampliar
+                          </span>
+                        </div>
+
+                        <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>{ph.label}</div>
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', gap: '4px' }}>
+                            <button type="button" className="btn-outline btn-sm" disabled={idx === 0} onClick={() => moveFinalPhoto(idx, -1)} style={{ padding: '4px 8px' }}><ChevronLeft size={14} /></button>
+                            <button type="button" className="btn-outline btn-sm" disabled={idx === finalPhotos.length - 1} onClick={() => moveFinalPhoto(idx, 1)} style={{ padding: '4px 8px' }}><ChevronRight size={14} /></button>
+                          </div>
+                          <div style={{ display: 'flex', gap: '5px' }}>
+                            <button type="button" className="btn-outline btn-sm" onClick={() => ph.blob && downloadBlob(ph.blob, `AM3D_${selectedFtId}_foto${idx + 1}.jpg`)}><Download size={13} /></button>
+                            <button type="button" className="btn-outline btn-sm" onClick={() => setFinalPhotos((p) => p.filter((x) => x.id !== ph.id))} style={{ color: '#dc2626' }}><Trash2 size={13} /></button>
+                          </div>
+                        </div>
+
+                        {ph.isAi && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '6px', borderTop: '1px dashed var(--border-color)' }}>
+                            <input
+                              type="text"
+                              value={refineInputs[ph.id] ?? ph.prompt ?? ''}
+                              onChange={(e) => setRefineInputs((p) => ({ ...p, [ph.id]: e.target.value }))}
+                              placeholder="Ajuste p/ refazer só esta foto..."
+                              style={{ ...inputStyle, padding: '0.42rem 0.6rem', fontSize: '0.8rem' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn-outline btn-sm"
+                              disabled={refiningPhotoId !== null}
+                              onClick={() => handleRefineSinglePhoto(ph)}
+                              style={{ borderColor: '#7c3aed', color: '#7c3aed', fontWeight: 700 }}
+                            >
+                              {refiningPhotoId === ph.id ? '⏳ Refazendo...' : '🔄 Refazer só esta foto'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                <button type="button" className="btn-outline" onClick={() => goToStep(1)} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <ChevronLeft size={16} /> Voltar: Dados da FT
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => goToStep(3)}
+                  style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                >
+                  Próximo: Títulos SEO &amp; Descrição IA <ChevronRight size={18} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ==============================================================
+              PASSO 3: TÍTULOS SEO, DESCRIÇÃO & FICHA TÉCNICA COM IA
+          ============================================================== */}
+          {step === 3 && (
+            <div className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '12px' }}>
+                <div style={{ flex: 1, minWidth: '280px' }}>
+                  <h3 style={{ margin: '0 0 6px', fontSize: '1.1rem' }}>✍️ Títulos SEO, Descrição &amp; Ficha Técnica</h3>
+                  <input
+                    type="text"
+                    value={extraCopyNotes}
+                    onChange={(e) => setExtraCopyNotes(e.target.value)}
+                    placeholder="💬 Algum destaque especial para a IA citar? (ex.: ideal para presente, encaixa em qualquer mesa...)"
+                    style={inputStyle}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={generatingCopy}
+                  onClick={handleGenerateListingCopy}
+                  style={{ background: 'linear-gradient(135deg, #7c3aed, #ec4899)', border: 'none', padding: '0.78rem 1.4rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <Sparkles size={17} />
+                  {generatingCopy ? 'IA escrevendo anúncio SEO...' : '✨ Gerar Títulos & Descrição com IA'}
+                </button>
+              </div>
+
+              {/* Títulos por Canal */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '14px' }}>
+                {/* Mercado Livre (<=60) */}
+                <div style={{ padding: '1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label style={{ fontSize: '0.86rem', fontWeight: 800 }}>🟡 Título Mercado Livre (máx. 60 caracteres)</label>
+                    <span style={{ fontSize: '0.76rem', fontWeight: 800, color: copyForm.mlTitle.length > 60 ? '#dc2626' : '#059669' }}>
+                      {copyForm.mlTitle.length} / 60
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={copyForm.mlTitle}
+                    onChange={(e) => {
+                      setCopyForm((p) => ({ ...p, mlTitle: e.target.value }));
+                      setMlCategoryQuery(e.target.value);
+                    }}
+                    style={inputStyle}
+                  />
+                  {mlTitleOptions.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                      <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontWeight: 700 }}>Opções sugeridas pela IA (clique p/ usar):</span>
+                      {mlTitleOptions.map((t, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => { setCopyForm((p) => ({ ...p, mlTitle: t })); setMlCategoryQuery(t); }}
+                          style={{ padding: '6px 10px', borderRadius: '8px', border: copyForm.mlTitle === t ? '1.5px solid #7c3aed' : '1px solid var(--border-color)', background: 'var(--bg-primary)', textAlign: 'left', fontSize: '0.8rem', cursor: 'pointer', color: 'var(--text-primary)' }}
+                        >
+                          {t} <span style={{ color: 'var(--text-secondary)' }}>({t.length}ch)</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Shopee (<=120) */}
+                <div style={{ padding: '1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label style={{ fontSize: '0.86rem', fontWeight: 800 }}>🟠 Título Shopee (máx. 120 caracteres)</label>
+                    <span style={{ fontSize: '0.76rem', fontWeight: 800, color: copyForm.shopeeTitle.length > 120 ? '#dc2626' : '#059669' }}>
+                      {copyForm.shopeeTitle.length} / 120
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={copyForm.shopeeTitle}
+                    onChange={(e) => setCopyForm((p) => ({ ...p, shopeeTitle: e.target.value }))}
+                    style={inputStyle}
+                  />
+                  {shopeeTitleOptions.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                      <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontWeight: 700 }}>Sugestões Shopee (clique p/ usar):</span>
+                      {shopeeTitleOptions.map((t, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => setCopyForm((p) => ({ ...p, shopeeTitle: t }))}
+                          style={{ padding: '6px 10px', borderRadius: '8px', border: copyForm.shopeeTitle === t ? '1.5px solid #ea580c' : '1px solid var(--border-color)', background: 'var(--bg-primary)', textAlign: 'left', fontSize: '0.8rem', cursor: 'pointer', color: 'var(--text-primary)' }}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Site Oficial: Título + Categorias */}
+              <div style={{ padding: '1rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '0.86rem', fontWeight: 800, display: 'block', marginBottom: '5px' }}>🌐 Título no Site Oficial (aem3d.com.br)</label>
+                  <input type="text" value={copyForm.siteTitle} onChange={(e) => setCopyForm((p) => ({ ...p, siteTitle: e.target.value }))} style={inputStyle} />
+                </div>
+                {lojaCategorias.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>Categorias no Site:</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '7px' }}>
+                      {lojaCategorias.map((cat) => {
+                        const sel = copyForm.siteCategoryIds.includes(cat.id);
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() =>
+                              setCopyForm((p) => ({
+                                ...p,
+                                siteCategoryIds: sel
+                                  ? p.siteCategoryIds.filter((id) => id !== cat.id)
+                                  : [...p.siteCategoryIds, cat.id],
+                              }))
+                            }
+                            style={{
+                              padding: '5px 12px',
+                              borderRadius: '999px',
+                              fontSize: '0.8rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              border: sel ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                              background: sel ? '#7c3aed' : 'var(--bg-primary)',
+                              color: sel ? '#fff' : 'var(--text-primary)',
+                            }}
+                          >
+                            {sel ? '✓ ' : ''}{cat.nome}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Descrição Completa */}
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <label style={{ fontSize: '0.88rem', fontWeight: 800 }}>📄 Descrição Completa do Anúncio (texto limpo p/ ML, Shopee e Site)</label>
+                  <button type="button" className="btn-outline btn-sm" onClick={() => copyText(copyForm.description, 'desc')}>
+                    {copiedFlag === 'desc' ? '✅ Copiada!' : '📋 Copiar Descrição'}
+                  </button>
+                </div>
+                <textarea
+                  rows={11}
+                  value={copyForm.description}
+                  onChange={(e) => setCopyForm((p) => ({ ...p, description: e.target.value }))}
+                  placeholder='Clique em "✨ Gerar Títulos & Descrição com IA" acima para criar a descrição completa...'
+                  style={{ ...inputStyle, fontFamily: 'inherit', lineHeight: 1.55, resize: 'vertical', fontSize: '0.92rem' }}
+                />
+              </div>
+
+              {/* Atributos / Ficha Técnica */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Marca</label>
+                  <input type="text" value={copyForm.brand} onChange={(e) => setCopyForm((p) => ({ ...p, brand: e.target.value }))} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Modelo</label>
+                  <input type="text" value={copyForm.model} onChange={(e) => setCopyForm((p) => ({ ...p, model: e.target.value }))} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Material</label>
+                  <input type="text" value={copyForm.material} onChange={(e) => setCopyForm((p) => ({ ...p, material: e.target.value }))} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Cor Principal</label>
+                  <input type="text" value={copyForm.color} onChange={(e) => setCopyForm((p) => ({ ...p, color: e.target.value }))} style={inputStyle} />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', paddingTop: '0.75rem', borderTop: '1px solid var(--border-color)' }}>
+                <button type="button" className="btn-outline" onClick={() => goToStep(2)} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <ChevronLeft size={16} /> Voltar: Fotos
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => goToStep(4)}
+                  style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                >
+                  Próximo: Preços &amp; Margem <ChevronRight size={18} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ==============================================================
+              PASSO 4: PRECIFICAÇÃO INTELIGENTE NOS 3 CANAIS
+          ============================================================== */}
+          {step === 4 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              <div className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '1.2rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.1rem' }}>💰 Precificação Inteligente com Travas de Margem</h3>
+                    <p style={{ margin: '3px 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                      Custo físico unitário da {selectedFtId}: <strong>{fmtBRL(liveChannelCalc.ml.custoUnitario)}</strong> • Alvo saudável automático: <strong>30% de margem líquida</strong>.
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <label style={{ fontSize: '0.84rem', fontWeight: 800 }}>📦 Estoque p/ publicar:</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={pricingForm.stockQty}
+                      onChange={(e) => setPricingForm((p) => ({ ...p, stockQty: e.target.value }))}
+                      style={{ ...inputStyle, width: '90px', fontWeight: 800, textAlign: 'center' }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px' }}>
+                  {[
+                    { key: 'site', title: '🌐 Site Oficial (aem3d.com.br)', color: '#7c3aed', field: 'sitePrice', calc: liveChannelCalc.site },
+                    { key: 'ml', title: '🟡 Mercado Livre', color: '#ca8a04', field: 'mlPrice', baseField: 'mlBasePrice', calc: liveChannelCalc.ml },
+                    { key: 'shopee', title: '🟠 Shopee', color: '#ea580c', field: 'shopeePrice', baseField: 'shopeeBasePrice', calc: liveChannelCalc.shopee },
+                  ].map((ch) => {
+                    const lowMargin = ch.calc.margemAtual < 15;
+                    const healthy = ch.calc.margemAtual >= 29.5;
+                    return (
+                      <div key={ch.key} style={{ padding: '1.15rem', borderRadius: '14px', background: 'var(--bg-secondary)', border: `1.5px solid ${lowMargin ? '#dc2626' : 'var(--border-color)'}`, display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                        <h4 style={{ margin: 0, fontSize: '1rem', color: ch.color }}>{ch.title}</h4>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                          <span>🛡️ Piso (15%): <strong>{fmtBRL(ch.calc.piso15)}</strong></span>
+                          <span>🟢 Saudável (30%): <strong>{fmtBRL(ch.calc.saudavel30)}</strong></span>
+                        </div>
+
+                        <div>
+                          <label style={{ fontSize: '0.82rem', fontWeight: 800, display: 'block', marginBottom: '4px' }}>
+                            Preço Final de Venda (R$)
+                          </label>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={pricingForm[ch.field]}
+                              onChange={(e) => setPricingForm((p) => ({ ...p, [ch.field]: e.target.value }))}
+                              style={{ ...inputStyle, fontWeight: 800, fontSize: '1rem' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn-outline btn-sm"
+                              onClick={() => setPricingForm((p) => ({ ...p, [ch.field]: ch.calc.saudavel30.toFixed(2) }))}
+                              title="Aplicar preço saudável (30%)"
+                            >
+                              30%
+                            </button>
+                          </div>
+                        </div>
+
+                        {ch.baseField && (
+                          <div>
+                            <label style={{ fontSize: '0.78rem', fontWeight: 700, display: 'block', marginBottom: '4px', color: 'var(--text-secondary)' }}>
+                              Preço Cadastro "De" (p/ rodar com ~30% OFF)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={pricingForm[ch.baseField]}
+                              onChange={(e) => setPricingForm((p) => ({ ...p, [ch.baseField]: e.target.value }))}
+                              style={{ ...inputStyle, fontSize: '0.88rem' }}
+                            />
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '10px',
+                            background: lowMargin ? 'rgba(220,38,38,0.12)' : healthy ? 'rgba(16,185,129,0.12)' : 'rgba(245,158,11,0.12)',
+                            color: lowMargin ? '#dc2626' : healthy ? '#059669' : '#b45309',
+                            fontWeight: 800,
+                            fontSize: '0.86rem',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                          }}
+                        >
+                          <span>Margem: {ch.calc.margemAtual.toFixed(1)}%</span>
+                          <span>Lucro: {fmtBRL(ch.calc.lucroAtual)}/un</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', paddingTop: '0.75rem', borderTop: '1px solid var(--border-color)' }}>
+                  <button type="button" className="btn-outline" onClick={() => goToStep(3)} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <ChevronLeft size={16} /> Voltar: Textos SEO
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => goToStep(5)}
+                    style={{ background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                  >
+                    Próximo: Revisar &amp; Publicar <ChevronRight size={18} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==============================================================
+              PASSO 5: REVISÃO & PUBLICAÇÃO (SITE 1-CLIQUE + ML PAUSADO/ATIVO + SHOPEE)
+          ============================================================== */}
+          {step === 5 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem', alignItems: 'start' }}>
+                {/* CARD 1: SITE OFICIAL (100% AUTOMÁTICO) */}
+                <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(124,58,237,0.35)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#7c3aed' }}>🌐 1. Site Oficial (aem3d.com.br)</h3>
+                  <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                    Publicação <strong>100% automática</strong>: sobe todas as fotos 1200×1200 na nuvem, vincula categorias, descrição e preço ({fmtBRL(pricingForm.sitePrice)}).
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={publishingSite}
+                    onClick={handlePublishToSite}
+                    style={{ background: 'linear-gradient(135deg, #7c3aed, #ec4899)', border: 'none', padding: '0.85rem', fontWeight: 800 }}
+                  >
+                    {publishingSite ? '⏳ Subindo fotos e publicando...' : '🚀 Publicar Agora no Site Oficial'}
+                  </button>
+                  {sitePublishedUrl && (
+                    <a href={sitePublishedUrl} target="_blank" rel="noreferrer" style={{ fontSize: '0.84rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                      <CheckCircle2 size={16} /> No ar! Ver produto no site <ExternalLink size={14} />
+                    </a>
+                  )}
+                </div>
+
+                {/* CARD 2: MERCADO LIVRE (API OFICIAL — PAUSADO OU ATIVO!) */}
+                <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(234,179,8,0.5)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#a16207' }}>🟡 2. Mercado Livre (API Oficial)</h3>
+
+                  {/* Preditor de Categoria */}
+                  <div>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 800, display: 'block', marginBottom: '4px' }}>Categoria do Mercado Livre:</label>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <input type="text" value={mlCategoryQuery} onChange={(e) => setMlCategoryQuery(e.target.value)} placeholder="Buscar categoria..." style={{ ...inputStyle, fontSize: '0.84rem' }} />
+                      <button type="button" className="btn-outline btn-sm" disabled={predictingMlCat} onClick={() => handlePredictMlCategory()}>
+                        {predictingMlCat ? '...' : <><Search size={14} /> Buscar</>}
+                      </button>
+                    </div>
+                    {mlCategories.length > 0 && (
+                      <select
+                        value={selectedMlCatId}
+                        onChange={(e) => setSelectedMlCatId(e.target.value)}
+                        style={{ ...inputStyle, marginTop: '6px', fontSize: '0.84rem', fontWeight: 700 }}
+                      >
+                        {mlCategories.map((c) => (
+                          <option key={c.category_id} value={c.category_id}>
+                            {c.category_id} — {c.category_name} ({c.domain_name})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {mlCatPath && <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', marginTop: '4px' }}>📁 {mlCatPath}</div>}
+                  </div>
+
+                  {/* Atributos obrigatórios extras se a categoria exigir */}
+                  {mlRequiredAttrs.length > 0 && (
+                    <div style={{ padding: '10px', borderRadius: '10px', background: 'var(--bg-secondary)', display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                      <span style={{ fontSize: '0.76rem', fontWeight: 800 }}>📋 Atributos sugeridos da categoria:</span>
+                      {mlRequiredAttrs.slice(0, 5).map((a) => (
+                        <div key={a.id} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.76rem', minWidth: '105px', fontWeight: 700 }}>{a.name}:</span>
+                          <input
+                            type="text"
+                            value={mlExtraAttrValues[a.id] || ''}
+                            onChange={(e) => setMlExtraAttrValues((p) => ({ ...p, [a.id]: e.target.value }))}
+                            placeholder={a.values?.[0]?.name || 'Preencher se aplicável'}
+                            style={{ ...inputStyle, padding: '0.35rem 0.6rem', fontSize: '0.8rem' }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Tipo + Preço */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <div>
+                      <label style={{ fontSize: '0.76rem', fontWeight: 700, display: 'block', marginBottom: '3px' }}>Tipo de Exposição</label>
+                      <select value={mlListingType} onChange={(e) => setMlListingType(e.target.value)} style={{ ...inputStyle, fontSize: '0.82rem' }}>
+                        <option value="gold_special">Clássico (menor taxa)</option>
+                        <option value="gold_pro">Premium (sem juros)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.76rem', fontWeight: 700, display: 'block', marginBottom: '3px' }}>Valor ao Criar</label>
+                      <select value={mlUseBasePrice ? 'base' : 'sale'} onChange={(e) => setMlUseBasePrice(e.target.value === 'base')} style={{ ...inputStyle, fontSize: '0.82rem' }}>
+                        <option value="sale">Venda ({fmtBRL(pricingForm.mlPrice)})</option>
+                        <option value="base">Cadastro "De" ({fmtBRL(pricingForm.mlBasePrice)})</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* CONFIRMAÇÃO EXPLÍCITA: PAUSADO vs ATIVO */}
+                  <div style={{ padding: '10px', borderRadius: '10px', background: mlPublishPaused ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.12)', border: `1.5px solid ${mlPublishPaused ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.45)'}`, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <span style={{ fontSize: '0.78rem', fontWeight: 800 }}>🔒 Modo de entrada no Mercado Livre:</span>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setMlPublishPaused(true)}
+                        style={{ flex: 1, padding: '7px 8px', borderRadius: '8px', fontSize: '0.78rem', fontWeight: 800, cursor: 'pointer', border: mlPublishPaused ? '2px solid #d97706' : '1px solid var(--border-color)', background: mlPublishPaused ? '#fef3c7' : 'var(--bg-primary)', color: '#92400e', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                      >
+                        <PauseCircle size={15} /> Pausado (Revisar)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMlPublishPaused(false)}
+                        style={{ flex: 1, padding: '7px 8px', borderRadius: '8px', fontSize: '0.78rem', fontWeight: 800, cursor: 'pointer', border: !mlPublishPaused ? '2px solid #059669' : '1px solid var(--border-color)', background: !mlPublishPaused ? '#d1fae5' : 'var(--bg-primary)', color: '#065f46', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                      >
+                        <PlayCircle size={15} /> Já Ativo (Auto)
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={publishingMl || !selectedMlCatId}
+                    onClick={handlePublishToMl}
+                    style={{ background: '#eab308', color: '#0f172a', border: 'none', padding: '0.85rem', fontWeight: 900 }}
+                  >
+                    {publishingMl ? '⏳ Criando anúncio no ML...' : mlPublishPaused ? '⏸️ Criar Anúncio PAUSADO no ML' : '🟢 Publicar Anúncio ATIVO no ML'}
+                  </button>
+
+                  {mlPublishedInfo && (
+                    <a href={mlPublishedInfo.permalink} target="_blank" rel="noreferrer" style={{ fontSize: '0.84rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                      <CheckCircle2 size={16} /> Criado ({mlPublishedInfo.itemId} • {mlPublishedInfo.status})! Abrir no ML <ExternalLink size={14} />
+                    </a>
+                  )}
+                </div>
+
+                {/* CARD 3: SHOPEE & TIKTOK (KIT PRONTO FASE 1 — API SHOPEE NA FASE 2) */}
+                <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(234,88,12,0.35)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#ea580c' }}>🟠 3. Shopee &amp; TikTok (Kit Pronto)</h3>
+                  <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                    Copie em 1 clique e baixe todas as fotos 1200×1200 prontas para subir na Shopee ou TikTok Shop <em>(integração direta pela API Shopee entra na Fase 2!)</em>.
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <button type="button" className="btn-outline" onClick={() => copyText(copyForm.shopeeTitle, 'sh_title')} style={{ justifyContent: 'space-between', display: 'flex' }}>
+                      <span>📋 Copiar Título Shopee ({copyForm.shopeeTitle.length}ch)</span>
+                      <strong>{copiedFlag === 'sh_title' ? '✅' : 'Copiar'}</strong>
+                    </button>
+                    <button type="button" className="btn-outline" onClick={() => copyText(copyForm.description, 'sh_desc')} style={{ justifyContent: 'space-between', display: 'flex' }}>
+                      <span>📄 Copiar Descrição Completa</span>
+                      <strong>{copiedFlag === 'sh_desc' ? '✅' : 'Copiar'}</strong>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-outline"
+                      onClick={() => copyText(`SKU: ${selectedFtId.replace('-', ' ')} | Preço Cadastro (De): R$ ${pricingForm.shopeeBasePrice} | Preço Promo: R$ ${pricingForm.shopeePrice} | Estoque: ${pricingForm.stockQty}`, 'sh_price')}
+                      style={{ justifyContent: 'space-between', display: 'flex' }}
+                    >
+                      <span>💰 Copiar SKU &amp; Preços ({fmtBRL(pricingForm.shopeePrice)})</span>
+                      <strong>{copiedFlag === 'sh_price' ? '✅' : 'Copiar'}</strong>
+                    </button>
+                    <button type="button" className="btn-outline" onClick={handleDownloadAllPhotos}>
+                      <Download size={15} /> Baixar Todas as Fotos (1200×1200)
+                    </button>
+                    <button type="button" className="btn-primary" disabled={savingShopeePrice} onClick={handleSaveShopeeOverride} style={{ background: '#ea580c', borderColor: '#ea580c', fontWeight: 800 }}>
+                      {savingShopeePrice ? 'Salvando...' : '💾 Salvar Preço Alvo na Aba Shopee'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Atalho Bônus: Lançar no Instagram + Voltar */}
+              <div className="card" style={{ padding: '1rem 1.35rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+                <button type="button" className="btn-outline" onClick={() => goToStep(4)} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <ChevronLeft size={16} /> Voltar: Preços
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => navigate('/marketing-ia')}
+                  style={{ background: 'linear-gradient(135deg, #ec4899, #7c3aed)', border: 'none', padding: '0.8rem 1.4rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <Megaphone size={17} /> 📸 Já Criar Post / Reels no Marketing &amp; Insta IA →
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Lightbox Zoom */}
+      {lightbox && (
+        <div
+          onClick={() => setLightbox(null)}
+          style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(15,23,42,0.88)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '24px' }}
+        >
+          <div onClick={(e) => e.stopPropagation()} style={{ position: 'relative', maxWidth: '90vw', maxHeight: '90vh' }}>
+            <button
+              type="button"
+              onClick={() => setLightbox(null)}
+              style={{ position: 'absolute', top: '-14px', right: '-14px', width: '38px', height: '38px', borderRadius: '50%', border: 'none', background: '#fff', color: '#0f172a', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            >
+              <X size={20} />
+            </button>
+            <img src={lightbox.url} alt="" style={{ maxWidth: '85vw', maxHeight: '82vh', borderRadius: '14px', background: '#fff' }} />
+            {lightbox.label && <div style={{ color: '#fff', textAlign: 'center', marginTop: '8px', fontWeight: 700 }}>{lightbox.label}</div>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

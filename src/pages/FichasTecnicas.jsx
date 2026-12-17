@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import FtInputs from '../components/fichas/FtInputs';
 import FtResults from '../components/fichas/FtResults';
 import { parseTime, parseNumber, getCustoUnitario, getResultados, getUnitProductionTime, formatTime } from '../utils/financeCalculators';
@@ -1019,7 +1020,15 @@ export default function FichasTecnicas() {
                     </td>
                     <td style={{fontWeight: '600'}}>{ft.nomePeca}</td>
                     <td>R$ {ft._custoFinal?.toFixed(2)}</td>
-                    <td style={{textAlign: 'right', display: 'flex', justifyContent: 'flex-end', gap: '10px'}}>
+                    <td style={{textAlign: 'right', display: 'flex', justifyContent: 'flex-end', gap: '10px', alignItems: 'center'}}>
+                      <Link
+                        to={`/gerador-anuncios?ft=${encodeURIComponent(ft.indiceFt)}`}
+                        className="btn-icon"
+                        style={{ color: '#7c3aed', fontWeight: 'bold', textDecoration: 'none' }}
+                        title="Abrir no Gerador de Anúncios com IA"
+                      >
+                        🚀 Anunciar
+                      </Link>
                       <button onClick={() => handleEdit(ft)} style={{color: 'var(--accent-primary)', fontWeight: 'bold'}} className="btn-icon">✏️ Editar</button>
                       <button onClick={() => handleDelete(ft.indiceFt)} style={{color: 'var(--danger)', fontWeight: 'bold'}} className="btn-icon">🗑️</button>
                     </td>
