@@ -153,6 +153,7 @@ export default function Resumo() {
 
         // Pedidos
         pedidos.forEach(p => {
+          if (p.status === 'refused') return;
           const pDate = new Date(p.created_at);
           const pMonthStr = `${pDate.getFullYear()}-${String(pDate.getMonth() + 1).padStart(2, '0')}`;
           if (pMonthStr === monthStr) {

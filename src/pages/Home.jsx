@@ -91,6 +91,7 @@ export default function Home() {
     const yesterdayStr = getBrazilDateStr(-1);
     const monthPrefix = todayStr.slice(0, 7); // YYYY-MM
 
+    const fetchOpts = { headers, cache: 'no-store' };
     const [
       mktOrdersResp,
       ordersResp,
@@ -100,13 +101,13 @@ export default function Home() {
       defResp,
       overResp
     ] = await Promise.allSettled([
-      fetch(`${SUPA_URL}/rest/v1/marketplace_orders_synced?select=*&order=order_date.desc&limit=1000`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/orders?select=*&client_data=not.is.null&order=created_at.desc`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/consignados?select=*&order=id.asc`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?select=id,estoque,data&order=id.asc`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/marketplace_listings?select=platform,ml_item_id,title,ft_id,price,stock_ml,status`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?select=*`, { headers }),
-      fetch(`${SUPA_URL}/rest/v1/ecommerce_overrides?select=*`, { headers })
+      fetch(`${SUPA_URL}/rest/v1/marketplace_orders_synced?select=*&order=order_date.desc&limit=1500`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/orders?select=*&client_data=not.is.null&order=created_at.desc`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/consignados?select=*&order=id.asc`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?select=id,estoque,data&order=id.asc`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/marketplace_listings?select=platform,ml_item_id,title,ft_id,price,stock_ml,status,variations`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/ecommerce_channel_defaults?select=*`, fetchOpts),
+      fetch(`${SUPA_URL}/rest/v1/ecommerce_overrides?select=*`, fetchOpts)
     ]);
 
     const mktOrders = mktOrdersResp.status === 'fulfilled' && mktOrdersResp.value.ok ? await mktOrdersResp.value.json() : [];
@@ -125,19 +126,60 @@ export default function Home() {
       chOverrides[o.channel_id][o.ft_id] = o.settings || {};
     });
 
-    // Map de nomes das FTs
+    // Map de nomes, variações reais (variacoesEstoque) e estoque físico unificado das FTs (incluindo cálculo dinâmico de KITs!)
     const ftMap = {};
     ftsRows.forEach(r => {
       const d = r.data || {};
       const id = r.id || d.indiceFt;
       if (!id) return;
+      const varsEst = Array.isArray(d.variacoesEstoque) && d.variacoesEstoque.length > 0
+        ? d.variacoesEstoque
+        : (Array.isArray(d.variacoes) ? d.variacoes : []);
+
+      let directStock = 0;
+      if (varsEst.length > 0) {
+        directStock = varsEst.reduce(
+          (acc, v) => acc + parseN(v.estoqueGalpao ?? v.estoque ?? 0) + parseN(v.estoqueCasa ?? 0),
+          0
+        );
+      } else if (d.estoqueGalpao !== undefined || d.estoqueCasa !== undefined) {
+        directStock = parseN(d.estoqueGalpao ?? 0) + parseN(d.estoqueCasa ?? 0);
+      } else {
+        directStock = parseN(r.estoque ?? d.estoque ?? 0);
+      }
+
       ftMap[id] = {
         id,
         nome: d.nomePeca || id,
-        estoqueTotal: parseN(r.estoque ?? d.estoque ?? 0),
-        variacoes: Array.isArray(d.variacoes) ? d.variacoes : [],
+        isKit: Boolean(d.isKit && Array.isArray(d.components) && d.components.length > 0),
+        components: Array.isArray(d.components) ? d.components : [],
+        estoqueDireto: directStock,
+        estoqueTotal: directStock,
+        variacoes: varsEst,
         rawFt: d
       };
+    });
+
+    // Calcula estoque real disponível para KITs com base no menor saldo dos componentes
+    const resolveEffectiveStock = (ftId, visited = new Set()) => {
+      const ft = ftMap[ftId];
+      if (!ft) return 0;
+      if (!ft.isKit || visited.has(ftId)) return ft.estoqueDireto;
+      const nextVisited = new Set(visited);
+      nextVisited.add(ftId);
+      const possibleCounts = ft.components.map((comp) => {
+        const compId = comp.ftId || comp.ft_id || comp.id;
+        const need = Math.max(1, parseN(comp.qty ?? comp.qtd ?? 1));
+        const avail = resolveEffectiveStock(compId, nextVisited);
+        return Math.floor(avail / need);
+      });
+      return possibleCounts.length > 0 ? Math.max(0, Math.min(...possibleCounts)) : ft.estoqueDireto;
+    };
+
+    Object.keys(ftMap).forEach((ftId) => {
+      if (ftMap[ftId].isKit) {
+        ftMap[ftId].estoqueTotal = resolveEffectiveStock(ftId);
+      }
     });
 
     const calcRowProfit = (r) => {
@@ -234,19 +276,19 @@ export default function Home() {
     let refusedOrdersCount = 0;
 
     orders.forEach(p => {
-      const st = p.status || 'pending';
+      const st = String(p.status || 'pending').toLowerCase().trim();
       const val = calcOrderTotal(p);
       const createdDate = String(p.created_at || '').slice(0, 10);
       const daysOpen = daysBetween(createdDate, todayStr);
 
-      if (st === 'paid') {
+      if (['paid', 'pago', 'concluido', 'finalizado'].includes(st)) {
         paidOrdersCount++;
         const refMonth = String(p.payment_date || p.created_at || '').slice(0, 7);
         if (refMonth === monthPrefix) {
           paidOrdersMonthCount++;
           paidOrdersMonthRevenue += val;
         }
-      } else if (st === 'refused') {
+      } else if (['refused', 'recusado', 'cancelado', 'cancelled'].includes(st)) {
         refusedOrdersCount++;
       } else {
         pendingOrdersList.push({
@@ -289,8 +331,10 @@ export default function Home() {
         items.forEach(it => {
           const open = Math.max(0, parseN(it.qtd) - parseN(it.qtdPago) - parseN(it.qtdRetirado));
           if (open > 0) {
+            const descPerc = Math.min(100, Math.max(0, parseN(it.descontoPerc ?? it.desconto ?? 0)));
+            const unitLiquido = parseN(it.precoUnit) * (1 - descPerc / 100);
             batchOpenUnits += open;
-            batchOpenVal += open * parseN(it.precoUnit);
+            batchOpenVal += open * unitLiquido;
           }
         });
         if (batchOpenUnits > 0) {
@@ -339,10 +383,18 @@ export default function Home() {
       }
     });
 
+    const cleanBaseFtId = (rawId) => String(rawId || '').split('__var__')[0].trim();
+
     const activeLinkedFts = new Set();
     listings.forEach(l => {
-      if (l.ft_id && (l.status === 'active' || l.status === 'NORMAL')) {
-        activeLinkedFts.add(l.ft_id);
+      if (l.status !== 'active' && l.status !== 'NORMAL') return;
+      const baseId = cleanBaseFtId(l.ft_id);
+      if (baseId) activeLinkedFts.add(baseId);
+      if (Array.isArray(l.variations)) {
+        l.variations.forEach(v => {
+          const vFt = cleanBaseFtId(v?.ft_id);
+          if (vFt) activeLinkedFts.add(vFt);
+        });
       }
     });
 
@@ -354,10 +406,21 @@ export default function Home() {
       if (!ft) return;
       const sold30 = soldLast30dByFt[ftId] || 0;
 
-      // Checa variações ou estoque geral da FT
-      if (ft.variacoes.length > 0) {
+      // KITs: avalia pelo estoque real calculado pelos componentes (não pelas variações vazias do kit)
+      if (ft.isKit) {
+        if (ft.estoqueTotal <= 2) {
+          criticalStockItems.push({
+            ft_id: ftId,
+            nome: ft.nome,
+            variacao: null,
+            estoque: ft.estoqueTotal,
+            sold30
+          });
+        }
+      } else if (ft.variacoes.length > 0) {
+        // Produto com variações de estoque (cores/modelos): alerta apenas as cores críticas
         ft.variacoes.forEach(v => {
-          const vStock = parseN(v.estoque ?? v.estoqueGalpao ?? 0) + parseN(v.estoqueCasa ?? 0);
+          const vStock = parseN(v.estoqueGalpao ?? v.estoque ?? 0) + parseN(v.estoqueCasa ?? 0);
           if (vStock <= 2) {
             criticalStockItems.push({
               ft_id: ftId,
@@ -498,22 +561,24 @@ export default function Home() {
         setBriefingLoading(true);
       }
 
-      // 1. Busca últimos 15 resumos salvos deste usuário
+      // 1. Busca últimos 15 resumos salvos deste usuário (histórico)
       const listResp = await fetch(
         `${SUPA_URL}/rest/v1/daily_briefings?user_id=eq.${encodeURIComponent(userId)}&select=id,briefing_date,user_name,payload,created_at,updated_at&order=briefing_date.desc&limit=15`,
-        { headers }
+        { headers, cache: 'no-store' }
       );
       const savedRows = listResp.ok ? await listResp.json() : [];
       const existingToday = savedRows.find(r => r.briefing_date === todayStr);
 
+      // Mostra imediatamente o último snapshot de hoje enquanto recalcula ao vivo em tempo real (zero tela branca!)
       if (existingToday && !forceRegenerateToday) {
         setSavedBriefingsList(savedRows);
         setCurrentBriefing(existingToday);
         setSelectedBriefingDate(todayStr);
-        return;
+        setBriefingLoading(false);
+        setRefreshingBriefing(true);
       }
 
-      // 2. Ainda não existe resumo de hoje para este usuário (ou pediu atualização manual) -> gera agora e salva no banco
+      // 2. Sempre recalcula HOJE ao vivo (pedidos, estoque, consignados e vendas atualizados na hora!) e atualiza o registro do dia
       const freshPayload = await buildDailyBriefingPayload(todayStr);
 
       const upsertResp = await fetch(
