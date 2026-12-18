@@ -56,17 +56,57 @@ const AI_PHOTO_SLOTS = [
   },
 ];
 
+// Monta as taxas efetivas de um canal mesclando: Padrão Global -> Override da FT -> Regra padrão de segurança ML (taxa fixa/envio mínima se vier 0)
+function buildEffectiveChannelFees(chId, globalDef = {}, ftOverride = {}) {
+  const pick = (key, fallback = 0) => {
+    const ovVal = ftOverride?.[key];
+    if (ovVal !== undefined && ovVal !== null && String(ovVal).trim() !== '') {
+      return parseNumber(ovVal);
+    }
+    const gVal = globalDef?.[key];
+    if (gVal !== undefined && gVal !== null && String(gVal).trim() !== '') {
+      return parseNumber(gVal);
+    }
+    return fallback;
+  };
+
+  const taxaMLPerc = pick('taxaMLPerc', chId === 'shopee' ? 20 : chId === 'ml' ? 16.5 : 5.94);
+  const custoEmbalagem = pick('custoEmbalagem', 1.5);
+  const impostosNF = pick('impostosNF', 0);
+  const custoExtra = pick('custoExtra', 0);
+  const custoEnvioPerc = pick('custoEnvioPerc', 0);
+  let custoEnvio = pick('custoEnvio', 0);
+  let taxaFixaVenda = pick('taxaFixaVenda', chId === 'shopee' ? 4 : 0);
+
+  // No ML, o padrão global fica com envio/taxa fixa 0 porque cada FT tem seu envio individual.
+  // Se a FT ainda não tiver nem envio nem taxa fixa cadastrados no ML, já pré-preenche R$ 6,75 (faixa < R$ 79) para não subprecificar!
+  if (chId === 'ml' && custoEnvio <= 0 && taxaFixaVenda <= 0) {
+    custoEnvio = 6.75;
+  }
+
+  return {
+    taxaMLPerc: String(taxaMLPerc),
+    taxaFixaEnvio: String(Number((custoEnvio + taxaFixaVenda).toFixed(2))),
+    custoEmbalagem: String(custoEmbalagem),
+    impostosNF: String(impostosNF),
+    custoExtra: String(custoExtra),
+    custoEnvioPerc: String(custoEnvioPerc),
+  };
+}
+
 // Resolve preço saudável (30% margem) e piso (15%) para um canal específico usando a calculadora oficial getResultados()
-function solveChannelPrices(rawFt, channelDefault = {}) {
+function solveChannelPrices(rawFt, channelFees = {}, chId = 'site') {
+  const taxaFixaEnvioNum = parseNumber(channelFees.taxaFixaEnvio);
   const base = {
     ...rawFt,
-    custoEmbalagem: channelDefault.custoEmbalagem ?? 2,
-    custoExtra: channelDefault.custoExtra ?? 0,
-    custoEnvio: channelDefault.custoEnvio ?? 0,
-    custoEnvioPerc: channelDefault.custoEnvioPerc ?? 0,
-    taxaFixaVenda: channelDefault.taxaFixaVenda ?? 0,
-    impostosNF: channelDefault.impostosNF ?? 0,
-    taxaMLPerc: channelDefault.taxaMLPerc ?? 0,
+    custoEmbalagem: parseNumber(channelFees.custoEmbalagem),
+    custoExtra: parseNumber(channelFees.custoExtra),
+    // No ML salvamos em custoEnvio (padrão de Vendas Multi-Canal); na Shopee em taxaFixaVenda
+    custoEnvio: chId === 'ml' ? taxaFixaEnvioNum : 0,
+    custoEnvioPerc: parseNumber(channelFees.custoEnvioPerc),
+    taxaFixaVenda: chId === 'ml' ? 0 : taxaFixaEnvioNum,
+    impostosNF: parseNumber(channelFees.impostosNF),
+    taxaMLPerc: parseNumber(channelFees.taxaMLPerc),
   };
   const probe = getResultados({ ...base, precoVendaManual: '100' });
   const custoBase = Number(probe.custoFisicoUnit || 0) + Number(probe.custosExtras || 0) + parseNumber(base.taxaFixaVenda);
@@ -87,6 +127,13 @@ function solveChannelPrices(rawFt, channelDefault = {}) {
     saudavel30,
     cadastroDe,
     baseCalc: base,
+    fees: {
+      taxaMLPerc: parseNumber(base.taxaMLPerc),
+      taxaFixaEnvio: taxaFixaEnvioNum,
+      custoEmbalagem: parseNumber(base.custoEmbalagem),
+      impostosNF: parseNumber(base.impostosNF),
+      custoEnvioPerc: parseNumber(base.custoEnvioPerc),
+    },
   };
 }
 
@@ -170,7 +217,7 @@ export default function GeradorAnuncios() {
     siteCategoryIds: [],
   });
 
-  // Passo 4: Precificação nos 3 Canais
+  // Passo 4: Precificação & Taxas por Canal (editáveis e transparentes!)
   const [pricingForm, setPricingForm] = useState({
     sitePrice: '',
     mlPrice: '',
@@ -178,6 +225,11 @@ export default function GeradorAnuncios() {
     shopeePrice: '',
     shopeeBasePrice: '',
     stockQty: '5',
+  });
+  const [channelFees, setChannelFees] = useState({
+    site: buildEffectiveChannelFees('site'),
+    ml: buildEffectiveChannelFees('ml'),
+    shopee: buildEffectiveChannelFees('shopee'),
   });
 
   // Passo 5: Publicação (Site + ML Pausado/Ativo + Kit Shopee)
@@ -405,10 +457,16 @@ export default function GeradorAnuncios() {
     });
     setMlCategoryQuery(baseName);
 
-    // Calcula preços saudáveis nos 3 canais usando a calculadora oficial!
-    const pSite = solveChannelPrices(d, defsArg.site || { custoEmbalagem: 2, taxaMLPerc: 4.99 });
-    const pMl = solveChannelPrices(d, defsArg.ml || { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 });
-    const pShopee = solveChannelPrices(d, defsArg.shopee || { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 });
+    // Monta taxas efetivas (Global + Override da FT + proteção taxa fixa ML) e calcula preços saudáveis!
+    const effSite = buildEffectiveChannelFees('site', defsArg.site, siteOv);
+    const effMl = buildEffectiveChannelFees('ml', defsArg.ml, mlOv);
+    const effShopee = buildEffectiveChannelFees('shopee', defsArg.shopee, shopeeOv);
+    setChannelFees({ site: effSite, ml: effMl, shopee: effShopee });
+    setMlListingType(parseNumber(effMl.taxaMLPerc) >= 15 ? 'gold_pro' : 'gold_special');
+
+    const pSite = solveChannelPrices(d, effSite, 'site');
+    const pMl = solveChannelPrices(d, effMl, 'ml');
+    const pShopee = solveChannelPrices(d, effShopee, 'shopee');
 
     setPricingForm({
       sitePrice: String(parseNumber(siteOv.precoVendaManual) > 0 ? parseNumber(siteOv.precoVendaManual).toFixed(2) : pSite.saudavel30.toFixed(2)),
@@ -448,6 +506,19 @@ export default function GeradorAnuncios() {
     setFinalPhotos([]);
     setSitePublishedUrl('');
     setMlPublishedInfo(null);
+    setChannelFees({
+      site: buildEffectiveChannelFees('site', channelDefaults.site, {}),
+      ml: buildEffectiveChannelFees('ml', channelDefaults.ml, {}),
+      shopee: buildEffectiveChannelFees('shopee', channelDefaults.shopee, {}),
+    });
+    setPricingForm({
+      sitePrice: '',
+      mlPrice: '',
+      mlBasePrice: '',
+      shopeePrice: '',
+      shopeeBasePrice: '',
+      stockQty: '5',
+    });
   };
 
   const handleSaveFtAndContinue = async () => {
@@ -522,10 +593,16 @@ export default function GeradorAnuncios() {
       setCreatingNewFt(false);
       setSearchParams({ ft: ftId });
 
-      // Recalcula preços sugeridos com os dados atualizados
-      const pSite = solveChannelPrices(updatedData, channelDefaults.site || { custoEmbalagem: 2, taxaMLPerc: 4.99 });
-      const pMl = solveChannelPrices(updatedData, channelDefaults.ml || { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 });
-      const pShopee = solveChannelPrices(updatedData, channelDefaults.shopee || { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 });
+      // Recalcula preços sugeridos com as taxas efetivas (incluindo proteção de taxa fixa/envio ML)
+      const effSite = buildEffectiveChannelFees('site', channelDefaults.site, overridesMap.site?.[ftId]);
+      const effMl = buildEffectiveChannelFees('ml', channelDefaults.ml, overridesMap.ml?.[ftId]);
+      const effShopee = buildEffectiveChannelFees('shopee', channelDefaults.shopee, overridesMap.shopee?.[ftId]);
+      setChannelFees({ site: effSite, ml: effMl, shopee: effShopee });
+      setMlListingType(parseNumber(effMl.taxaMLPerc) >= 15 ? 'gold_pro' : 'gold_special');
+
+      const pSite = solveChannelPrices(updatedData, effSite, 'site');
+      const pMl = solveChannelPrices(updatedData, effMl, 'ml');
+      const pShopee = solveChannelPrices(updatedData, effShopee, 'shopee');
 
       setPricingForm((prev) => ({
         sitePrice: prev.sitePrice || pSite.saudavel30.toFixed(2),
@@ -918,6 +995,10 @@ export default function GeradorAnuncios() {
         fotosLoja: publicUrls,
         categoriasLoja: copyForm.siteCategoryIds,
         precoVendaManual: String(parseNumber(pricingForm.sitePrice).toFixed(2)),
+        taxaMLPerc: String(parseNumber(channelFees.site?.taxaMLPerc)),
+        taxaFixaVenda: String(parseNumber(channelFees.site?.taxaFixaEnvio)),
+        custoEmbalagem: String(parseNumber(channelFees.site?.custoEmbalagem)),
+        impostosNF: String(parseNumber(channelFees.site?.impostosNF)),
         medidaComCaixa: ftForm.medidaComCaixa.trim(),
         pesoComCaixa: ftForm.pesoComCaixa.trim(),
       };
@@ -1065,6 +1146,10 @@ export default function GeradorAnuncios() {
             ...prevMlOv,
             cadastrado: true,
             precoVendaManual: String(parseNumber(pricingForm.mlPrice).toFixed(2)),
+            taxaMLPerc: String(parseNumber(channelFees.ml?.taxaMLPerc)),
+            custoEnvio: String(parseNumber(channelFees.ml?.taxaFixaEnvio)),
+            custoEmbalagem: String(parseNumber(channelFees.ml?.custoEmbalagem)),
+            impostosNF: String(parseNumber(channelFees.ml?.impostosNF)),
           },
         },
         { onConflict: 'channel_id,ft_id' }
@@ -1090,6 +1175,10 @@ export default function GeradorAnuncios() {
       const nextSh = {
         ...prevSh,
         precoVendaManual: String(parseNumber(pricingForm.shopeePrice).toFixed(2)),
+        taxaMLPerc: String(parseNumber(channelFees.shopee?.taxaMLPerc)),
+        taxaFixaVenda: String(parseNumber(channelFees.shopee?.taxaFixaEnvio)),
+        custoEmbalagem: String(parseNumber(channelFees.shopee?.custoEmbalagem)),
+        impostosNF: String(parseNumber(channelFees.shopee?.impostosNF)),
       };
       const { error } = await supabase
         .from('ecommerce_overrides')
@@ -1104,7 +1193,41 @@ export default function GeradorAnuncios() {
     }
   };
 
-  // Cálculos ao vivo para o Passo 4
+  // Atualiza uma taxa do canal e, opcionalmente, recalcula automaticamente o preço alvo (30%)
+  const updateChannelFee = (chKey, patch, autoRecalcPrice = false) => {
+    setChannelFees((prev) => {
+      const nextChFees = { ...(prev[chKey] || {}), ...patch };
+      const nextAll = { ...prev, [chKey]: nextChFees };
+      if (autoRecalcPrice) {
+        const rawFt = {
+          ...(selectedFtObj?.data || {}),
+          pesoGramas: ftForm.pesoGramas,
+          tempoImpressao: ftForm.tempoImpressao,
+          quantidade: ftForm.quantidade,
+          precoKgMaterial: ftForm.precoKgMaterial,
+          custoKwh: selectedFtObj?.data?.custoKwh || '0.95',
+          custoDepreciacao: selectedFtObj?.data?.custoDepreciacao || '0.50',
+        };
+        const solved = solveChannelPrices(rawFt, nextChFees, chKey);
+        setPricingForm((pf) => {
+          const updated = { ...pf };
+          if (chKey === 'site') updated.sitePrice = solved.saudavel30.toFixed(2);
+          if (chKey === 'ml') {
+            updated.mlPrice = solved.saudavel30.toFixed(2);
+            updated.mlBasePrice = solved.cadastroDe.toFixed(2);
+          }
+          if (chKey === 'shopee') {
+            updated.shopeePrice = solved.saudavel30.toFixed(2);
+            updated.shopeeBasePrice = solved.cadastroDe.toFixed(2);
+          }
+          return updated;
+        });
+      }
+      return nextAll;
+    });
+  };
+
+  // Cálculos ao vivo para o Passo 4 (com detalhamento transparente das taxas de venda!)
   const liveChannelCalc = useMemo(() => {
     const rawFt = {
       ...(selectedFtObj?.data || {}),
@@ -1115,23 +1238,37 @@ export default function GeradorAnuncios() {
       custoKwh: selectedFtObj?.data?.custoKwh || '0.95',
       custoDepreciacao: selectedFtObj?.data?.custoDepreciacao || '0.50',
     };
-    const buildSummary = (chId, fallbackDef, currentPriceStr) => {
-      const solved = solveChannelPrices(rawFt, channelDefaults[chId] || fallbackDef);
+    const buildSummary = (chId, currentPriceStr) => {
+      const solved = solveChannelPrices(rawFt, channelFees[chId], chId);
       const chosen = parseNumber(currentPriceStr) || solved.saudavel30;
       const res = getResultados({ ...solved.baseCalc, precoVendaManual: String(chosen) });
+      const comissaoVal = chosen * (solved.fees.taxaMLPerc / 100);
+      const impostoVal = chosen * (solved.fees.impostosNF / 100);
+      const fretePercVal = chosen * (solved.fees.custoEnvioPerc / 100);
+      const taxaFixaVal = solved.fees.taxaFixaEnvio;
+      const totalTaxasCanal = comissaoVal + impostoVal + fretePercVal + taxaFixaVal;
       return {
         ...solved,
         chosen,
         margemAtual: Number(res.margemContribuicaoPerc || 0),
         lucroAtual: Number(res.lucroLiquido || 0),
+        breakdown: {
+          custoFisico: solved.custoUnitario,
+          embalagem: solved.fees.custoEmbalagem,
+          comissaoVal,
+          taxaFixaVal,
+          impostoVal,
+          totalTaxasCanal,
+          totalTaxasPerc: chosen > 0 ? (totalTaxasCanal / chosen) * 100 : 0,
+        },
       };
     };
     return {
-      site: buildSummary('site', { custoEmbalagem: 2, taxaMLPerc: 4.99 }, pricingForm.sitePrice),
-      ml: buildSummary('ml', { custoEmbalagem: 2, taxaFixaVenda: 6, taxaMLPerc: 16.5 }, pricingForm.mlPrice),
-      shopee: buildSummary('shopee', { custoEmbalagem: 2, taxaFixaVenda: 4, taxaMLPerc: 20 }, pricingForm.shopeePrice),
+      site: buildSummary('site', pricingForm.sitePrice),
+      ml: buildSummary('ml', pricingForm.mlPrice),
+      shopee: buildSummary('shopee', pricingForm.shopeePrice),
     };
-  }, [selectedFtObj, ftForm, channelDefaults, pricingForm]);
+  }, [selectedFtObj, ftForm, channelFees, pricingForm]);
 
   const goToStep = (n) => {
     if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
@@ -1910,7 +2047,7 @@ export default function GeradorAnuncios() {
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))', gap: '14px' }}>
                   {[
                     { key: 'site', title: '🌐 Site Oficial (aem3d.com.br)', color: '#7c3aed', field: 'sitePrice', calc: liveChannelCalc.site },
                     { key: 'ml', title: '🟡 Mercado Livre', color: '#ca8a04', field: 'mlPrice', baseField: 'mlBasePrice', calc: liveChannelCalc.ml },
@@ -1918,9 +2055,171 @@ export default function GeradorAnuncios() {
                   ].map((ch) => {
                     const lowMargin = ch.calc.margemAtual < 15;
                     const healthy = ch.calc.margemAtual >= 29.5;
+                    const curFees = channelFees[ch.key] || {};
+                    const bd = ch.calc.breakdown;
+                    const miniInput = {
+                      width: '100%',
+                      padding: '0.36rem 0.5rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--border-color)',
+                      background: 'var(--bg-primary)',
+                      color: 'var(--text-primary)',
+                      fontSize: '0.82rem',
+                      fontWeight: 700,
+                      boxSizing: 'border-box',
+                    };
                     return (
                       <div key={ch.key} style={{ padding: '1.15rem', borderRadius: '14px', background: 'var(--bg-secondary)', border: `1.5px solid ${lowMargin ? '#dc2626' : 'var(--border-color)'}`, display: 'flex', flexDirection: 'column', gap: '10px' }}>
                         <h4 style={{ margin: 0, fontSize: '1rem', color: ch.color }}>{ch.title}</h4>
+
+                        {/* Atalhos rápidos de faixa de taxa (ML e Shopee) */}
+                        {ch.key === 'ml' && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMlListingType('gold_special');
+                                  updateChannelFee('ml', { taxaMLPerc: '11.5' }, true);
+                                }}
+                                style={{
+                                  flex: 1,
+                                  padding: '4px 8px',
+                                  borderRadius: '8px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  border: parseNumber(curFees.taxaMLPerc) < 15 ? '1.5px solid #ca8a04' : '1px solid var(--border-color)',
+                                  background: parseNumber(curFees.taxaMLPerc) < 15 ? 'rgba(234,179,8,0.18)' : 'var(--bg-primary)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                Clássico (11,5%)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMlListingType('gold_pro');
+                                  updateChannelFee('ml', { taxaMLPerc: '16.5' }, true);
+                                }}
+                                style={{
+                                  flex: 1,
+                                  padding: '4px 8px',
+                                  borderRadius: '8px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  border: parseNumber(curFees.taxaMLPerc) >= 15 ? '1.5px solid #ca8a04' : '1px solid var(--border-color)',
+                                  background: parseNumber(curFees.taxaMLPerc) >= 15 ? 'rgba(234,179,8,0.18)' : 'var(--bg-primary)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                Premium (16,5%)
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                              {[
+                                { label: 'Taxa R$ 6,75', val: '6.75' },
+                                { label: 'Envio R$ 8,45', val: '8.45' },
+                                { label: 'Envio R$ 13,85', val: '13.85' },
+                                { label: '≥R$79 Frete R$ 18,50', val: '18.50' },
+                              ].map((preset) => (
+                                <button
+                                  key={preset.val}
+                                  type="button"
+                                  onClick={() => updateChannelFee('ml', { taxaFixaEnvio: preset.val }, true)}
+                                  style={{
+                                    padding: '3px 7px',
+                                    borderRadius: '99px',
+                                    fontSize: '0.7rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                    border: Math.abs(parseNumber(curFees.taxaFixaEnvio) - parseNumber(preset.val)) < 0.05 ? '1.5px solid #ca8a04' : '1px solid var(--border-color)',
+                                    background: Math.abs(parseNumber(curFees.taxaFixaEnvio) - parseNumber(preset.val)) < 0.05 ? 'rgba(234,179,8,0.2)' : 'var(--bg-primary)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  {preset.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {ch.key === 'shopee' && (
+                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                            {[
+                              { label: 'Até R$79 (20% + R$4)', pct: '20', fix: '4' },
+                              { label: 'R$80–99 (14% + R$16)', pct: '14', fix: '16' },
+                              { label: 'R$100–199 (14% + R$20)', pct: '14', fix: '20' },
+                            ].map((preset) => (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => updateChannelFee('shopee', { taxaMLPerc: preset.pct, taxaFixaEnvio: preset.fix }, true)}
+                                style={{
+                                  padding: '3px 7px',
+                                  borderRadius: '99px',
+                                  fontSize: '0.7rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  border: parseNumber(curFees.taxaMLPerc) === parseNumber(preset.pct) && parseNumber(curFees.taxaFixaEnvio) === parseNumber(preset.fix) ? '1.5px solid #ea580c' : '1px solid var(--border-color)',
+                                  background: parseNumber(curFees.taxaMLPerc) === parseNumber(preset.pct) && parseNumber(curFees.taxaFixaEnvio) === parseNumber(preset.fix) ? 'rgba(234,88,12,0.16)' : 'var(--bg-primary)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Campos editáveis das taxas do canal */}
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '6px', padding: '8px', borderRadius: '10px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)' }}>
+                          <div>
+                            <label style={{ fontSize: '0.67rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>Comissão %</label>
+                            <input
+                              type="number"
+                              step="0.1"
+                              value={curFees.taxaMLPerc ?? ''}
+                              onChange={(e) => updateChannelFee(ch.key, { taxaMLPerc: e.target.value }, false)}
+                              style={miniInput}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.67rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>
+                              {ch.key === 'ml' ? 'Taxa/Envio R$' : 'Taxa Fixa R$'}
+                            </label>
+                            <input
+                              type="number"
+                              step="0.25"
+                              value={curFees.taxaFixaEnvio ?? ''}
+                              onChange={(e) => updateChannelFee(ch.key, { taxaFixaEnvio: e.target.value }, false)}
+                              style={miniInput}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.67rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>Embal. R$</label>
+                            <input
+                              type="number"
+                              step="0.25"
+                              value={curFees.custoEmbalagem ?? ''}
+                              onChange={(e) => updateChannelFee(ch.key, { custoEmbalagem: e.target.value }, false)}
+                              style={miniInput}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.67rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>NF %</label>
+                            <input
+                              type="number"
+                              step="0.5"
+                              value={curFees.impostosNF ?? ''}
+                              onChange={(e) => updateChannelFee(ch.key, { impostosNF: e.target.value }, false)}
+                              style={miniInput}
+                            />
+                          </div>
+                        </div>
+
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                           <span>🛡️ Piso (15%): <strong>{fmtBRL(ch.calc.piso15)}</strong></span>
                           <span>🟢 Saudável (30%): <strong>{fmtBRL(ch.calc.saudavel30)}</strong></span>
@@ -1935,13 +2234,28 @@ export default function GeradorAnuncios() {
                               type="number"
                               step="0.01"
                               value={pricingForm[ch.field]}
-                              onChange={(e) => setPricingForm((p) => ({ ...p, [ch.field]: e.target.value }))}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setPricingForm((p) => {
+                                  const next = { ...p, [ch.field]: val };
+                                  if (ch.baseField && parseNumber(val) > 0) {
+                                    next[ch.baseField] = (parseNumber(val) / 0.7).toFixed(2);
+                                  }
+                                  return next;
+                                });
+                              }}
                               style={{ ...inputStyle, fontWeight: 800, fontSize: '1rem' }}
                             />
                             <button
                               type="button"
                               className="btn-outline btn-sm"
-                              onClick={() => setPricingForm((p) => ({ ...p, [ch.field]: ch.calc.saudavel30.toFixed(2) }))}
+                              onClick={() =>
+                                setPricingForm((p) => ({
+                                  ...p,
+                                  [ch.field]: ch.calc.saudavel30.toFixed(2),
+                                  ...(ch.baseField ? { [ch.baseField]: ch.calc.cadastroDe.toFixed(2) } : {}),
+                                }))
+                              }
                               title="Aplicar preço saudável (30%)"
                             >
                               30%
@@ -1963,6 +2277,34 @@ export default function GeradorAnuncios() {
                             />
                           </div>
                         )}
+
+                        {/* Raio-X transparente das taxas descontadas nesta venda */}
+                        <div style={{ padding: '8px 10px', borderRadius: '10px', background: 'var(--bg-primary)', border: '1px dashed var(--border-color)', fontSize: '0.76rem', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                            <span>Peça ({fmtBRL(bd.custoFisico)}) + Embalagem ({fmtBRL(bd.embalagem)})</span>
+                            <strong>-{fmtBRL(bd.custoFisico + bd.embalagem)}</strong>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                            <span>Comissão canal ({ch.calc.fees.taxaMLPerc}%)</span>
+                            <strong style={{ color: '#dc2626' }}>-{fmtBRL(bd.comissaoVal)}</strong>
+                          </div>
+                          {bd.taxaFixaVal > 0 && (
+                            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                              <span>{ch.key === 'ml' ? 'Taxa fixa / Envio ML' : 'Taxa fixa canal'}</span>
+                              <strong style={{ color: '#dc2626' }}>-{fmtBRL(bd.taxaFixaVal)}</strong>
+                            </div>
+                          )}
+                          {bd.impostoVal > 0 && (
+                            <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-secondary)' }}>
+                              <span>Imposto NF ({ch.calc.fees.impostosNF}%)</span>
+                              <strong style={{ color: '#dc2626' }}>-{fmtBRL(bd.impostoVal)}</strong>
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--border-color)', paddingTop: '4px', marginTop: '2px', fontWeight: 800 }}>
+                            <span>Total Taxas de Venda ({bd.totalTaxasPerc.toFixed(1)}%)</span>
+                            <span style={{ color: '#b91c1c' }}>-{fmtBRL(bd.totalTaxasCanal)}</span>
+                          </div>
+                        </div>
 
                         <div
                           style={{
