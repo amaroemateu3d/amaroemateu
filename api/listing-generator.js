@@ -469,9 +469,9 @@ Retorne EXCLUSIVAMENTE JSON válido:
           topCategoryPath = catInfo.path_from_root.map((p) => p.name).join(' > ');
         }
         requiredAttributes = (Array.isArray(attrList) ? attrList : [])
-          .filter((a) => a?.tags?.required || a?.tags?.catalog_required)
-          .filter((a) => !['GTIN', 'ITEM_CONDITION'].includes(a.id))
-          .slice(0, 12)
+          .filter((a) => a?.tags?.required || a?.tags?.catalog_required || a?.tags?.new_required)
+          .filter((a) => !['GTIN', 'ITEM_CONDITION', 'SELLER_PACKAGE_HEIGHT', 'SELLER_PACKAGE_WIDTH', 'SELLER_PACKAGE_LENGTH', 'SELLER_PACKAGE_WEIGHT'].includes(a.id))
+          .slice(0, 14)
           .map((a) => ({
             id: a.id,
             name: a.name,
@@ -503,6 +503,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         pictureUrls = [],
         sku = '',
         attributes = {},
+        packageInfo = {},
         extraAttributes = [],
         publishPaused = true,
       } = body;
@@ -543,6 +544,114 @@ Retorne EXCLUSIVAMENTE JSON válido:
         }
       });
 
+      // Extrai medidas e peso do pacote (SELLER_PACKAGE_*) a partir da FT — exigidos pelo ML!
+      const parseDims = (str) => {
+        const nums = String(str || '')
+          .replace(/,/g, '.')
+          .match(/\d+(?:\.\d+)?/g);
+        if (!nums || nums.length < 3) return null;
+        return nums.slice(0, 3).map((n) => Math.max(1, Math.round(Number(n) || 1)));
+      };
+      const boxDims = parseDims(packageInfo.medidaComCaixa);
+      const itemDims = parseDims(packageInfo.medidaSemCaixa);
+      const pkgL = boxDims ? boxDims[0] : (itemDims ? Math.max(16, itemDims[0] + 4) : 20);
+      const pkgW = boxDims ? boxDims[1] : (itemDims ? Math.max(11, itemDims[1] + 4) : 16);
+      const pkgH = boxDims ? boxDims[2] : (itemDims ? Math.max(4, itemDims[2] + 3) : 10);
+      const rawBoxWeight = Number(String(packageInfo.pesoComCaixa || '').replace(',', '.').replace(/[^0-9.]/g, '')) || 0;
+      const rawItemWeight = Number(String(packageInfo.pesoGramas || '').replace(',', '.').replace(/[^0-9.]/g, '')) || 0;
+      const pkgWeightG = Math.max(50, Math.round(rawBoxWeight > 0 ? rawBoxWeight : (rawItemWeight > 0 ? rawItemWeight + 45 : 150)));
+
+      const ensureAttr = (id, valueObj) => {
+        if (usedIds.has(id)) return;
+        usedIds.add(id);
+        attrList.push({ id, ...valueObj });
+      };
+
+      ensureAttr('SELLER_PACKAGE_LENGTH', { value_name: `${pkgL} cm` });
+      ensureAttr('SELLER_PACKAGE_WIDTH', { value_name: `${pkgW} cm` });
+      ensureAttr('SELLER_PACKAGE_HEIGHT', { value_name: `${pkgH} cm` });
+      ensureAttr('SELLER_PACKAGE_WEIGHT', { value_name: `${pkgWeightG} g` });
+
+      const cleanTitle = clampTitle(title, 60);
+
+      // Busca atributos obrigatórios da categoria no ML e auto-preenche qualquer campo burocrático faltante (ex.: Coleção, Linha, Personagem, Idade, Articulado, Dimensões)
+      const buildSmartAttrValue = (attr) => {
+        const id = String(attr.id || '').toUpperCase();
+        const nameLower = String(attr.name || '').toLowerCase();
+        const vt = String(attr.value_type || '').toLowerCase();
+        const vals = Array.isArray(attr.values) ? attr.values : [];
+
+        if (id === 'COLLECTION' || nameLower.includes('coleç') || nameLower.includes('colec')) {
+          return { value_name: 'A&M 3D Exclusivo' };
+        }
+        if (id === 'LINE' || nameLower === 'linha') {
+          return { value_name: 'Impressão 3D Premium' };
+        }
+        if (id === 'CHARACTER' || id === 'FRANCHISE' || nameLower.includes('personagem') || nameLower.includes('franquia')) {
+          return { value_name: clampTitle(attributes.model || cleanTitle, 40) };
+        }
+        if (id === 'IS_ARTICULATED' || nameLower.includes('articulad')) {
+          const yes = /articulad|flex|drag[ãa]o|esqueleto|caranguejo|dinossauro|t-rex/i.test(cleanTitle);
+          return { value_name: yes ? 'Sim' : 'Não' };
+        }
+        if (id === 'MIN_RECOMMENDED_AGE' || nameLower.includes('idade m')) {
+          return { value_name: '3 anos' };
+        }
+        if (id === 'UNITS_PER_PACK' || id === 'UNITS_PER_PACKAGE' || nameLower.includes('unidades por')) {
+          return { value_name: '1' };
+        }
+        if (vt === 'boolean') {
+          const noOpt = vals.find((v) => /^n[ãa]o$/i.test(v.name));
+          if (noOpt) return { value_id: noOpt.id, value_name: noOpt.name };
+          if (vals[0]) return { value_id: vals[0].id, value_name: vals[0].name };
+          return { value_name: 'Não' };
+        }
+        if (vt === 'number_unit') {
+          const defUnit = attr.default_unit || (attr.allowed_units?.[0]?.id) || 'cm';
+          if (id.includes('WEIGHT') || nameLower.includes('peso')) {
+            return { value_name: `${Math.max(20, Math.round(rawItemWeight || pkgWeightG))} g` };
+          }
+          if (id.includes('HEIGHT') || nameLower.includes('altura')) {
+            return { value_name: `${itemDims ? itemDims[2] : pkgH} ${defUnit}` };
+          }
+          if (id.includes('WIDTH') || nameLower.includes('largura')) {
+            return { value_name: `${itemDims ? itemDims[1] : pkgW} ${defUnit}` };
+          }
+          if (id.includes('DEPTH') || id.includes('LENGTH') || nameLower.includes('comprimento') || nameLower.includes('profundidade')) {
+            return { value_name: `${itemDims ? itemDims[0] : pkgL} ${defUnit}` };
+          }
+          return { value_name: `10 ${defUnit}` };
+        }
+        if (vt === 'number') {
+          return { value_name: '1' };
+        }
+        if (vals.length > 0) {
+          const pref = vals.find((v) => /outro|gen[eé]ric|n[ãa]o se aplica|padr[ãa]o|pla|pl[áa]stico/i.test(v.name));
+          const chosen = pref || vals[0];
+          return { value_id: chosen.id, value_name: chosen.name };
+        }
+        return { value_name: 'A&M 3D' };
+      };
+
+      let catAttrsAll = [];
+      try {
+        const attrResp = await fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(categoryId)}/attributes`, { headers: mlHeaders });
+        if (attrResp.ok) {
+          const list = await attrResp.json().catch(() => []);
+          catAttrsAll = Array.isArray(list) ? list : [];
+          const skipIds = new Set(['GTIN', 'ITEM_CONDITION', 'PACKAGE_HEIGHT', 'PACKAGE_WIDTH', 'PACKAGE_LENGTH', 'PACKAGE_WEIGHT']);
+          for (const a of catAttrsAll) {
+            if (!a?.id || usedIds.has(a.id) || skipIds.has(a.id)) continue;
+            const tags = a.tags || {};
+            if (tags.required || tags.catalog_required || tags.new_required) {
+              ensureAttr(a.id, buildSmartAttrValue(a));
+            }
+          }
+        }
+      } catch {
+        // segue normalmente
+      }
+
       // Detecta se a conta do vendedor já opera no novo modelo User Products (exige family_name)
       let isUserProductSeller = false;
       try {
@@ -557,7 +666,6 @@ Retorne EXCLUSIVAMENTE JSON válido:
         // segue com fallback automático abaixo
       }
 
-      const cleanTitle = clampTitle(title, 60);
       const basePayload = {
         category_id: String(categoryId).trim(),
         price: Number(numPrice.toFixed(2)),
@@ -577,36 +685,58 @@ Retorne EXCLUSIVAMENTE JSON válido:
         basePayload.seller_custom_field = String(sku).trim();
       }
 
-      // Estratégia resiliente: User Products usa family_name (sem title); legado usa title;
-      // se uma categoria específica pedir ambos ou o inverso, tenta automaticamente o fallback!
-      const payloadAttempts = isUserProductSeller
-        ? [
-            { ...basePayload, family_name: cleanTitle },
-            { ...basePayload, family_name: cleanTitle, title: cleanTitle },
-          ]
-        : [
-            { ...basePayload, title: cleanTitle },
-            { ...basePayload, family_name: cleanTitle },
-            { ...basePayload, family_name: cleanTitle, title: cleanTitle },
-          ];
+      const tryCreateItem = async (payloadBase) => {
+        const attempts = isUserProductSeller
+          ? [
+              { ...payloadBase, family_name: cleanTitle },
+              { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
+            ]
+          : [
+              { ...payloadBase, title: cleanTitle },
+              { ...payloadBase, family_name: cleanTitle },
+              { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
+            ];
 
-      let createResp = null;
-      let created = {};
-      for (let i = 0; i < payloadAttempts.length; i++) {
-        createResp = await fetch('https://api.mercadolibre.com/items', {
-          method: 'POST',
-          headers: mlHeaders,
-          body: JSON.stringify(payloadAttempts[i]),
-        });
-        created = await createResp.json().catch(() => ({}));
-        if (createResp.ok && created?.id) break;
+        let resp = null;
+        let data = {};
+        for (let i = 0; i < attempts.length; i++) {
+          resp = await fetch('https://api.mercadolibre.com/items', {
+            method: 'POST',
+            headers: mlHeaders,
+            body: JSON.stringify(attempts[i]),
+          });
+          data = await resp.json().catch(() => ({}));
+          if (resp.ok && data?.id) break;
+          const errBlob = JSON.stringify(data || {}).toLowerCase();
+          const isTitleFamilyError =
+            errBlob.includes('family_name') ||
+            errBlob.includes('title') ||
+            errBlob.includes('user_product');
+          if (!isTitleFamilyError) break;
+        }
+        return { resp, data };
+      };
 
-        const errBlob = JSON.stringify(created || {}).toLowerCase();
-        const isTitleFamilyError =
-          errBlob.includes('family_name') ||
-          errBlob.includes('title') ||
-          errBlob.includes('user_product');
-        if (!isTitleFamilyError) break;
+      let { resp: createResp, data: created } = await tryCreateItem(basePayload);
+
+      // Se o ML ainda reclamar de algum atributo condicional obrigatório (ex.: "Coleção" / "Personagem"), preenche automaticamente e tenta +1 vez!
+      if ((!createResp?.ok || !created?.id) && catAttrsAll.length > 0 && Array.isArray(created?.cause)) {
+        const causeText = created.cause.map((c) => `${c.code || ''} ${c.message || ''}`).join(' ').toLowerCase();
+        let addedExtra = false;
+        for (const a of catAttrsAll) {
+          if (!a?.id || usedIds.has(a.id)) continue;
+          const idLow = String(a.id).toLowerCase();
+          const nameLow = String(a.name || '').toLowerCase();
+          if (causeText.includes(idLow) || (nameLow.length >= 3 && causeText.includes(nameLow))) {
+            ensureAttr(a.id, buildSmartAttrValue(a));
+            addedExtra = true;
+          }
+        }
+        if (addedExtra) {
+          const retry = await tryCreateItem({ ...basePayload, attributes: attrList });
+          createResp = retry.resp;
+          created = retry.data;
+        }
       }
 
       if (!createResp?.ok || !created?.id) {

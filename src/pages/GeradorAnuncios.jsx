@@ -1209,6 +1209,12 @@ export default function GeradorAnuncios() {
             material: copyForm.material,
             color: copyForm.color,
           },
+          packageInfo: {
+            medidaComCaixa: ftForm.medidaComCaixa,
+            medidaSemCaixa: ftForm.medidaSemCaixa,
+            pesoComCaixa: ftForm.pesoComCaixa,
+            pesoGramas: ftForm.pesoGramas,
+          },
           extraAttributes: extraAttrsArr,
           publishPaused: mlPublishPaused,
         }),
