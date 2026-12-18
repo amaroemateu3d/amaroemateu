@@ -543,8 +543,22 @@ Retorne EXCLUSIVAMENTE JSON válido:
         }
       });
 
-      const itemPayload = {
-        title: clampTitle(title, 60),
+      // Detecta se a conta do vendedor já opera no novo modelo User Products (exige family_name)
+      let isUserProductSeller = false;
+      try {
+        const meResp = await fetch('https://api.mercadolibre.com/users/me', { headers: mlHeaders });
+        if (meResp.ok) {
+          const meData = await meResp.json().catch(() => ({}));
+          if (Array.isArray(meData?.tags) && meData.tags.includes('user_product_seller')) {
+            isUserProductSeller = true;
+          }
+        }
+      } catch {
+        // segue com fallback automático abaixo
+      }
+
+      const cleanTitle = clampTitle(title, 60);
+      const basePayload = {
         category_id: String(categoryId).trim(),
         price: Number(numPrice.toFixed(2)),
         currency_id: 'BRL',
@@ -552,7 +566,6 @@ Retorne EXCLUSIVAMENTE JSON válido:
         buying_mode: 'buy_it_now',
         condition: 'new',
         listing_type_id: listingTypeId || 'gold_special',
-        seller_custom_field: String(sku || '').trim() || undefined,
         pictures: cleanPics.slice(0, 10).map((source) => ({ source })),
         attributes: attrList,
         sale_terms: [
@@ -560,18 +573,47 @@ Retorne EXCLUSIVAMENTE JSON válido:
           { id: 'WARRANTY_TIME', value_name: '30 dias' },
         ],
       };
+      if (sku && String(sku).trim()) {
+        basePayload.seller_custom_field = String(sku).trim();
+      }
 
-      const createResp = await fetch('https://api.mercadolibre.com/items', {
-        method: 'POST',
-        headers: mlHeaders,
-        body: JSON.stringify(itemPayload),
-      });
-      const created = await createResp.json().catch(() => ({}));
-      if (!createResp.ok || !created?.id) {
+      // Estratégia resiliente: User Products usa family_name (sem title); legado usa title;
+      // se uma categoria específica pedir ambos ou o inverso, tenta automaticamente o fallback!
+      const payloadAttempts = isUserProductSeller
+        ? [
+            { ...basePayload, family_name: cleanTitle },
+            { ...basePayload, family_name: cleanTitle, title: cleanTitle },
+          ]
+        : [
+            { ...basePayload, title: cleanTitle },
+            { ...basePayload, family_name: cleanTitle },
+            { ...basePayload, family_name: cleanTitle, title: cleanTitle },
+          ];
+
+      let createResp = null;
+      let created = {};
+      for (let i = 0; i < payloadAttempts.length; i++) {
+        createResp = await fetch('https://api.mercadolibre.com/items', {
+          method: 'POST',
+          headers: mlHeaders,
+          body: JSON.stringify(payloadAttempts[i]),
+        });
+        created = await createResp.json().catch(() => ({}));
+        if (createResp.ok && created?.id) break;
+
+        const errBlob = JSON.stringify(created || {}).toLowerCase();
+        const isTitleFamilyError =
+          errBlob.includes('family_name') ||
+          errBlob.includes('title') ||
+          errBlob.includes('user_product');
+        if (!isTitleFamilyError) break;
+      }
+
+      if (!createResp?.ok || !created?.id) {
         const causes = Array.isArray(created?.cause)
           ? created.cause.map((c) => c.message || c.code).filter(Boolean).join(' | ')
           : '';
-        return res.status(createResp.status || 400).json({
+        return res.status(createResp?.status || 400).json({
           ok: false,
           error: `${created?.message || 'Erro ao criar anúncio no Mercado Livre'}${causes ? ` — ${causes}` : ''}`,
           raw: created,
