@@ -3,7 +3,7 @@ import { Outlet, NavLink, Link } from 'react-router-dom';
 import {
   LayoutDashboard, Calculator,
   ShoppingCart, TrendingDown, ClipboardList, BarChart3,
-  Download, LogOut, Users, Package, Search, Wallet, Type, Bot, Megaphone, Rocket
+  Download, LogOut, Users, Package, Search, Wallet, Type, Bot, Megaphone, Rocket, Radar
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import './AppLayout.css';
@@ -87,6 +87,11 @@ export default function AppLayout() {
           <NavLink to="/pesquisa-ecommerce" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
             <Search size={20} />
             <span>Pesquisa E-commerce</span>
+          </NavLink>
+
+          <NavLink to="/radar-metas" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
+            <Radar size={20} style={{ color: '#0ea5e9' }} />
+            <span>Radar &amp; Metas 12M</span>
           </NavLink>
 
           <NavLink to="/resumo" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
