@@ -146,6 +146,7 @@ export default function GeradorAnuncios() {
   const [loading, setLoading] = useState(true);
   const [step, setStep] = useState(1); // 1..5
   const [lightbox, setLightbox] = useState(null);
+  const [recoveredBanner, setRecoveredBanner] = useState('');
 
   // Dados carregados do Supabase
   const [ftsList, setFtsList] = useState([]);
@@ -320,8 +321,8 @@ export default function GeradorAnuncios() {
       setChannelDefaults(defs);
       setGeminiApiKey(String(defs.marketing_config?.geminiApiKey || '').trim());
 
-      // Se veio ?ft=FT-XXX pela URL (atalho do Cadastro de FTs), já seleciona automaticamente!
-      const urlFt = searchParams.get('ft');
+      // Se veio ?ft=FT-XXX pela URL (ou existe último rascunho ativo), já restaura automaticamente!
+      const urlFt = searchParams.get('ft') || localStorage.getItem('am3d_gerador_last_ft') || '';
       if (urlFt) {
         const found = fts.find((f) => f.id === urlFt);
         if (found) {
@@ -392,10 +393,68 @@ export default function GeradorAnuncios() {
     [ftsList, selectedFtId]
   );
 
+  // Sobe imediatamente um blob gerado para o Supabase Storage (backup automático na nuvem!)
+  const uploadSinglePhotoToCloud = async (blob, ftIdArg, suffix = 'ia') => {
+    try {
+      const ftSlug = String(ftIdArg || selectedFtId || 'novo').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const path = `${empresaId}/${ftSlug}/anuncio_${Date.now()}_${suffix}.jpg`;
+      const { error: upErr } = await supabase.storage
+        .from('produtos')
+        .upload(path, blob, { contentType: 'image/jpeg', upsert: true });
+      if (upErr) return null;
+      const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+      return pubData?.publicUrl || null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Recupera fotos já salvas na nuvem para esta FT (ex.: se o usuário saiu da tela ou deu F5!)
+  const fetchCloudPhotosForFt = async (ftIdArg) => {
+    try {
+      const ftSlug = String(ftIdArg || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (!ftSlug) return [];
+      const folder = `${empresaId}/${ftSlug}`;
+      const { data: files, error } = await supabase.storage
+        .from('produtos')
+        .list(folder, { limit: 30, sortBy: { column: 'created_at', order: 'asc' } });
+      if (error || !Array.isArray(files)) return [];
+      return files
+        .filter((f) => f?.name && /\.(jpg|jpeg|png|webp)$/i.test(f.name))
+        .map((f, idx) => {
+          const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(`${folder}/${f.name}`);
+          const url = pubData?.publicUrl || '';
+          return {
+            id: `cloud_${f.name}`,
+            label: `Foto Salva na Nuvem ${idx + 1}`,
+            mode: idx === 0 ? 'white_bg' : 'lifestyle',
+            isAi: true,
+            prompt: '',
+            dataUrl: url,
+            blob: null,
+            publicUrl: url,
+          };
+        })
+        .filter((p) => Boolean(p.publicUrl));
+    } catch {
+      return [];
+    }
+  };
+
+  const clearDraftForCurrentFt = () => {
+    if (!selectedFtId) return;
+    localStorage.removeItem(`am3d_gerador_draft_${selectedFtId}`);
+    setRecoveredBanner('');
+  };
+
   const hydrateFromFt = (ftObj, ovMapArg = overridesMap, listingsArg = listingsList, defsArg = channelDefaults) => {
     if (!ftObj) return;
     setCreatingNewFt(false);
     setSelectedFtId(ftObj.id);
+    setRecoveredBanner('');
+    try {
+      localStorage.setItem('am3d_gerador_last_ft', ftObj.id);
+    } catch {}
     const d = ftObj.data || {};
     const siteOv = ovMapArg.site?.[ftObj.id] || {};
     const mlOv = ovMapArg.ml?.[ftObj.id] || {};
@@ -468,13 +527,52 @@ export default function GeradorAnuncios() {
     const pMl = solveChannelPrices(d, effMl, 'ml');
     const pShopee = solveChannelPrices(d, effShopee, 'shopee');
 
-    setPricingForm({
+    const defaultPricing = {
       sitePrice: String(parseNumber(siteOv.precoVendaManual) > 0 ? parseNumber(siteOv.precoVendaManual).toFixed(2) : pSite.saudavel30.toFixed(2)),
       mlPrice: String(parseNumber(mlOv.precoVendaManual) > 0 ? parseNumber(mlOv.precoVendaManual).toFixed(2) : pMl.saudavel30.toFixed(2)),
       mlBasePrice: String(pMl.cadastroDe.toFixed(2)),
       shopeePrice: String(parseNumber(shopeeOv.precoVendaManual) > 0 ? parseNumber(shopeeOv.precoVendaManual).toFixed(2) : pShopee.saudavel30.toFixed(2)),
       shopeeBasePrice: String(pShopee.cadastroDe.toFixed(2)),
       stockQty: String(Math.max(1, Number(ftObj.estoque || 5))),
+    };
+    setPricingForm(defaultPricing);
+
+    // 1) Restaura rascunho automático salvo no navegador para esta FT (se existir!)
+    let restoredPhotos = [];
+    try {
+      const rawDraft = localStorage.getItem(`am3d_gerador_draft_${ftObj.id}`);
+      if (rawDraft) {
+        const draft = JSON.parse(rawDraft);
+        if (draft?.copyForm) setCopyForm((prev) => ({ ...prev, ...draft.copyForm }));
+        if (Array.isArray(draft?.mlTitleOptions)) setMlTitleOptions(draft.mlTitleOptions);
+        if (Array.isArray(draft?.shopeeTitleOptions)) setShopeeTitleOptions(draft.shopeeTitleOptions);
+        if (draft?.channelFees) setChannelFees(draft.channelFees);
+        if (draft?.pricingForm) setPricingForm((prev) => ({ ...prev, ...draft.pricingForm }));
+        if (draft?.mlCategoryQuery) setMlCategoryQuery(draft.mlCategoryQuery);
+        if (draft?.selectedMlCatId) setSelectedMlCatId(draft.selectedMlCatId);
+        if (Array.isArray(draft?.finalPhotos) && draft.finalPhotos.length > 0) {
+          restoredPhotos = draft.finalPhotos.filter((p) => p?.publicUrl);
+          setFinalPhotos(restoredPhotos);
+        }
+        if (draft?.step && draft.step >= 2 && draft.step <= 5) {
+          setStep(draft.step);
+        }
+        setRecoveredBanner(`💾 Rascunho de ${ftObj.id} restaurado automaticamente onde você parou!`);
+      }
+    } catch {}
+
+    // 2) Busca também fotos já salvas no Supabase Storage (nuvem) para esta FT!
+    fetchCloudPhotosForFt(ftObj.id).then((cloudPhotos) => {
+      if (!cloudPhotos.length) return;
+      setFinalPhotos((prev) => {
+        const seen = new Set(prev.map((p) => p.publicUrl).filter(Boolean));
+        const missing = cloudPhotos.filter((cp) => !seen.has(cp.publicUrl));
+        if (!missing.length) return prev;
+        setRecoveredBanner(
+          `☁️ ${cloudPhotos.length} foto(s) IA de ${ftObj.id} recuperadas automaticamente da nuvem!`
+        );
+        return [...prev, ...missing];
+      });
     });
   };
 
@@ -748,15 +846,16 @@ export default function GeradorAnuncios() {
           throw new Error(data.error || `Falha ao gerar ${slot.label}`);
         }
         const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
+        const cloudUrl = await uploadSinglePhotoToCloud(squareBlob, selectedFtId || ftForm.indiceFt, slot.key);
         created.push({
           id: `gen_${slot.key}_${Date.now()}`,
           label: slot.label,
           mode: slot.key,
           isAi: true,
           prompt: aiSlotPrompts[slot.key] || '',
-          dataUrl: URL.createObjectURL(squareBlob),
+          dataUrl: cloudUrl || URL.createObjectURL(squareBlob),
           blob: squareBlob,
-          publicUrl: null,
+          publicUrl: cloudUrl,
         });
       }
 
@@ -772,15 +871,16 @@ export default function GeradorAnuncios() {
           material: ftForm.material,
           cor: ftForm.coresText,
         });
+        const infoCloudUrl = await uploadSinglePhotoToCloud(info.blob, selectedFtId || ftForm.indiceFt, 'info');
         created.push({
           id: `info_${Date.now()}`,
           label: 'Infográfico — Medidas & Especificações (Grátis)',
           mode: 'infographic',
           isAi: false,
           prompt: '',
-          dataUrl: info.dataUrl,
+          dataUrl: infoCloudUrl || info.dataUrl,
           blob: info.blob,
-          publicUrl: null,
+          publicUrl: infoCloudUrl,
         });
       }
 
@@ -816,10 +916,11 @@ export default function GeradorAnuncios() {
       const data = await resp.json();
       if (!resp.ok || !data.ok || !data.dataUrl) throw new Error(data.error || 'Erro ao refazer foto.');
       const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
+      const cloudUrl = await uploadSinglePhotoToCloud(squareBlob, selectedFtId || ftForm.indiceFt, `${photo.mode}_ref`);
       setFinalPhotos((prev) =>
         prev.map((p) =>
           p.id === photo.id
-            ? { ...p, dataUrl: URL.createObjectURL(squareBlob), blob: squareBlob, prompt: nextPrompt, publicUrl: null }
+            ? { ...p, dataUrl: cloudUrl || URL.createObjectURL(squareBlob), blob: squareBlob, prompt: nextPrompt, publicUrl: cloudUrl }
             : p
         )
       );
@@ -1270,6 +1371,40 @@ export default function GeradorAnuncios() {
     };
   }, [selectedFtObj, ftForm, channelFees, pricingForm]);
 
+  // Salva rascunho automático no navegador sempre que houver alteração na FT em andamento
+  useEffect(() => {
+    if (loading || !selectedFtId) return;
+    try {
+      const serializablePhotos = finalPhotos
+        .filter((p) => Boolean(p?.publicUrl))
+        .map((p) => ({
+          id: p.id,
+          label: p.label,
+          mode: p.mode,
+          isAi: Boolean(p.isAi),
+          prompt: p.prompt || '',
+          dataUrl: p.publicUrl,
+          blob: null,
+          publicUrl: p.publicUrl,
+        }));
+      const draftPayload = {
+        step,
+        copyForm,
+        mlTitleOptions,
+        shopeeTitleOptions,
+        pricingForm,
+        channelFees,
+        mlCategoryQuery,
+        selectedMlCatId,
+        finalPhotos: serializablePhotos,
+        savedAt: Date.now(),
+      };
+      localStorage.setItem(`am3d_gerador_draft_${selectedFtId}`, JSON.stringify(draftPayload));
+    } catch {
+      // ignora se localStorage estiver cheio
+    }
+  }, [loading, selectedFtId, step, copyForm, mlTitleOptions, shopeeTitleOptions, pricingForm, channelFees, mlCategoryQuery, selectedMlCatId, finalPhotos]);
+
   const goToStep = (n) => {
     if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
     setStep(n);
@@ -1308,6 +1443,35 @@ export default function GeradorAnuncios() {
           </span>
         </div>
       </div>
+
+      {/* Aviso de rascunho / fotos recuperadas da nuvem */}
+      {recoveredBanner && (
+        <div
+          style={{
+            padding: '0.7rem 1rem',
+            borderRadius: '12px',
+            background: 'rgba(16,185,129,0.12)',
+            border: '1px solid rgba(16,185,129,0.35)',
+            color: '#047857',
+            fontSize: '0.84rem',
+            fontWeight: 700,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '10px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>{recoveredBanner}</span>
+          <button
+            type="button"
+            onClick={clearDraftForCurrentFt}
+            style={{ background: 'transparent', border: 'none', color: '#047857', fontWeight: 800, cursor: 'pointer', fontSize: '0.78rem', textDecoration: 'underline' }}
+          >
+            Dispensar aviso
+          </button>
+        </div>
+      )}
 
       {/* Barra de 5 Passos Clicáveis */}
       <div className="card" style={{ padding: '0.85rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '10px' }}>
@@ -2518,10 +2682,10 @@ export default function GeradorAnuncios() {
                 <button
                   type="button"
                   className="btn-primary"
-                  onClick={() => navigate('/marketing-ia')}
+                  onClick={() => window.open('/marketing-ia', '_blank', 'noopener,noreferrer')}
                   style={{ background: 'linear-gradient(135deg, #ec4899, #7c3aed)', border: 'none', padding: '0.8rem 1.4rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
                 >
-                  <Megaphone size={17} /> 📸 Já Criar Post / Reels no Marketing &amp; Insta IA →
+                  <Megaphone size={17} /> 📸 Criar Post / Reels no Marketing &amp; Insta IA (Nova Aba) ↗
                 </button>
               </div>
             </div>
