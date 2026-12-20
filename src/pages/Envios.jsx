@@ -1,0 +1,1080 @@
+import { useState, useEffect, useMemo } from 'react';
+import {
+  Truck, Printer, RefreshCw, CalendarClock, CheckCircle2, FileWarning,
+  Package, ClipboardList, ExternalLink, AlertCircle, CheckSquare, Square,
+  Layers, Clock, MapPin, Sparkles
+} from 'lucide-react';
+import { supabase } from '../supabaseClient';
+import { useAuth } from '../contexts/AuthContext';
+
+const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
+
+const fmtBRL = (v) =>
+  Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+const formatDateBR = (isoDate) => {
+  if (!isoDate) return '—';
+  const s = String(isoDate).slice(0, 10);
+  const parts = s.split('-');
+  if (parts.length !== 3) return s;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+};
+
+const formatDateTimeBR = (raw) => {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return formatDateBR(raw);
+  return d.toLocaleString('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
+
+const CHANNEL_META = {
+  ml: { label: 'Mercado Livre', badge: '🟡 ML', color: '#ca8a04', bg: 'rgba(234,179,8,0.14)', border: 'rgba(234,179,8,0.4)' },
+  shopee: { label: 'Shopee', badge: '🟠 Shopee', color: '#ea580c', bg: 'rgba(249,115,22,0.14)', border: 'rgba(249,115,22,0.4)' },
+  site: { label: 'Site Oficial', badge: '🌐 Site', color: '#7c3aed', bg: 'rgba(124,58,237,0.12)', border: 'rgba(124,58,237,0.35)' },
+};
+
+export default function Envios() {
+  const { profile, session } = useAuth();
+  const empresaId = profile?.empresa_id || DEFAULT_EMPRESA_ID;
+
+  const [loading, setLoading] = useState(true);
+  const [shipments, setShipments] = useState([]);
+  const [summary, setSummary] = useState({
+    readyTodayCount: 0,
+    futureCount: 0,
+    printedCount: 0,
+    invoicePendingCount: 0,
+    nextReleaseDate: '',
+    byChannel: { ml: 0, shopee: 0, site: 0 },
+  });
+  const [warnings, setWarnings] = useState([]);
+  const [updatedAt, setUpdatedAt] = useState('');
+
+  // Filtros e preferências de impressão (padrão confirmado: Térmica 10x15!)
+  const [activeBucket, setActiveBucket] = useState('ready_today'); // 'ready_today' | 'future' | 'printed' | 'invoice_pending'
+  const [channelFilter, setChannelFilter] = useState('all'); // 'all' | 'ml' | 'shopee' | 'site'
+  const [printerFormat, setPrinterFormat] = useState(() => localStorage.getItem('am3d_label_format') || 'thermal'); // 'thermal' | 'a4' | 'zpl2'
+  const [selectedUids, setSelectedUids] = useState([]);
+  const [busyUid, setBusyUid] = useState('');
+  const [batchBusy, setBatchBusy] = useState('');
+  const [showPickingList, setShowPickingList] = useState(false);
+  const [toast, setToast] = useState('');
+
+  // Rastreia etiquetas Shopee/Site impressas hoje no navegador (para facilitar reimpressão)
+  const [locallyPrinted, setLocallyPrinted] = useState(() => {
+    try {
+      const saved = localStorage.getItem('am3d_printed_today');
+      const parsed = saved ? JSON.parse(saved) : {};
+      const todayKey = new Date().toISOString().slice(0, 10);
+      return parsed.date === todayKey ? (parsed.uids || []) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const showToast = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 3600);
+  };
+
+  const markLocallyPrinted = (uids = []) => {
+    setLocallyPrinted((prev) => {
+      const next = Array.from(new Set([...prev, ...uids]));
+      try {
+        localStorage.setItem(
+          'am3d_printed_today',
+          JSON.stringify({ date: new Date().toISOString().slice(0, 10), uids: next })
+        );
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleChangeFormat = (fmt) => {
+    setPrinterFormat(fmt);
+    try {
+      localStorage.setItem('am3d_label_format', fmt);
+    } catch {}
+  };
+
+  const loadShipments = async () => {
+    setLoading(true);
+    try {
+      const resp = await fetch('/api/shipping-labels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'list_pending', empresaId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || 'Erro ao buscar envios pendentes.');
+      }
+      setShipments(Array.isArray(data.shipments) ? data.shipments : []);
+      if (data.summary) setSummary(data.summary);
+      setWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+      setUpdatedAt(data.updatedAt || new Date().toISOString());
+      setSelectedUids([]);
+    } catch (err) {
+      setWarnings([err?.message || String(err)]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadShipments();
+  }, [empresaId]);
+
+  // Classifica buckets considerando etiquetas recém-impressas na sessão
+  const classifiedShipments = useMemo(() => {
+    return shipments.map((s) => {
+      if (s.bucket === 'ready_today' && s.platform === 'shopee' && !s.needsArrange && locallyPrinted.includes(s.uid)) {
+        return { ...s, printedLocally: true };
+      }
+      return s;
+    });
+  }, [shipments, locallyPrinted]);
+
+  const filteredList = useMemo(() => {
+    return classifiedShipments.filter((s) => {
+      if (activeBucket === 'printed') {
+        if (s.bucket !== 'printed' && !s.printedLocally) return false;
+      } else if (s.bucket !== activeBucket) {
+        return false;
+      }
+      if (channelFilter !== 'all' && s.platform !== channelFilter) return false;
+      return true;
+    });
+  }, [classifiedShipments, activeBucket, channelFilter]);
+
+  // Lista de Separação (Picking List) consolidada da aba atual
+  const pickingList = useMemo(() => {
+    const map = new Map();
+    for (const ship of filteredList) {
+      for (const it of ship.items || []) {
+        const key = `${it.ft_id || it.sku || it.title}__${it.variation || ''}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            key,
+            ft_id: it.ft_id || '',
+            sku: it.sku || '',
+            title: it.title || '',
+            variation: it.variation || '',
+            thumbnail: it.thumbnail || '',
+            totalQty: 0,
+            ordersCount: 0,
+          });
+        }
+        const entry = map.get(key);
+        entry.totalQty += Math.max(1, Number(it.quantity || 1));
+        entry.ordersCount += 1;
+        if (!entry.thumbnail && it.thumbnail) entry.thumbnail = it.thumbnail;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty);
+  }, [filteredList]);
+
+  const toggleSelect = (uid) => {
+    setSelectedUids((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid]
+    );
+  };
+
+  const selectAllVisibleChannel = (plat) => {
+    const ids = filteredList
+      .filter((s) => s.platform === plat && s.canPrintNow)
+      .map((s) => s.uid);
+    setSelectedUids(ids);
+  };
+
+  // Abre blob PDF retornado pelo servidor em nova aba para impressão direta na 10x15
+  const openBinaryLabelResponse = async (resp, fallbackFilename) => {
+    const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || ct.includes('application/json')) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData?.error || `Erro HTTP ${resp.status} ao gerar etiqueta.`);
+    }
+    const blob = await resp.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    if (ct.includes('application/pdf')) {
+      const win = window.open(blobUrl, '_blank', 'noopener');
+      if (!win) {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = fallbackFilename;
+        a.click();
+      }
+    } else {
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = fallbackFilename;
+      a.click();
+    }
+  };
+
+  // Imprimir 1 ou várias etiquetas do Mercado Livre
+  const handlePrintMl = async (mlShipments = []) => {
+    if (!mlShipments.length) return;
+    const isBatch = mlShipments.length > 1;
+    if (isBatch) setBatchBusy('ml');
+    else setBusyUid(mlShipments[0].uid);
+
+    try {
+      const ids = mlShipments.map((s) => s.shipmentId).filter(Boolean);
+      const mlFmt = printerFormat === 'zpl2' ? 'zpl2' : 'pdf';
+      const resp = await fetch('/api/shipping-labels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ml_label',
+          empresaId,
+          shipmentIds: ids,
+          format: mlFmt,
+        }),
+      });
+      await openBinaryLabelResponse(
+        resp,
+        mlFmt === 'zpl2' ? `etiquetas_ml_zpl_${Date.now()}.zip` : `etiquetas_ml_10x15_${Date.now()}.pdf`
+      );
+      showToast(`🖨️ ${ids.length} etiqueta(s) do Mercado Livre aberta(s) para impressão!`);
+      // Recarrega em background após 2s para mover para "Já Impressos"
+      setTimeout(() => loadShipments(), 2200);
+    } catch (err) {
+      alert('Erro ao gerar etiqueta ML: ' + (err?.message || err));
+    } finally {
+      setBusyUid('');
+      setBatchBusy('');
+    }
+  };
+
+  // Organizar Envio (Ponto de Entrega) + Imprimir 1 ou várias etiquetas da Shopee (10x15 / A4)
+  const handlePrintShopee = async (shopeeShipments = []) => {
+    if (!shopeeShipments.length) return;
+    const isBatch = shopeeShipments.length > 1;
+    if (isBatch) setBatchBusy('shopee');
+    else setBusyUid(shopeeShipments[0].uid);
+
+    try {
+      const resp = await fetch('/api/shipping-labels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'shopee_label',
+          empresaId,
+          format: printerFormat === 'a4' ? 'a4' : 'thermal',
+          orders: shopeeShipments.map((s) => ({
+            order_sn: s.orderId,
+            package_number: s.packageNumber,
+            trackingNumber: s.trackingNumber,
+            status: s.status,
+            needsArrange: s.needsArrange,
+          })),
+        }),
+      });
+      await openBinaryLabelResponse(resp, `etiquetas_shopee_10x15_${Date.now()}.pdf`);
+      markLocallyPrinted(shopeeShipments.map((s) => s.uid));
+      showToast(`🖨️ ${shopeeShipments.length} etiqueta(s) 10×15 da Shopee gerada(s) com sucesso!`);
+      setTimeout(() => loadShipments(), 2500);
+    } catch (err) {
+      alert('Erro ao gerar etiqueta Shopee: ' + (err?.message || err));
+    } finally {
+      setBusyUid('');
+      setBatchBusy('');
+    }
+  };
+
+  // Site Oficial (Melhor Envio)
+  const handleSiteLabel = async (ship) => {
+    if (ship.labelUrl) {
+      window.open(ship.labelUrl, '_blank', 'noopener,noreferrer');
+      markLocallyPrinted([ship.uid]);
+      return;
+    }
+    setBusyUid(ship.uid);
+    try {
+      const accessToken = session?.access_token || '';
+      const resp = await fetch('https://aem3d.com.br/api/etiqueta', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: JSON.stringify({ pedidoId: ship.sitePedidoUuid }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.etiqueta_url) {
+        throw new Error(data?.error || 'Não foi possível gerar a etiqueta Melhor Envio.');
+      }
+      window.open(data.etiqueta_url, '_blank', 'noopener,noreferrer');
+      markLocallyPrinted([ship.uid]);
+      showToast('✅ Etiqueta Melhor Envio gerada e aberta!');
+      loadShipments();
+    } catch (err) {
+      alert('Erro na etiqueta do Site (Melhor Envio): ' + (err?.message || err));
+    } finally {
+      setBusyUid('');
+    }
+  };
+
+  const handleMarkSiteShipped = async (ship) => {
+    if (!window.confirm(`Marcar o pedido do Site ${ship.orderId} como ENVIADO?`)) return;
+    setBusyUid(ship.uid);
+    try {
+      const { error } = await supabase
+        .from('loja_pedidos')
+        .update({ status: 'enviado', updated_at: new Date().toISOString() })
+        .eq('id', ship.sitePedidoUuid);
+      if (error) throw error;
+      showToast(`✅ Pedido ${ship.orderId} marcado como enviado!`);
+      loadShipments();
+    } catch (err) {
+      alert('Erro ao atualizar pedido do site: ' + (err?.message || err));
+    } finally {
+      setBusyUid('');
+    }
+  };
+
+  // Imprime a Lista de Separação (Picking List) limpa
+  const handlePrintPickingList = () => {
+    const win = window.open('', '_blank', 'width=720,height=900');
+    if (!win) return;
+    const rowsHtml = pickingList
+      .map(
+        (p) => `
+        <tr>
+          <td style="padding:8px;border-bottom:1px solid #ddd;font-weight:800;font-size:15px;text-align:center;">${p.totalQty}x</td>
+          <td style="padding:8px;border-bottom:1px solid #ddd;font-weight:700;">${p.ft_id || p.sku || '—'}</td>
+          <td style="padding:8px;border-bottom:1px solid #ddd;">${p.title}${p.variation ? ` <br/><strong style="color:#7c3aed;">Var: ${p.variation}</strong>` : ''}</td>
+          <td style="padding:8px;border-bottom:1px solid #ddd;text-align:center;">[ &nbsp; ]</td>
+        </tr>`
+      )
+      .join('');
+    win.document.write(`
+      <html>
+        <head><title>Lista de Separação A&M 3D</title></head>
+        <body style="font-family:Arial,sans-serif;padding:20px;color:#0f172a;">
+          <h2 style="margin:0 0 4px;">📦 Lista de Separação — A&M 3D</h2>
+          <p style="margin:0 0 14px;color:#475569;font-size:13px;">Gerado em ${new Date().toLocaleString('pt-BR')} • ${filteredList.length} pacote(s) • ${pickingList.reduce((s, p) => s + p.totalQty, 0)} peça(s)</p>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead>
+              <tr style="background:#f1f5f9;text-align:left;">
+                <th style="padding:8px;text-align:center;">Qtd</th>
+                <th style="padding:8px;">FT / SKU</th>
+                <th style="padding:8px;">Produto / Cor</th>
+                <th style="padding:8px;text-align:center;">OK</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+          <script>window.onload = () => window.print();</script>
+        </body>
+      </html>
+    `);
+    win.document.close();
+  };
+
+  const selectedMl = filteredList.filter((s) => selectedUids.includes(s.uid) && s.platform === 'ml' && s.canPrintNow);
+  const selectedShopee = filteredList.filter((s) => selectedUids.includes(s.uid) && s.platform === 'shopee' && s.canPrintNow);
+
+  const readyMlAll = filteredList.filter((s) => s.platform === 'ml' && s.canPrintNow);
+  const readyShopeeAll = filteredList.filter((s) => s.platform === 'shopee' && s.canPrintNow);
+
+  const cardStyle = {
+    background: 'var(--bg-secondary)',
+    border: '1px solid var(--border-color)',
+    borderRadius: '14px',
+    padding: '1.1rem',
+  };
+
+  return (
+    <div style={{ width: '100%', maxWidth: '1460px', margin: '0 auto', paddingBottom: '3rem' }}>
+      {toast && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: '1.5rem',
+            right: '1.5rem',
+            zIndex: 9999,
+            background: '#0f172a',
+            color: '#fff',
+            padding: '0.78rem 1.2rem',
+            borderRadius: '12px',
+            boxShadow: '0 10px 30px rgba(0,0,0,0.3)',
+            fontSize: '0.88rem',
+            fontWeight: 700,
+          }}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Cabeçalho */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.1rem' }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: '1.55rem', display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+            <Truck size={26} style={{ color: '#0ea5e9' }} />
+            Central de Envios &amp; Etiquetas
+          </h1>
+          <p style={{ margin: '0.2rem 0 0', color: 'var(--text-secondary)', fontSize: '0.86rem' }}>
+            Mercado Livre + Shopee (Ponto de Entrega) + Site Oficial • Padrão: <strong>Térmica 10×15cm</strong>
+            {updatedAt && ` • Atualizado às ${new Date(updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`}
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+          {/* Seletor de Formato de Impressora */}
+          <div
+            style={{
+              display: 'inline-flex',
+              padding: '3px',
+              borderRadius: '10px',
+              background: 'var(--bg-secondary)',
+              border: '1px solid var(--border-color)',
+              gap: '3px',
+            }}
+            title="Formato padrão das etiquetas"
+          >
+            {[
+              { id: 'thermal', label: '🖨️ Térmica 10×15' },
+              { id: 'a4', label: '📄 A4' },
+              { id: 'zpl2', label: '🏷️ ML ZPL2' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleChangeFormat(opt.id)}
+                style={{
+                  padding: '0.36rem 0.68rem',
+                  borderRadius: '8px',
+                  border: 'none',
+                  background: printerFormat === opt.id ? '#0ea5e9' : 'transparent',
+                  color: printerFormat === opt.id ? '#fff' : 'var(--text-secondary)',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowPickingList((v) => !v)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.4rem',
+              padding: '0.48rem 0.85rem',
+              borderRadius: '10px',
+              border: '1px solid #7c3aed',
+              background: showPickingList ? '#7c3aed' : 'rgba(124,58,237,0.1)',
+              color: showPickingList ? '#fff' : '#7c3aed',
+              fontSize: '0.83rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <ClipboardList size={15} />
+            Lista de Separação ({pickingList.reduce((s, p) => s + p.totalQty, 0)} pçs)
+          </button>
+
+          <button
+            type="button"
+            onClick={loadShipments}
+            disabled={loading}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.4rem',
+              padding: '0.48rem 0.9rem',
+              borderRadius: '10px',
+              border: '1px solid var(--border-color)',
+              background: 'var(--bg-secondary)',
+              color: 'var(--text-primary)',
+              fontSize: '0.84rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <RefreshCw size={15} className={loading ? 'spin' : ''} />
+            {loading ? 'Buscando...' : 'Atualizar'}
+          </button>
+        </div>
+      </div>
+
+      {/* Avisos de API (se algum canal estiver desconectado) */}
+      {warnings.length > 0 && (
+        <div style={{ marginBottom: '1rem', padding: '0.7rem 0.95rem', borderRadius: '11px', background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: '0.82rem' }}>
+          <strong>⚠️ Atenção na sincronização:</strong> {warnings.join(' • ')}
+        </div>
+      )}
+
+      {/* 4 Abas / KPIs de Fila */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.65rem', marginBottom: '1.1rem' }}>
+        {[
+          {
+            id: 'ready_today',
+            icon: Printer,
+            title: '🔥 Enviar Hoje',
+            count: summary.readyTodayCount,
+            sub: `ML: ${summary.byChannel?.ml || 0} • Shopee: ${summary.byChannel?.shopee || 0} • Site: ${summary.byChannel?.site || 0}`,
+            color: '#059669',
+          },
+          {
+            id: 'future',
+            icon: CalendarClock,
+            title: '🗓️ Agendados / Futuros',
+            count: summary.futureCount,
+            sub: summary.nextReleaseDate
+              ? `Próx. liberação: ${formatDateBR(summary.nextReleaseDate)}`
+              : 'Nenhum agendado p/ dias futuros',
+            color: '#0ea5e9',
+          },
+          {
+            id: 'printed',
+            icon: CheckCircle2,
+            title: '✅ Já Impressos',
+            count: summary.printedCount + locallyPrinted.filter((id) => shipments.some((s) => s.uid === id && s.bucket !== 'printed')).length,
+            sub: 'Prontos p/ levar ao ponto ou reimprimir',
+            color: '#7c3aed',
+          },
+          {
+            id: 'invoice_pending',
+            icon: FileWarning,
+            title: '📄 Aguardando NF-e',
+            count: summary.invoicePendingCount,
+            sub: 'Pedidos bloqueados até emitir nota',
+            color: '#d97706',
+          },
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = activeBucket === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveBucket(tab.id);
+                setSelectedUids([]);
+              }}
+              style={{
+                textAlign: 'left',
+                padding: '0.85rem 1rem',
+                borderRadius: '13px',
+                border: active ? `2px solid ${tab.color}` : '1px solid var(--border-color)',
+                background: active ? `${tab.color}14` : 'var(--bg-secondary)',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontWeight: 800, fontSize: '0.9rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <Icon size={16} style={{ color: tab.color }} />
+                  {tab.title}
+                </span>
+                <span style={{ fontSize: '1.35rem', fontWeight: 900, color: tab.color }}>{tab.count}</span>
+              </div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '0.22rem' }}>
+                {tab.sub}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Painel Lista de Separação (Picking List) */}
+      {showPickingList && (
+        <div style={{ ...cardStyle, marginBottom: '1.1rem', border: '1.5px solid rgba(124,58,237,0.4)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.75rem' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#7c3aed' }}>
+                📋 Lista de Separação (Picking List) — {filteredList.length} pacote(s) nesta fila
+              </h3>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                Separe exatamente estas peças na prateleira antes de colar as etiquetas 10×15
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handlePrintPickingList}
+              disabled={!pickingList.length}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.4rem',
+                padding: '0.45rem 0.85rem',
+                borderRadius: '9px',
+                border: 'none',
+                background: '#7c3aed',
+                color: '#fff',
+                fontWeight: 700,
+                fontSize: '0.82rem',
+                cursor: 'pointer',
+              }}
+            >
+              <Printer size={15} />
+              Imprimir Lista de Separação
+            </button>
+          </div>
+
+          {pickingList.length === 0 ? (
+            <div style={{ color: 'var(--text-secondary)', fontSize: '0.84rem' }}>Nenhum item para separar nesta fila.</div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '0.55rem' }}>
+              {pickingList.map((it) => (
+                <div
+                  key={it.key}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.65rem',
+                    padding: '0.55rem 0.7rem',
+                    borderRadius: '10px',
+                    background: 'var(--bg-primary)',
+                    border: '1px solid var(--border-color)',
+                  }}
+                >
+                  <div
+                    style={{
+                      minWidth: '40px',
+                      height: '40px',
+                      borderRadius: '10px',
+                      background: '#7c3aed',
+                      color: '#fff',
+                      fontWeight: 900,
+                      fontSize: '1rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    {it.totalQty}×
+                  </div>
+                  {it.thumbnail && (
+                    <img
+                      src={it.thumbnail}
+                      alt=""
+                      style={{ width: '40px', height: '40px', borderRadius: '8px', objectFit: 'cover', background: '#fff', flexShrink: 0 }}
+                    />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 800 }}>
+                      {it.ft_id && <span style={{ color: '#7c3aed', marginRight: '5px' }}>{it.ft_id}</span>}
+                      {it.title}
+                    </div>
+                    {it.variation && (
+                      <div style={{ fontSize: '0.74rem', color: '#059669', fontWeight: 700 }}>
+                        Cor/Var: {it.variation}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Barra de Filtro por Canal + Impressão em Lote */}
+      <div style={{ ...cardStyle, marginBottom: '1rem', padding: '0.75rem 1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          {[
+            { id: 'all', label: `Todos (${filteredList.length})` },
+            { id: 'ml', label: '🟡 Mercado Livre' },
+            { id: 'shopee', label: '🟠 Shopee' },
+            { id: 'site', label: '🌐 Site' },
+          ].map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => setChannelFilter(c.id)}
+              style={{
+                padding: '0.35rem 0.78rem',
+                borderRadius: '99px',
+                border: channelFilter === c.id ? '2px solid #0ea5e9' : '1px solid var(--border-color)',
+                background: channelFilter === c.id ? '#0ea5e91a' : 'var(--bg-primary)',
+                color: channelFilter === c.id ? '#0284c7' : 'var(--text-primary)',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Botões de Lote Rápido */}
+        {(activeBucket === 'ready_today' || activeBucket === 'printed') && (
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {readyMlAll.length > 0 && (
+              <button
+                type="button"
+                disabled={batchBusy === 'ml'}
+                onClick={() => handlePrintMl(selectedMl.length > 0 ? selectedMl : readyMlAll)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.46rem 0.85rem',
+                  borderRadius: '9px',
+                  border: 'none',
+                  background: '#eab308',
+                  color: '#0f172a',
+                  fontSize: '0.8rem',
+                  fontWeight: 800,
+                  cursor: batchBusy === 'ml' ? 'wait' : 'pointer',
+                }}
+              >
+                <Printer size={15} />
+                {batchBusy === 'ml'
+                  ? 'Gerando lote ML...'
+                  : selectedMl.length > 0
+                  ? `Imprimir ${selectedMl.length} ML Selecionada(s)`
+                  : `Imprimir Todas ML (${readyMlAll.length})`}
+              </button>
+            )}
+
+            {readyShopeeAll.length > 0 && (
+              <button
+                type="button"
+                disabled={batchBusy === 'shopee'}
+                onClick={() => handlePrintShopee(selectedShopee.length > 0 ? selectedShopee : readyShopeeAll)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.46rem 0.85rem',
+                  borderRadius: '9px',
+                  border: 'none',
+                  background: '#ea580c',
+                  color: '#fff',
+                  fontSize: '0.8rem',
+                  fontWeight: 800,
+                  cursor: batchBusy === 'shopee' ? 'wait' : 'pointer',
+                }}
+              >
+                <Printer size={15} />
+                {batchBusy === 'shopee'
+                  ? 'Organizando & Gerando Shopee...'
+                  : selectedShopee.length > 0
+                  ? `Gerar ${selectedShopee.length} Shopee 10×15`
+                  : `Gerar Todas Shopee (${readyShopeeAll.length})`}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Lista de Pacotes */}
+      {loading && shipments.length === 0 ? (
+        <div style={{ ...cardStyle, textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-secondary)' }}>
+          <RefreshCw size={28} className="spin" style={{ marginBottom: '0.6rem', opacity: 0.6 }} />
+          <div>Consultando envios em tempo real no Mercado Livre, Shopee e Site...</div>
+        </div>
+      ) : filteredList.length === 0 ? (
+        <div style={{ ...cardStyle, textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-secondary)' }}>
+          <CheckCircle2 size={36} style={{ color: '#10b981', marginBottom: '0.5rem' }} />
+          <div style={{ fontWeight: 800, color: 'var(--text-primary)', fontSize: '1rem' }}>
+            {activeBucket === 'ready_today'
+              ? 'Tudo em dia! Nenhum envio pendente para hoje nesta visualização.'
+              : activeBucket === 'future'
+              ? 'Nenhum pedido agendado para dias futuros no momento.'
+              : 'Nenhum pacote nesta fila.'}
+          </div>
+          <p style={{ margin: '0.3rem 0 0', fontSize: '0.84rem' }}>
+            Assim que cair uma nova venda no ML, Shopee ou Site, ela aparecerá aqui pronta para imprimir na 10×15.
+          </p>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          {filteredList.map((ship) => {
+            const ch = CHANNEL_META[ship.platform] || CHANNEL_META.ml;
+            const isSelected = selectedUids.includes(ship.uid);
+            const isBusy = busyUid === ship.uid;
+
+            return (
+              <div
+                key={ship.uid}
+                style={{
+                  ...cardStyle,
+                  border: isSelected ? `2px solid ${ch.color}` : '1px solid var(--border-color)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.75rem',
+                }}
+              >
+                {/* Topo do Card: Canal + Pedido + Cliente + Prazo/Data Futura + Ação */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.75rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem' }}>
+                    {ship.canPrintNow && (ship.platform === 'ml' || ship.platform === 'shopee') && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelect(ship.uid)}
+                        style={{ background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', color: isSelected ? ch.color : 'var(--text-secondary)' }}
+                        title="Selecionar para impressão em lote"
+                      >
+                        {isSelected ? <CheckSquare size={20} /> : <Square size={20} />}
+                      </button>
+                    )}
+
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            padding: '0.2rem 0.6rem',
+                            borderRadius: '99px',
+                            fontSize: '0.75rem',
+                            fontWeight: 800,
+                            background: ch.bg,
+                            color: ch.color,
+                            border: `1px solid ${ch.border}`,
+                          }}
+                        >
+                          {ch.badge}
+                        </span>
+                        <strong style={{ fontSize: '0.94rem' }}>Pedido {ship.orderId}</strong>
+                        <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                          • {ship.buyerName}
+                        </span>
+                        {ship.cityUf && (
+                          <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                            <MapPin size={12} /> {ship.cityUf}
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap', marginTop: '0.32rem', fontSize: '0.78rem' }}>
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          🚚 {ship.carrier}
+                        </span>
+                        <span style={{ fontWeight: 700, color: '#059669' }}>
+                          {fmtBRL(ship.totalAmount)}
+                        </span>
+                        {ship.trackingNumber && (
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.75rem', padding: '1px 6px', borderRadius: '6px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)' }}>
+                            {ship.trackingNumber}
+                          </span>
+                        )}
+
+                        {/* Badge de Data Futura ou Prazo Limite */}
+                        {ship.bucket === 'future' ? (
+                          <span
+                            style={{
+                              padding: '0.18rem 0.6rem',
+                              borderRadius: '99px',
+                              background: '#e0f2fe',
+                              color: '#0369a1',
+                              fontWeight: 800,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            <CalendarClock size={13} />
+                            🔓 Libera etiqueta em: {ship.releaseDate ? formatDateBR(ship.releaseDate) : 'Data futura ML'}
+                          </span>
+                        ) : ship.deadlineRaw ? (
+                          <span
+                            style={{
+                              padding: '0.18rem 0.6rem',
+                              borderRadius: '99px',
+                              background: 'rgba(245,158,11,0.14)',
+                              color: '#b45309',
+                              fontWeight: 800,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            <Clock size={12} />
+                            Despachar até: {formatDateTimeBR(ship.deadlineRaw)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Botões de Ação do Pacote */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    {ship.bucket === 'future' ? (
+                      <span
+                        style={{
+                          padding: '0.48rem 0.85rem',
+                          borderRadius: '10px',
+                          background: 'var(--bg-primary)',
+                          border: '1px dashed #0ea5e9',
+                          color: '#0284c7',
+                          fontSize: '0.8rem',
+                          fontWeight: 700,
+                        }}
+                      >
+                        ⏳ Aguardando liberação do ML ({ship.releaseDate ? formatDateBR(ship.releaseDate) : 'agendado'})
+                      </span>
+                    ) : ship.bucket === 'invoice_pending' ? (
+                      <span
+                        style={{
+                          padding: '0.48rem 0.85rem',
+                          borderRadius: '10px',
+                          background: '#fffbeb',
+                          border: '1px solid #f59e0b',
+                          color: '#b45309',
+                          fontSize: '0.8rem',
+                          fontWeight: 700,
+                        }}
+                      >
+                        📄 Emita a NF-e no ML para liberar a etiqueta
+                      </span>
+                    ) : ship.platform === 'ml' ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handlePrintMl([ship])}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          padding: '0.52rem 0.95rem',
+                          borderRadius: '10px',
+                          border: 'none',
+                          background: '#eab308',
+                          color: '#0f172a',
+                          fontWeight: 800,
+                          fontSize: '0.82rem',
+                          cursor: isBusy ? 'wait' : 'pointer',
+                        }}
+                      >
+                        <Printer size={15} />
+                        {isBusy ? 'Gerando...' : ship.bucket === 'printed' ? 'Reimprimir Etiqueta ML' : 'Imprimir Etiqueta ML'}
+                      </button>
+                    ) : ship.platform === 'shopee' ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handlePrintShopee([ship])}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          padding: '0.52rem 0.95rem',
+                          borderRadius: '10px',
+                          border: 'none',
+                          background: '#ea580c',
+                          color: '#fff',
+                          fontWeight: 800,
+                          fontSize: '0.82rem',
+                          cursor: isBusy ? 'wait' : 'pointer',
+                        }}
+                      >
+                        <Printer size={15} />
+                        {isBusy
+                          ? 'Organizando & Baixando...'
+                          : ship.needsArrange
+                          ? 'Organizar Envio & Etiqueta 10×15'
+                          : 'Imprimir Etiqueta 10×15'}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleSiteLabel(ship)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            padding: '0.52rem 0.95rem',
+                            borderRadius: '10px',
+                            border: 'none',
+                            background: '#7c3aed',
+                            color: '#fff',
+                            fontWeight: 800,
+                            fontSize: '0.82rem',
+                            cursor: isBusy ? 'wait' : 'pointer',
+                          }}
+                        >
+                          <Printer size={15} />
+                          {isBusy ? 'Gerando...' : ship.labelUrl ? 'Imprimir Etiqueta Site' : 'Gerar Etiqueta Melhor Envio'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleMarkSiteShipped(ship)}
+                          style={{
+                            padding: '0.52rem 0.78rem',
+                            borderRadius: '10px',
+                            border: '1px solid #10b981',
+                            background: 'rgba(16,185,129,0.1)',
+                            color: '#059669',
+                            fontWeight: 700,
+                            fontSize: '0.8rem',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          ✅ Marcar Enviado
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Itens dentro do pacote (para conferência rápida na embalagem!) */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.55rem', paddingTop: '0.55rem', borderTop: '1px solid var(--border-color)' }}>
+                  {(ship.items || []).map((it, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.55rem',
+                        padding: '0.42rem 0.7rem',
+                        borderRadius: '10px',
+                        background: 'var(--bg-primary)',
+                        border: '1px solid var(--border-color)',
+                        flex: '1 1 260px',
+                      }}
+                    >
+                      {it.thumbnail && (
+                        <img
+                          src={it.thumbnail}
+                          alt=""
+                          style={{ width: '38px', height: '38px', borderRadius: '8px', objectFit: 'cover', background: '#fff', flexShrink: 0 }}
+                        />
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: '0.81rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ padding: '1px 6px', borderRadius: '6px', background: '#0f172a', color: '#fff', fontWeight: 900, fontSize: '0.76rem' }}>
+                            {it.quantity}×
+                          </span>
+                          {it.ft_id && (
+                            <span style={{ padding: '1px 6px', borderRadius: '6px', background: 'rgba(124,58,237,0.14)', color: '#7c3aed', fontWeight: 800, fontSize: '0.74rem' }}>
+                              {it.ft_id}
+                            </span>
+                          )}
+                          <span>{it.title}</span>
+                        </div>
+                        {it.variation && (
+                          <div style={{ fontSize: '0.74rem', color: '#059669', fontWeight: 700, marginTop: '2px' }}>
+                            Variação / Cor: {it.variation}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

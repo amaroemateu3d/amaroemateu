@@ -6,7 +6,7 @@ import {
   Calculator, ShoppingCart, BarChart3, Package,
   ArrowRight, Calendar, Sparkles, RefreshCw,
   ClipboardList, Handshake, AlertTriangle, TrendingUp,
-  CheckCircle2, Clock, Bot, History
+  CheckCircle2, Clock, Bot, History, Truck
 } from 'lucide-react';
 import './Home.css';
 
@@ -64,6 +64,8 @@ export default function Home() {
   const [currentBriefing, setCurrentBriefing] = useState(null);
   const [savedBriefingsList, setSavedBriefingsList] = useState([]);
   const [selectedBriefingDate, setSelectedBriefingDate] = useState(() => getBrazilDateStr(0));
+  const [enviosSummary, setEnviosSummary] = useState(null);
+  const [enviosLoading, setEnviosLoading] = useState(true);
 
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 60000);
@@ -73,6 +75,30 @@ export default function Home() {
   const nomeUsuario = profile?.nome || 'Usuário';
   const userId = String(profile?.id || session?.user?.id || 'default-user');
   const empresaId = profile?.empresa_id || 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
+
+  // Busca ao vivo o resumo de Envios do Dia (ML + Shopee + Site) sem travar o Briefing
+  const loadEnviosResumo = useCallback(async () => {
+    setEnviosLoading(true);
+    try {
+      const resp = await fetch('/api/shipping-labels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'list_pending', empresaId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok && data.summary) {
+        setEnviosSummary(data.summary);
+      }
+    } catch {
+      // mantém estado silencioso se offline
+    } finally {
+      setEnviosLoading(false);
+    }
+  }, [empresaId]);
+
+  useEffect(() => {
+    loadEnviosResumo();
+  }, [loadEnviosResumo]);
 
   const getGreeting = () => {
     const h = currentTime.getHours();
@@ -762,7 +788,10 @@ export default function Home() {
 
             <button
               className="home-refresh-btn"
-              onClick={() => loadOrGenerateBriefing(true)}
+              onClick={() => {
+                loadOrGenerateBriefing(true);
+                loadEnviosResumo();
+              }}
               disabled={refreshingBriefing || briefingLoading}
               title="Recalcular e atualizar o resumo de hoje com os dados mais recentes"
             >
@@ -801,8 +830,41 @@ export default function Home() {
           </div>
         ) : b ? (
           <>
-            {/* 1. Cards executivos principais (4 KPIs de topo) */}
+            {/* 1. Cards executivos principais (KPIs de topo + Envios do Dia ao vivo) */}
             <div className="home-kpi-grid">
+              {/* Envios do Dia & Etiquetas 10x15 */}
+              <Link to="/envios" className="home-kpi-card kpi-blue">
+                <div className="home-kpi-header">
+                  <span className="home-kpi-tag">🚚 Envios do Dia &amp; Etiquetas</span>
+                  <Truck size={18} className="home-kpi-icon" />
+                </div>
+                <div className="home-kpi-main">
+                  <span className="home-kpi-value">
+                    {enviosLoading && !enviosSummary
+                      ? 'Verificando...'
+                      : `${enviosSummary?.readyTodayCount || 0} p/ hoje`}
+                  </span>
+                  <span className={`home-kpi-badge ${(enviosSummary?.readyTodayCount || 0) > 0 ? 'badge-warn' : 'badge-ok'}`}>
+                    {(enviosSummary?.futureCount || 0) > 0
+                      ? `${enviosSummary.futureCount} agendado(s)`
+                      : '10×15 pronta'}
+                  </span>
+                </div>
+                <div className="home-kpi-channels">
+                  <span>🟡 ML: <strong>{enviosSummary?.byChannel?.ml || 0}</strong></span>
+                  <span>🟠 Shopee: <strong>{enviosSummary?.byChannel?.shopee || 0}</strong></span>
+                  <span>🌐 Site: <strong>{enviosSummary?.byChannel?.site || 0}</strong></span>
+                </div>
+                <div className="home-kpi-footer">
+                  <span>
+                    {(enviosSummary?.futureCount || 0) > 0 && enviosSummary?.nextReleaseDate
+                      ? `🗓️ Próx. liberação ML: ${formatDateBR(enviosSummary.nextReleaseDate)}`
+                      : `✅ Impressos recentes: ${enviosSummary?.printedCount || 0}`}
+                  </span>
+                  <strong>Gerar Etiquetas →</strong>
+                </div>
+              </Link>
+
               {/* Vendas de Ontem Marketplaces */}
               <Link to="/ads-ia" className="home-kpi-card kpi-purple">
                 <div className="home-kpi-header">

@@ -10,6 +10,7 @@ import AdsIa from './pages/AdsIa';
 import MarketingIa from './pages/MarketingIa';
 import GeradorAnuncios from './pages/GeradorAnuncios';
 import RadarMetas from './pages/RadarMetas';
+import Envios from './pages/Envios';
 import Saidas from './pages/Saidas';
 import Pedidos from './pages/Pedidos';
 import Consignados from './pages/Consignados';
@@ -69,6 +70,7 @@ function AppContent() {
           <Route path="gerador-anuncios" element={<GeradorAnuncios />} />
           <Route path="orcamentos" element={<Orcamentos />} />
           <Route path="estoque" element={<Estoque />} />
+          <Route path="envios" element={<Envios />} />
           <Route path="vendas" element={<Vendas />} />
           <Route path="ads-ia" element={<AdsIa />} />
           <Route path="marketing-ia" element={<MarketingIa />} />

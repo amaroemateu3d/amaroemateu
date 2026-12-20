@@ -3,7 +3,7 @@ import { Outlet, NavLink, Link } from 'react-router-dom';
 import {
   LayoutDashboard, Calculator,
   ShoppingCart, TrendingDown, ClipboardList, BarChart3,
-  Download, LogOut, Users, Package, Search, Wallet, Type, Bot, Megaphone, Rocket, Radar
+  Download, LogOut, Users, Package, Search, Wallet, Type, Bot, Megaphone, Rocket, Radar, Truck
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import './AppLayout.css';
@@ -114,6 +114,11 @@ export default function AppLayout() {
           <NavLink to="/estoque" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
             <Package size={20} />
             <span>Estoque &amp; Produção</span>
+          </NavLink>
+
+          <NavLink to="/envios" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
+            <Truck size={20} style={{ color: '#0ea5e9' }} />
+            <span>Envios &amp; Etiquetas</span>
           </NavLink>
 
           <NavLink to="/vendas" className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
