@@ -11,12 +11,11 @@
 import crypto from 'crypto';
 import zlib from 'zlib';
 
-// Extrai o primeiro arquivo .pdf de dentro de um buffer ZIP (Shopee/ML costumam devolver PDF dentro de .zip!)
-function extractPdfFromZip(zipBuf) {
+// Extrai TODOS os arquivos de dentro de um buffer ZIP (Shopee devolve ZPL + DACE dentro do mesmo .zip!)
+function extractAllZipEntries(zipBuf) {
   if (!zipBuf || zipBuf.length < 22 || zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
-    return null;
+    return [];
   }
-  // Localiza o End of Central Directory (EOCD: 0x06054b50) a partir do fim do arquivo
   let eocdOffset = -1;
   const minOffset = Math.max(0, zipBuf.length - 65557);
   for (let i = zipBuf.length - 22; i >= minOffset; i--) {
@@ -30,14 +29,13 @@ function extractPdfFromZip(zipBuf) {
       break;
     }
   }
-  if (eocdOffset < 0) return null;
+  if (eocdOffset < 0) return [];
 
   const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
   const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
 
   let ptr = cdOffset;
-  let fallbackEntry = null;
-  let pdfEntry = null;
+  const entries = [];
 
   for (let i = 0; i < totalEntries && ptr + 46 <= zipBuf.length; i++) {
     if (zipBuf.readUInt32LE(ptr) !== 0x02014b50) break;
@@ -49,44 +47,112 @@ function extractPdfFromZip(zipBuf) {
     const localHeaderOffset = zipBuf.readUInt32LE(ptr + 42);
     const fileName = zipBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
 
-    const entry = { fileName, method, compSize, localHeaderOffset };
-    if (/\.pdf$/i.test(fileName) && !pdfEntry) pdfEntry = entry;
-    if (!fallbackEntry && compSize > 0) fallbackEntry = entry;
-
     ptr += 46 + nameLen + extraLen + commentLen;
-  }
+    if (compSize === 0 || fileName.endsWith('/')) continue;
 
-  const chosen = pdfEntry || fallbackEntry;
-  if (!chosen) return null;
+    const lh = localHeaderOffset;
+    if (lh + 30 > zipBuf.length || zipBuf.readUInt32LE(lh) !== 0x04034b50) continue;
+    const lhNameLen = zipBuf.readUInt16LE(lh + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(lh + 28);
+    const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
 
-  const lh = chosen.localHeaderOffset;
-  if (lh + 30 > zipBuf.length || zipBuf.readUInt32LE(lh) !== 0x04034b50) return null;
-  const lhNameLen = zipBuf.readUInt16LE(lh + 26);
-  const lhExtraLen = zipBuf.readUInt16LE(lh + 28);
-  const dataStart = lh + 30 + lhNameLen + lhExtraLen;
-  const compSlice = zipBuf.subarray(dataStart, dataStart + chosen.compSize);
-
-  let raw = null;
-  if (chosen.method === 0) {
-    raw = compSlice;
-  } else if (chosen.method === 8) {
-    raw = zlib.inflateRawSync(compSlice);
+    try {
+      let data = null;
+      if (method === 0) data = compSlice;
+      else if (method === 8) data = zlib.inflateRawSync(compSlice);
+      if (data && data.length > 0) {
+        entries.push({ fileName, data });
+      }
+    } catch {
+      // ignora entrada corrompida
+    }
   }
-  if (raw && raw.length >= 4 && raw.subarray(0, 4).toString('latin1') === '%PDF') {
-    return raw;
-  }
-  return null;
+  return entries;
 }
 
-function normalizeLabelBufferToPdf(buf) {
+// Converte ZPL (etiqueta térmica 10x15 da Shopee) em PDF vetorial 4x6" pronto p/ imprimir no navegador
+async function convertZplToPdf10x15(zplText) {
+  const cleanZpl = String(zplText || '').trim();
+  if (!cleanZpl) return { ok: false, error: 'Conteúdo ZPL vazio.' };
+
+  // Endpoint sem índice final gera PDF multi-página quando há várias etiquetas ZPL no lote!
+  const resp = await fetch('https://api.labelary.com/v1/printers/8dpmm/labels/4x6/', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/pdf',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: cleanZpl,
+  });
+
+  if (!resp.ok) {
+    const errTxt = await resp.text().catch(() => '');
+    return { ok: false, error: `Conversor ZPL→PDF retornou HTTP ${resp.status}: ${errTxt.slice(0, 140)}` };
+  }
+
+  const pdfBuf = Buffer.from(await resp.arrayBuffer());
+  if (pdfBuf.length >= 4 && pdfBuf.subarray(0, 4).toString('latin1') === '%PDF') {
+    return { ok: true, pdf: pdfBuf };
+  }
+  return { ok: false, error: 'Conversor ZPL→PDF não retornou um PDF válido.' };
+}
+
+async function normalizeLabelBufferToPdf(buf) {
   if (!buf || buf.length < 4) return { ok: false, error: 'Resposta vazia do marketplace.' };
   const head4 = buf.subarray(0, 4).toString('latin1');
   if (head4 === '%PDF') return { ok: true, pdf: buf };
-  if (buf[0] === 0x50 && buf[1] === 0x4b) {
-    const extracted = extractPdfFromZip(buf);
-    if (extracted) return { ok: true, pdf: extracted };
-    return { ok: false, error: 'O marketplace retornou um arquivo ZIP sem PDF interno válido.' };
+
+  // Se vier ZPL puro fora de ZIP
+  const headText = buf.subarray(0, 60).toString('utf8').trim();
+  if (headText.includes('^XA')) {
+    return await convertZplToPdf10x15(buf.toString('utf8'));
   }
+
+  // Se vier ZIP (padrão Shopee THERMAL_AIR_WAYBILL: traz etiqueta .txt/.zpl + DACE .pdf)
+  if (buf[0] === 0x50 && buf[1] === 0x4b) {
+    const entries = extractAllZipEntries(buf);
+    if (!entries.length) {
+      return { ok: false, error: 'O marketplace retornou um arquivo ZIP vazio.' };
+    }
+
+    const isDaceName = (name) => /dace|declarac|declaration|conteudo|invoice|nf/i.test(String(name || ''));
+
+    // 1º Prioridade: PDF que seja a própria etiqueta de envio (NÃO a DACE!)
+    const shippingPdf = entries.find(
+      (e) =>
+        /\.pdf$/i.test(e.fileName) &&
+        !isDaceName(e.fileName) &&
+        e.data.length >= 4 &&
+        e.data.subarray(0, 4).toString('latin1') === '%PDF'
+    );
+    if (shippingPdf) {
+      return { ok: true, pdf: shippingPdf.data };
+    }
+
+    // 2º Prioridade: Etiqueta térmica ZPL (.txt / .zpl) dentro do ZIP -> converte em PDF 10x15 (ignora DACE!)
+    const zplEntries = entries.filter(
+      (e) => /\.(txt|zpl)$/i.test(e.fileName) || e.data.subarray(0, 120).toString('utf8').includes('^XA')
+    );
+    if (zplEntries.length > 0) {
+      const combinedZpl = zplEntries.map((e) => e.data.toString('utf8').trim()).filter(Boolean).join('\n');
+      const conv = await convertZplToPdf10x15(combinedZpl);
+      if (conv.ok) return conv;
+      return { ok: false, error: `Falha ao converter etiqueta térmica ZPL da Shopee: ${conv.error}` };
+    }
+
+    // 3º Fallback: qualquer PDF disponível
+    const anyPdf = entries.find(
+      (e) => e.data.length >= 4 && e.data.subarray(0, 4).toString('latin1') === '%PDF'
+    );
+    if (anyPdf) return { ok: true, pdf: anyPdf.data };
+
+    return {
+      ok: false,
+      error: `ZIP sem etiqueta reconhecida (arquivos: ${entries.map((e) => e.fileName).join(', ')}).`,
+    };
+  }
+
   const asText = buf.subarray(0, 400).toString('utf8').trim();
   if (asText.startsWith('{')) {
     try {
@@ -802,7 +868,7 @@ export default async function handler(req, res) {
         return res.status(200).send(buf);
       }
 
-      const norm = normalizeLabelBufferToPdf(buf);
+      const norm = await normalizeLabelBufferToPdf(buf);
       if (!norm.ok) {
         return res.status(400).json({ ok: false, error: `Etiqueta ML inválida: ${norm.error}` });
       }
@@ -989,7 +1055,7 @@ export default async function handler(req, res) {
       }
 
       const rawBuf = Buffer.from(await dlResp.arrayBuffer());
-      const norm = normalizeLabelBufferToPdf(rawBuf);
+      const norm = await normalizeLabelBufferToPdf(rawBuf);
       if (!norm.ok) {
         return res.status(400).json({ ok: false, error: `Etiqueta Shopee inválida: ${norm.error}` });
       }
