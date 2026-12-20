@@ -9,6 +9,93 @@
 // ============================================================================
 
 import crypto from 'crypto';
+import zlib from 'zlib';
+
+// Extrai o primeiro arquivo .pdf de dentro de um buffer ZIP (Shopee/ML costumam devolver PDF dentro de .zip!)
+function extractPdfFromZip(zipBuf) {
+  if (!zipBuf || zipBuf.length < 22 || zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+    return null;
+  }
+  // Localiza o End of Central Directory (EOCD: 0x06054b50) a partir do fim do arquivo
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minOffset; i--) {
+    if (
+      zipBuf[i] === 0x50 &&
+      zipBuf[i + 1] === 0x4b &&
+      zipBuf[i + 2] === 0x05 &&
+      zipBuf[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return null;
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+
+  let ptr = cdOffset;
+  let fallbackEntry = null;
+  let pdfEntry = null;
+
+  for (let i = 0; i < totalEntries && ptr + 46 <= zipBuf.length; i++) {
+    if (zipBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(ptr + 10);
+    const compSize = zipBuf.readUInt32LE(ptr + 20);
+    const nameLen = zipBuf.readUInt16LE(ptr + 28);
+    const extraLen = zipBuf.readUInt16LE(ptr + 30);
+    const commentLen = zipBuf.readUInt16LE(ptr + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(ptr + 42);
+    const fileName = zipBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+
+    const entry = { fileName, method, compSize, localHeaderOffset };
+    if (/\.pdf$/i.test(fileName) && !pdfEntry) pdfEntry = entry;
+    if (!fallbackEntry && compSize > 0) fallbackEntry = entry;
+
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  const chosen = pdfEntry || fallbackEntry;
+  if (!chosen) return null;
+
+  const lh = chosen.localHeaderOffset;
+  if (lh + 30 > zipBuf.length || zipBuf.readUInt32LE(lh) !== 0x04034b50) return null;
+  const lhNameLen = zipBuf.readUInt16LE(lh + 26);
+  const lhExtraLen = zipBuf.readUInt16LE(lh + 28);
+  const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+  const compSlice = zipBuf.subarray(dataStart, dataStart + chosen.compSize);
+
+  let raw = null;
+  if (chosen.method === 0) {
+    raw = compSlice;
+  } else if (chosen.method === 8) {
+    raw = zlib.inflateRawSync(compSlice);
+  }
+  if (raw && raw.length >= 4 && raw.subarray(0, 4).toString('latin1') === '%PDF') {
+    return raw;
+  }
+  return null;
+}
+
+function normalizeLabelBufferToPdf(buf) {
+  if (!buf || buf.length < 4) return { ok: false, error: 'Resposta vazia do marketplace.' };
+  const head4 = buf.subarray(0, 4).toString('latin1');
+  if (head4 === '%PDF') return { ok: true, pdf: buf };
+  if (buf[0] === 0x50 && buf[1] === 0x4b) {
+    const extracted = extractPdfFromZip(buf);
+    if (extracted) return { ok: true, pdf: extracted };
+    return { ok: false, error: 'O marketplace retornou um arquivo ZIP sem PDF interno válido.' };
+  }
+  const asText = buf.subarray(0, 400).toString('utf8').trim();
+  if (asText.startsWith('{')) {
+    try {
+      const j = JSON.parse(buf.toString('utf8'));
+      return { ok: false, error: j?.message || j?.error || asText.slice(0, 200) };
+    } catch {}
+  }
+  return { ok: false, error: `Arquivo retornado não é um PDF válido (${asText.slice(0, 120)}).` };
+}
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 const ML_API_BASE = 'https://api.mercadolibre.com';
@@ -712,11 +799,16 @@ export default async function handler(req, res) {
       if (format === 'zpl2') {
         res.setHeader('Content-Type', 'application/zip');
         res.setHeader('Content-Disposition', `attachment; filename="etiquetas_ml_zpl_${Date.now()}.zip"`);
-      } else {
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `inline; filename="etiquetas_ml_${Date.now()}.pdf"`);
+        return res.status(200).send(buf);
       }
-      return res.status(200).send(buf);
+
+      const norm = normalizeLabelBufferToPdf(buf);
+      if (!norm.ok) {
+        return res.status(400).json({ ok: false, error: `Etiqueta ML inválida: ${norm.error}` });
+      }
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="etiquetas_ml_${Date.now()}.pdf"`);
+      return res.status(200).send(norm.pdf);
     }
 
     // =========================================================================
@@ -896,10 +988,14 @@ export default async function handler(req, res) {
         });
       }
 
-      const pdfBuf = Buffer.from(await dlResp.arrayBuffer());
+      const rawBuf = Buffer.from(await dlResp.arrayBuffer());
+      const norm = normalizeLabelBufferToPdf(rawBuf);
+      if (!norm.ok) {
+        return res.status(400).json({ ok: false, error: `Etiqueta Shopee inválida: ${norm.error}` });
+      }
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `inline; filename="etiquetas_shopee_10x15_${Date.now()}.pdf"`);
-      return res.status(200).send(pdfBuf);
+      return res.status(200).send(norm.pdf);
     }
 
     return res.status(400).json({ ok: false, error: `Ação desconhecida: ${action}` });

@@ -241,14 +241,25 @@ export default function Envios() {
     }
 
     const arrayBuf = await resp.arrayBuffer();
-    const isPdf = ct.includes('application/pdf') || (arrayBuf.byteLength >= 4 && new TextDecoder().decode(arrayBuf.slice(0, 4)) === '%PDF');
+    const isPdf = arrayBuf.byteLength >= 4 && new TextDecoder().decode(arrayBuf.slice(0, 4)) === '%PDF';
 
     if (isPdf) {
       const pdfBlob = new Blob([arrayBuf], { type: 'application/pdf' });
       const blobUrl = URL.createObjectURL(pdfBlob);
       if (preOpenedWin && !preOpenedWin.closed) {
-        preOpenedWin.location.replace(blobUrl);
-        return;
+        try {
+          preOpenedWin.document.open();
+          preOpenedWin.document.write(
+            `<!doctype html><html><head><title>${modalTitle}</title>` +
+            `<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1e293b;}</style></head>` +
+            `<body><iframe src="${blobUrl}" style="width:100%;height:100%;border:none;" title="${modalTitle}"></iframe></body></html>`
+          );
+          preOpenedWin.document.close();
+          return;
+        } catch {
+          preOpenedWin.location.replace(blobUrl);
+          return;
+        }
       }
       // Se o navegador bloqueou popups, exibe direto no modal interno pronto p/ imprimir sem baixar!
       setPdfPreviewModal({ url: blobUrl, title: modalTitle });
