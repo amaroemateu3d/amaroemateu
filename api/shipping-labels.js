@@ -303,7 +303,7 @@ async function fetchMlPendingShipments(empresaId, lookup, warnings) {
 
           if (['invoice_pending', 'fiscal_data_pending'].includes(substatus)) {
             bucket = 'invoice_pending';
-            statusLabel = 'Aguardando NF-e';
+            statusLabel = 'Aguardando DC-e / NF-e';
           } else if (substatus === 'printed') {
             bucket = 'printed';
             statusLabel = 'Etiqueta já impressa';
@@ -427,7 +427,7 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
         token,
         shopId,
         query: {
-          time_range_type: 'create_time',
+          time_range_field: 'create_time',
           time_from: fromSec,
           time_to: nowSec,
           page_size: 50,

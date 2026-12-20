@@ -549,9 +549,9 @@ export default function Envios() {
           {
             id: 'invoice_pending',
             icon: FileWarning,
-            title: '📄 Aguardando NF-e',
+            title: '📄 Aguardando DC-e / NF-e',
             count: summary.invoicePendingCount,
-            sub: 'Pedidos bloqueados até emitir nota',
+            sub: 'Clique no pedido p/ emitir DC-e/NF-e no ML',
             color: '#d97706',
           },
         ].map((tab) => {
@@ -920,19 +920,28 @@ export default function Envios() {
                         ⏳ Aguardando liberação do ML ({ship.releaseDate ? formatDateBR(ship.releaseDate) : 'agendado'})
                       </span>
                     ) : ship.bucket === 'invoice_pending' ? (
-                      <span
+                      <a
+                        href={`https://www.mercadolivre.com.br/vendas/${encodeURIComponent(ship.orderId)}/detalhe`}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         style={{
-                          padding: '0.48rem 0.85rem',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          padding: '0.52rem 0.9rem',
                           borderRadius: '10px',
                           background: '#fffbeb',
-                          border: '1px solid #f59e0b',
+                          border: '1.5px solid #f59e0b',
                           color: '#b45309',
-                          fontSize: '0.8rem',
-                          fontWeight: 700,
+                          fontSize: '0.82rem',
+                          fontWeight: 800,
+                          textDecoration: 'none',
                         }}
+                        title="Abre este pedido direto no Mercado Livre para emitir a DC-e ou NF-e"
                       >
-                        📄 Emita a NF-e no ML para liberar a etiqueta
-                      </span>
+                        📄 Abrir no ML p/ Emitir DC-e / NF-e
+                        <ExternalLink size={14} />
+                      </a>
                     ) : ship.platform === 'ml' ? (
                       <button
                         type="button"
