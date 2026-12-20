@@ -64,6 +64,7 @@ export default function Envios() {
   const [busyUid, setBusyUid] = useState('');
   const [batchBusy, setBatchBusy] = useState('');
   const [showPickingList, setShowPickingList] = useState(false);
+  const [checkedPackages, setCheckedPackages] = useState({});
   const [pdfPreviewModal, setPdfPreviewModal] = useState(null); // { url, title }
   const [toast, setToast] = useState('');
 
@@ -154,10 +155,12 @@ export default function Envios() {
     });
   }, [classifiedShipments, activeBucket, channelFilter]);
 
-  // Lista de Separação (Picking List) consolidada da aba atual
+  // Lista de Separação (Picking List) consolidada + vínculo com Etiqueta #1, #2, #3...
   const pickingList = useMemo(() => {
     const map = new Map();
-    for (const ship of filteredList) {
+    filteredList.forEach((ship, shipIdx) => {
+      const seq = shipIdx + 1;
+      const shortOrder = String(ship.orderId || '').slice(-6);
       for (const it of ship.items || []) {
         const key = `${it.ft_id || it.sku || it.title}__${it.variation || ''}`;
         if (!map.has(key)) {
@@ -170,16 +173,29 @@ export default function Envios() {
             thumbnail: it.thumbnail || '',
             totalQty: 0,
             ordersCount: 0,
+            targets: [],
           });
         }
         const entry = map.get(key);
-        entry.totalQty += Math.max(1, Number(it.quantity || 1));
+        const qty = Math.max(1, Number(it.quantity || 1));
+        entry.totalQty += qty;
         entry.ordersCount += 1;
+        entry.targets.push({
+          seq,
+          buyerName: ship.buyerName || 'Cliente',
+          shortOrder,
+          platform: ship.platform,
+          qty,
+        });
         if (!entry.thumbnail && it.thumbnail) entry.thumbnail = it.thumbnail;
       }
-    }
+    });
     return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty);
   }, [filteredList]);
+
+  const togglePackageChecked = (uid) => {
+    setCheckedPackages((prev) => ({ ...prev, [uid]: !prev[uid] }));
+  };
 
   const toggleSelect = (uid) => {
     setSelectedUids((prev) =>
@@ -386,42 +402,124 @@ export default function Envios() {
     }
   };
 
-  // Imprime a Lista de Separação (Picking List) limpa
-  const handlePrintPickingList = () => {
-    const win = window.open('', '_blank', 'width=720,height=900');
+  // Imprime a Lista de Separação em 2 Passos (Prateleira + Mapa Etiqueta #1, #2, #3...) em Térmica 10x15 ou A4
+  const handlePrintPickingList = (mode = 'thermal') => {
+    const isThermal = mode === 'thermal';
+    const win = window.open('', '_blank', isThermal ? 'width=440,height=660' : 'width=820,height=920');
     if (!win) return;
-    const rowsHtml = pickingList
-      .map(
-        (p) => `
-        <tr>
-          <td style="padding:8px;border-bottom:1px solid #ddd;font-weight:800;font-size:15px;text-align:center;">${p.totalQty}x</td>
-          <td style="padding:8px;border-bottom:1px solid #ddd;font-weight:700;">${p.ft_id || p.sku || '—'}</td>
-          <td style="padding:8px;border-bottom:1px solid #ddd;">${p.title}${p.variation ? ` <br/><strong style="color:#7c3aed;">Var: ${p.variation}</strong>` : ''}</td>
-          <td style="padding:8px;border-bottom:1px solid #ddd;text-align:center;">[ &nbsp; ]</td>
-        </tr>`
-      )
+
+    const totalPcs = pickingList.reduce((s, p) => s + p.totalQty, 0);
+    const esc = (str) =>
+      String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+    const shelfHtml = pickingList
+      .map((p) => {
+        const dests = (p.targets || [])
+          .map((t) => `#${t.seq} ${esc(t.buyerName.split(' ')[0])} (..${esc(t.shortOrder)})`)
+          .join(' • ');
+        if (isThermal) {
+          return `
+            <div style="padding:4px 0;border-bottom:1px dashed #000;font-size:11px;line-height:1.25;">
+              <div><strong>${p.totalQty}x</strong> ${p.ft_id ? `[${esc(p.ft_id)}] ` : ''}${esc(p.title)}${p.variation ? ` — <strong>${esc(p.variation)}</strong>` : ''}</div>
+              <div style="font-size:9.5px;margin-top:1px;">→ ${dests}</div>
+            </div>`;
+        }
+        return `
+          <tr>
+            <td style="padding:7px;border-bottom:1px solid #cbd5e1;font-weight:900;font-size:15px;text-align:center;">${p.totalQty}x</td>
+            <td style="padding:7px;border-bottom:1px solid #cbd5e1;font-weight:800;">${esc(p.ft_id || p.sku || '—')}</td>
+            <td style="padding:7px;border-bottom:1px solid #cbd5e1;">
+              <strong>${esc(p.title)}</strong>${p.variation ? ` <span style="color:#7c3aed;font-weight:700;">(${esc(p.variation)})</span>` : ''}
+              <div style="font-size:11px;color:#475569;margin-top:2px;">Destinos: ${dests}</div>
+            </td>
+            <td style="padding:7px;border-bottom:1px solid #cbd5e1;text-align:center;">[ &nbsp; ]</td>
+          </tr>`;
+      })
       .join('');
-    win.document.write(`
-      <html>
-        <head><title>Lista de Separação A&M 3D</title></head>
-        <body style="font-family:Arial,sans-serif;padding:20px;color:#0f172a;">
-          <h2 style="margin:0 0 4px;">📦 Lista de Separação — A&M 3D</h2>
-          <p style="margin:0 0 14px;color:#475569;font-size:13px;">Gerado em ${new Date().toLocaleString('pt-BR')} • ${filteredList.length} pacote(s) • ${pickingList.reduce((s, p) => s + p.totalQty, 0)} peça(s)</p>
-          <table style="width:100%;border-collapse:collapse;font-size:13px;">
+
+    const mapHtml = filteredList
+      .map((ship, idx) => {
+        const seq = idx + 1;
+        const chTag = ship.platform === 'ml' ? 'ML' : ship.platform === 'shopee' ? 'SHOPEE' : 'SITE';
+        const shortOrder = String(ship.orderId || '').slice(-6);
+        const shortTrack = ship.trackingNumber ? String(ship.trackingNumber).slice(-6) : '';
+        const itemsLines = (ship.items || [])
+          .map(
+            (it) =>
+              `<div style="margin-top:2px;"><strong>${it.quantity}x</strong> ${it.ft_id ? `[${esc(it.ft_id)}] ` : ''}${esc(it.title)}${it.variation ? ` — <strong>${esc(it.variation)}</strong>` : ''}</div>`
+          )
+          .join('');
+
+        if (isThermal) {
+          return `
+            <div style="padding:5px;border:1.5px solid #000;border-radius:4px;margin-bottom:5px;page-break-inside:avoid;font-size:10.5px;line-height:1.25;">
+              <div style="display:flex;justify-content:space-between;font-weight:900;font-size:11.5px;border-bottom:1px solid #000;padding-bottom:2px;margin-bottom:3px;">
+                <span>ETIQ #${seq} [${chTag}]</span>
+                <span>..${esc(shortOrder)}${shortTrack ? ` / ..${esc(shortTrack)}` : ''}</span>
+              </div>
+              <div style="font-weight:900;font-size:11.5px;text-transform:uppercase;">${esc(ship.buyerName)}${ship.cityUf ? ` (${esc(ship.cityUf)})` : ''}</div>
+              ${itemsLines}
+            </div>`;
+        }
+
+        return `
+          <div style="padding:10px 12px;border:1.5px solid #0f172a;border-radius:8px;margin-bottom:8px;page-break-inside:avoid;">
+            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin-bottom:6px;">
+              <div style="font-size:14px;font-weight:900;">
+                ETIQUETA #${seq} • ${chTag} • <span style="text-transform:uppercase;">${esc(ship.buyerName)}</span>
+                ${ship.cityUf ? `<span style="font-weight:500;color:#475569;font-size:12px;"> (${esc(ship.cityUf)})</span>` : ''}
+              </div>
+              <div style="font-family:monospace;font-size:12px;font-weight:800;">
+                Pedido ..${esc(shortOrder)}${shortTrack ? ` | Rastreio ..${esc(shortTrack)}` : ''} &nbsp; [ &nbsp; ] OK
+              </div>
+            </div>
+            <div style="font-size:13px;">${itemsLines}</div>
+          </div>`;
+      })
+      .join('');
+
+    const html = isThermal
+      ? `<!doctype html><html><head><title>Separação 10x15 A&M 3D</title>
+          <style>
+            @page { size: 100mm 150mm; margin: 3.5mm; }
+            body { font-family: Arial, sans-serif; margin: 0; color: #000; width: 93mm; }
+          </style></head><body>
+          <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:4px;margin-bottom:6px;">
+            <div style="font-weight:900;font-size:13px;">A&M 3D — SEPARAÇÃO & ETIQUETAS</div>
+            <div style="font-size:10px;">${new Date().toLocaleString('pt-BR')} • ${filteredList.length} pct • ${totalPcs} pçs</div>
+          </div>
+          <div style="font-weight:900;font-size:11px;background:#000;color:#fff;padding:2px 5px;margin-bottom:3px;">1º PASSO: PEGAR NA PRATELEIRA</div>
+          ${shelfHtml}
+          <div style="font-weight:900;font-size:11px;background:#000;color:#fff;padding:2px 5px;margin:8px 0 4px;">2º PASSO: COLAR ETIQUETA × CAIXA</div>
+          ${mapHtml}
+          <script>window.onload = () => window.print();</script>
+        </body></html>`
+      : `<!doctype html><html><head><title>Lista de Separação & Mapa Etiquetas A&M 3D</title>
+          <style>@page { size: A4; margin: 12mm; } body { font-family: Arial, sans-serif; color: #0f172a; margin: 0; }</style>
+        </head><body>
+          <h2 style="margin:0 0 4px;">📦 Lista de Separação &amp; Mapa de Etiquetas — A&amp;M 3D</h2>
+          <p style="margin:0 0 14px;color:#475569;font-size:13px;">Gerado em ${new Date().toLocaleString('pt-BR')} • ${filteredList.length} pacote(s) • ${totalPcs} peça(s)</p>
+          <h3 style="margin:0 0 6px;font-size:14px;">1º Passo — Pegar na Prateleira (Consolidado)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:18px;">
             <thead>
               <tr style="background:#f1f5f9;text-align:left;">
-                <th style="padding:8px;text-align:center;">Qtd</th>
-                <th style="padding:8px;">FT / SKU</th>
-                <th style="padding:8px;">Produto / Cor</th>
-                <th style="padding:8px;text-align:center;">OK</th>
+                <th style="padding:7px;text-align:center;">Qtd</th>
+                <th style="padding:7px;">FT / SKU</th>
+                <th style="padding:7px;">Produto / Cor / Destinos</th>
+                <th style="padding:7px;text-align:center;">OK</th>
               </tr>
             </thead>
-            <tbody>${rowsHtml}</tbody>
+            <tbody>${shelfHtml}</tbody>
           </table>
+          <h3 style="margin:0 0 8px;font-size:14px;">2º Passo — Mapa Etiqueta × Caixa (Ordem exata de impressão #1, #2, #3...)</h3>
+          ${mapHtml}
           <script>window.onload = () => window.print();</script>
-        </body>
-      </html>
-    `);
+        </body></html>`;
+
+    win.document.write(html);
     win.document.close();
   };
 
@@ -636,95 +734,198 @@ export default function Envios() {
         })}
       </div>
 
-      {/* Painel Lista de Separação (Picking List) */}
+      {/* Painel Lista de Separação em 2 Passos (Prateleira + Mapa Etiqueta x Caixa) */}
       {showPickingList && (
-        <div style={{ ...cardStyle, marginBottom: '1.1rem', border: '1.5px solid rgba(124,58,237,0.4)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.75rem' }}>
+        <div style={{ ...cardStyle, marginBottom: '1.1rem', border: '1.5px solid rgba(124,58,237,0.45)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
             <div>
-              <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#7c3aed' }}>
-                📋 Lista de Separação (Picking List) — {filteredList.length} pacote(s) nesta fila
+              <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#7c3aed' }}>
+                📋 Lista de Separação &amp; Mapa de Etiquetas — {filteredList.length} pacote(s)
               </h3>
               <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                Separe exatamente estas peças na prateleira antes de colar as etiquetas 10×15
+                <strong>1º Passo:</strong> pegue tudo na prateleira • <strong>2º Passo:</strong> confira cada caixa pelo <strong>Nome do Cliente + Final do Pedido</strong> na mesma ordem das etiquetas (#1, #2, #3...)
               </span>
             </div>
-            <button
-              type="button"
-              onClick={handlePrintPickingList}
-              disabled={!pickingList.length}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.4rem',
-                padding: '0.45rem 0.85rem',
-                borderRadius: '9px',
-                border: 'none',
-                background: '#7c3aed',
-                color: '#fff',
-                fontWeight: 700,
-                fontSize: '0.82rem',
-                cursor: 'pointer',
-              }}
-            >
-              <Printer size={15} />
-              Imprimir Lista de Separação
-            </button>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => handlePrintPickingList('thermal')}
+                disabled={!pickingList.length}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.48rem 0.9rem',
+                  borderRadius: '9px',
+                  border: 'none',
+                  background: '#7c3aed',
+                  color: '#fff',
+                  fontWeight: 800,
+                  fontSize: '0.82rem',
+                  cursor: 'pointer',
+                }}
+              >
+                <Printer size={15} />
+                Imprimir na Térmica 10×15
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePrintPickingList('a4')}
+                disabled={!pickingList.length}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.48rem 0.8rem',
+                  borderRadius: '9px',
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--bg-primary)',
+                  color: 'var(--text-primary)',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  cursor: 'pointer',
+                }}
+              >
+                📄 Folha A4
+              </button>
+            </div>
           </div>
 
           {pickingList.length === 0 ? (
             <div style={{ color: 'var(--text-secondary)', fontSize: '0.84rem' }}>Nenhum item para separar nesta fila.</div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '0.55rem' }}>
-              {pickingList.map((it) => (
-                <div
-                  key={it.key}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.65rem',
-                    padding: '0.55rem 0.7rem',
-                    borderRadius: '10px',
-                    background: 'var(--bg-primary)',
-                    border: '1px solid var(--border-color)',
-                  }}
-                >
-                  <div
-                    style={{
-                      minWidth: '40px',
-                      height: '40px',
-                      borderRadius: '10px',
-                      background: '#7c3aed',
-                      color: '#fff',
-                      fontWeight: 900,
-                      fontSize: '1rem',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    {it.totalQty}×
-                  </div>
-                  {it.thumbnail && (
-                    <img
-                      src={it.thumbnail}
-                      alt=""
-                      style={{ width: '40px', height: '40px', borderRadius: '8px', objectFit: 'cover', background: '#fff', flexShrink: 0 }}
-                    />
-                  )}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '0.8rem', fontWeight: 800 }}>
-                      {it.ft_id && <span style={{ color: '#7c3aed', marginRight: '5px' }}>{it.ft_id}</span>}
-                      {it.title}
-                    </div>
-                    {it.variation && (
-                      <div style={{ fontSize: '0.74rem', color: '#059669', fontWeight: 700 }}>
-                        Cor/Var: {it.variation}
-                      </div>
-                    )}
-                  </div>
+            <>
+              {/* BLOCO 1: PRATELEIRA CONSOLIDADA */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 800, textTransform: 'uppercase', color: 'var(--text-secondary)', marginBottom: '0.45rem', letterSpacing: '0.03em' }}>
+                  1º Passo — Pegar na Prateleira ({pickingList.reduce((s, p) => s + p.totalQty, 0)} peças no total)
                 </div>
-              ))}
-            </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))', gap: '0.55rem' }}>
+                  {pickingList.map((it) => (
+                    <div
+                      key={it.key}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '0.65rem',
+                        padding: '0.6rem 0.75rem',
+                        borderRadius: '10px',
+                        background: 'var(--bg-primary)',
+                        border: '1px solid var(--border-color)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          minWidth: '40px',
+                          height: '40px',
+                          borderRadius: '10px',
+                          background: '#7c3aed',
+                          color: '#fff',
+                          fontWeight: 900,
+                          fontSize: '1rem',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {it.totalQty}×
+                      </div>
+                      {it.thumbnail && (
+                        <img
+                          src={it.thumbnail}
+                          alt=""
+                          style={{ width: '40px', height: '40px', borderRadius: '8px', objectFit: 'cover', background: '#fff', flexShrink: 0 }}
+                        />
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: '0.8rem', fontWeight: 800 }}>
+                          {it.ft_id && <span style={{ color: '#7c3aed', marginRight: '5px' }}>{it.ft_id}</span>}
+                          {it.title}
+                        </div>
+                        {it.variation && (
+                          <div style={{ fontSize: '0.74rem', color: '#059669', fontWeight: 700 }}>
+                            Cor/Var: {it.variation}
+                          </div>
+                        )}
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.3 }}>
+                          {(it.targets || []).map((t, ti) => (
+                            <span key={ti} style={{ marginRight: '6px', display: 'inline-block' }}>
+                              <strong style={{ color: '#0ea5e9' }}>#{t.seq}</strong> {t.buyerName.split(' ')[0]} (..{t.shortOrder}) • {t.qty}×
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* BLOCO 2: MAPA ETIQUETA x CAIXA (ORDEM EXATA DO LOTE) */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 800, textTransform: 'uppercase', color: '#059669', marginBottom: '0.45rem', letterSpacing: '0.03em' }}>
+                  2º Passo — Mapa Etiqueta × Caixa (conferir Nome + Final do Pedido na etiqueta 10×15)
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '0.55rem' }}>
+                  {filteredList.map((ship, idx) => {
+                    const seq = idx + 1;
+                    const ch = CHANNEL_META[ship.platform] || CHANNEL_META.ml;
+                    const isDone = Boolean(checkedPackages[ship.uid]);
+                    const shortOrder = String(ship.orderId || '').slice(-6);
+                    const shortTrack = ship.trackingNumber ? String(ship.trackingNumber).slice(-6) : '';
+                    return (
+                      <div
+                        key={`map_${ship.uid}`}
+                        onClick={() => togglePackageChecked(ship.uid)}
+                        style={{
+                          padding: '0.68rem 0.8rem',
+                          borderRadius: '11px',
+                          background: isDone ? 'rgba(16,185,129,0.1)' : 'var(--bg-primary)',
+                          border: isDone ? '1.5px solid #10b981' : `1.5px solid ${ch.border}`,
+                          cursor: 'pointer',
+                          opacity: isDone ? 0.72 : 1,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', marginBottom: '0.35rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <span style={{ padding: '2px 8px', borderRadius: '7px', background: '#0f172a', color: '#fff', fontWeight: 900, fontSize: '0.78rem' }}>
+                              ETIQUETA #{seq}
+                            </span>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 800, color: ch.color }}>{ch.badge}</span>
+                            <span style={{ fontFamily: 'monospace', fontSize: '0.75rem', fontWeight: 800 }}>
+                              ..{shortOrder}{shortTrack ? ` / ..${shortTrack}` : ''}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: '0.75rem', fontWeight: 800, color: isDone ? '#059669' : 'var(--text-secondary)' }}>
+                            {isDone ? '✅ Embalado' : '⬜ Conferir'}
+                          </span>
+                        </div>
+
+                        <div style={{ fontWeight: 800, fontSize: '0.88rem', marginBottom: '0.32rem' }}>
+                          👤 {ship.buyerName}
+                          {ship.cityUf && (
+                            <span style={{ fontWeight: 500, fontSize: '0.76rem', color: 'var(--text-secondary)', marginLeft: '5px' }}>
+                              ({ship.cityUf})
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '0.79rem', paddingTop: '4px', borderTop: '1px dashed var(--border-color)' }}>
+                          {(ship.items || []).map((it, ii) => (
+                            <div key={ii}>
+                              <strong>{it.quantity}×</strong>{' '}
+                              {it.ft_id && <strong style={{ color: '#7c3aed' }}>[{it.ft_id}] </strong>}
+                              {it.title}
+                              {it.variation && <strong style={{ color: '#059669' }}> — {it.variation}</strong>}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -842,7 +1043,8 @@ export default function Envios() {
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          {filteredList.map((ship) => {
+          {filteredList.map((ship, shipIdx) => {
+            const seq = shipIdx + 1;
             const ch = CHANNEL_META[ship.platform] || CHANNEL_META.ml;
             const isSelected = selectedUids.includes(ship.uid);
             const isBusy = busyUid === ship.uid;
@@ -858,7 +1060,7 @@ export default function Envios() {
                   gap: '0.75rem',
                 }}
               >
-                {/* Topo do Card: Canal + Pedido + Cliente + Prazo/Data Futura + Ação */}
+                {/* Topo do Card: Número da Etiqueta + Canal + Pedido + Cliente + Prazo/Data Futura + Ação */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.75rem' }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem' }}>
                     {ship.canPrintNow && (ship.platform === 'ml' || ship.platform === 'shopee') && (
@@ -874,6 +1076,19 @@ export default function Envios() {
 
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            padding: '0.18rem 0.55rem',
+                            borderRadius: '8px',
+                            fontSize: '0.76rem',
+                            fontWeight: 900,
+                            background: '#0f172a',
+                            color: '#fff',
+                          }}
+                          title="Ordem exata da etiqueta na fila / impressão em lote"
+                        >
+                          #{seq}
+                        </span>
                         <span
                           style={{
                             padding: '0.2rem 0.6rem',
