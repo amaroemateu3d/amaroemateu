@@ -271,6 +271,7 @@ export default function Envios() {
           orders: shopeeShipments.map((s) => ({
             order_sn: s.orderId,
             package_number: s.packageNumber,
+            isSplitOrder: Boolean(s.isSplitOrder),
             trackingNumber: s.trackingNumber,
             status: s.status,
             needsArrange: s.needsArrange,

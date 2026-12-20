@@ -465,7 +465,9 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
         const st = String(ord.order_status || '').toUpperCase();
         if (!['READY_TO_SHIP', 'PROCESSED'].includes(st)) continue;
 
-        const pkg = Array.isArray(ord.package_list) && ord.package_list[0] ? ord.package_list[0] : {};
+        const pkgList = Array.isArray(ord.package_list) ? ord.package_list : [];
+        const pkg = pkgList[0] || {};
+        const isSplitOrder = pkgList.length > 1;
         const shipByDateRaw = ord.ship_by_date ? new Date(ord.ship_by_date * 1000).toISOString() : '';
         const deadlineDate = extractSafeDateStr(shipByDateRaw);
         const createdAt = ord.create_time ? new Date(ord.create_time * 1000).toISOString() : '';
@@ -500,6 +502,7 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
           orderId: ord.order_sn,
           shipmentId: ord.order_sn,
           packageNumber: pkg.package_number || '',
+          isSplitOrder,
           trackingNumber: pkg.tracking_number || '',
           carrier: ord.shipping_carrier || pkg.shipping_carrier || 'Shopee Xpress / Correios',
           logisticType: 'dropoff',
@@ -739,7 +742,8 @@ export default async function handler(req, res) {
 
       for (const ord of ordersInput) {
         const orderSn = String(ord.order_sn || ord.orderId || '').trim();
-        const packageNumber = String(ord.package_number || ord.packageNumber || '').trim();
+        const isSplitOrder = Boolean(ord.isSplitOrder);
+        const packageNumber = isSplitOrder ? String(ord.package_number || ord.packageNumber || '').trim() : '';
         const needsArrange = Boolean(ord.needsArrange) || String(ord.status || '').toUpperCase() === 'READY_TO_SHIP';
         if (!orderSn) continue;
 
