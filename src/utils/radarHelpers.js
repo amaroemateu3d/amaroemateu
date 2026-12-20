@@ -126,10 +126,10 @@ export const DEFAULT_12M_PLAN = [
   { mes: 2, fase: 'Fila Prioritária', meta: 7000, maquinas: 2, ftsAlvo: 50, marco: 'Subir 1–2 FTs validadas/sem (STLFlix + utilidades rápidas monocor)' },
   { mes: 3, fase: 'Novo TikTok Shop', meta: 9500, maquinas: 2, ftsAlvo: 54, marco: 'Abrir TikTok Shop novo no CNPJ 3D (0% com. 60d!) + Certificado A1 + EAN GS1' },
   { mes: 4, fase: 'Entrada no ML Full', meta: 12000, maquinas: 2, ftsAlvo: 57, marco: 'Enviar Top 5–8 campeões 100% licenciados para o Mercado Livre FULL' },
-  { mes: 5, fase: '3ª Máquina + Híbridos', meta: 13500, maquinas: 3, ftsAlvo: 60, marco: 'Comprar 3ª Bambu Lab A1 sem AMS (~R$ 2.500) + 1ºs produtos 3D+Acrílico' },
+  { mes: 5, fase: '3ª Máquina + Expansão', meta: 13500, maquinas: 3, ftsAlvo: 60, marco: 'Comprar 3ª Bambu Lab A1 sem AMS (~R$ 2.500) + escalar campeões' },
   { mes: 6, fase: 'Consolidação 6M', meta: 15000, maquinas: 3, ftsAlvo: 62, marco: 'META 6 MESES: R$ 15k/mês online • Lucro líq. ~R$ 4.500/mês' },
   { mes: 7, fase: 'Escala Full + TikTok', meta: 16500, maquinas: 3, ftsAlvo: 64, marco: 'Top 10 campeões no ML Full + Reels semanais com Meshy Pro' },
-  { mes: 8, fase: 'Site & 3D+Acrílico', meta: 18000, maquinas: 3, ftsAlvo: 66, marco: 'Consolidar linha exclusiva 3D + Acrílico + tráfego pro site aem3d.com.br' },
+  { mes: 8, fase: 'Site & Kits Campeões', meta: 18000, maquinas: 3, ftsAlvo: 66, marco: 'Kits de maior ticket + tráfego constante para o site aem3d.com.br' },
   { mes: 9, fase: 'Pré-Alta Temporada', meta: 19500, maquinas: 3, ftsAlvo: 68, marco: 'Preparar estoque + anúncios de Dia das Crianças / Black Friday' },
   { mes: 10, fase: '4ª A1 (se >75% uso)', meta: 21000, maquinas: 4, ftsAlvo: 70, marco: 'Avaliar 4ª A1 sem AMS + Top 12–15 SKUs no ML Full' },
   { mes: 11, fase: 'Black Friday & Kits', meta: 23000, maquinas: 4, ftsAlvo: 72, marco: 'Campanhas de Kits presenteáveis nos 4 canais online' },
@@ -152,6 +152,109 @@ export function getIsoWeekKey(date = new Date()) {
   const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
+
+export const MONTH_NAMES_PT = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+];
+
+export function buildBiweeklyPeriods(planYear = 2027) {
+  const list = [];
+  for (let m = 1; m <= 12; m++) {
+    const mm = String(m).padStart(2, '0');
+    const name = MONTH_NAMES_PT[m - 1];
+    list.push({
+      key: `${planYear}-${mm}-Q1`,
+      year: planYear,
+      month: m,
+      half: 1,
+      shortLabel: `${name.slice(0, 3)}/${planYear} • 1ª Quinz.`,
+      label: `${name}/${planYear} — 1ª Quinzena (dias 01 a 15)`,
+    });
+    list.push({
+      key: `${planYear}-${mm}-Q2`,
+      year: planYear,
+      month: m,
+      half: 2,
+      shortLabel: `${name.slice(0, 3)}/${planYear} • 2ª Quinz.`,
+      label: `${name}/${planYear} — 2ª Quinzena (dias 16 a fim do mês)`,
+    });
+  }
+  return list;
+}
+
+export function getDefaultBiweeklyKey(now = new Date(), planYear = 2027) {
+  const y = now.getFullYear();
+  if (y < planYear) return `${planYear}-01-Q1`;
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const q = now.getDate() <= 15 ? 'Q1' : 'Q2';
+  return `${planYear}-${m}-${q}`;
+}
+
+export const INITIAL_JAN_Q1_PLAN = {
+  periodKey: '2027-01-Q1',
+  generatedAt: '2026-12-20T00:00:00Z',
+  source: 'inicial',
+  diagnostico:
+    'Começo enxuto e sem sobrecarga: nesta 1ª quinzena de Janeiro vamos ativar 2 FTs licenciadas que já têm estoque parado, proteger o estoque dos campeões, postar 2 conteúdos rápidos, alinhar o CNPJ 3D e testar 1 peça nova validada.',
+  recalibracao: {
+    sugerirAjusteMeta: false,
+    novaMetaSugerida: 5000,
+    motivoAjuste: '',
+  },
+  missions: [
+    {
+      id: '2027-01-Q1_m1',
+      category: 'anunciar',
+      owner: 'Daniel',
+      estimatedTime: '40 min',
+      title: 'Subir 2 FTs STLFlix que já têm estoque parado (FT-221 e FT-220)',
+      detail: 'Use o Gerador de Anúncios para publicar FT-221 (Kit Mini Jesus + Banquinho — 10 un) e FT-220 (Kit Mini Jesus + Trono — 6 un) no Site, ML e Shopee — 100% licenciados.',
+      actionRoute: '/gerador-anuncios?ft=FT-221',
+      actionLabel: 'Abrir FT-221 no Gerador →',
+    },
+    {
+      id: '2027-01-Q1_m2',
+      category: 'producao',
+      owner: 'Bruno',
+      estimatedTime: '2 mesas A1',
+      title: 'Garantir estoque dos campeões de Lucro/Hora (FT-16 e FT-131)',
+      detail: 'Manter estoque cheio de FT-16 (Porta Batom c/ Espelho) e FT-131 (Kit Escritório) e usar a divisão 50/50 para nunca zerar no ML nem na Shopee.',
+      actionRoute: '/estoque',
+      actionLabel: 'Abrir Estoque & Produção →',
+    },
+    {
+      id: '2027-01-Q1_m3',
+      category: 'marketing',
+      owner: 'Cintia / Daniel',
+      estimatedTime: '30 min',
+      title: 'Publicar 2 Reels ou Carrosséis dos campeões no Insta',
+      detail: 'Fazer 2 postagens leves com o Assistente de Marketing IA (1 carrossel com fotos IA + 1 vídeo curto do Meshy Pro) levando tráfego para o site aem3d.com.br.',
+      actionRoute: '/marketing-ia',
+      actionLabel: 'Abrir Marketing & Insta IA →',
+    },
+    {
+      id: '2027-01-Q1_m4',
+      category: 'gestao',
+      owner: 'Daniel',
+      estimatedTime: '30 min',
+      title: 'Alinhar abertura do CNPJ 3D com o contador (Simples Anexo II)',
+      detail: 'Confirmar CNAE Indústria 2229-3/99 (alíquota inicial 4,5%) e estrutura societária — assim que o CNPJ sair, abrimos o TikTok Shop limpo (0% com. por 60 dias) e o ML Full.',
+      actionRoute: '',
+      actionLabel: '',
+    },
+    {
+      id: '2027-01-Q1_m5',
+      category: 'novo_produto',
+      owner: 'Daniel & Bruno',
+      estimatedTime: '45 min',
+      title: 'Testar / lançar 1 peça nova validada',
+      detail: 'Escolher 1 novidade rápida no STLFlix ou Meshy Pro (se fizer sentido, com um complemento simples como espelho ou base lisa de acrílico, sem complicar) e validar o Lucro/Hora antes de imprimir.',
+      actionRoute: 'tool:validador',
+      actionLabel: 'Validar Nova Peça →',
+    },
+  ],
+};
 
 // Calendário Sazonal Brasil (alerta ideal 45 a 65 dias antes da data!)
 export function getUpcomingSeasonalEvents(now = new Date()) {

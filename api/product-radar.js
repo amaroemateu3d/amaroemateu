@@ -519,7 +519,7 @@ Retorne APENAS JSON válido:
 
       const modeInstructions = {
         geral_3d: 'Foque em utilidades rápidas monocor ou kits inteligentes (tempo de impressão 1h a 4h na Bambu Lab A1) com alto Lucro/Hora (>= R$ 4/h), alta procura no Mercado Livre e Shopee Brasil, SEM depender de personagens licenciados.',
-        hibrido_acrilico: 'Foque EXCLUSIVAMENTE em produtos HÍBRIDOS IMPRESSÃO 3D + ACRÍLICO CORTADO/GRAVADO A LASER (os sócios têm empresa própria de acrílicos!). Exemplos de categorias: luminárias LED 3D+acrílico, organizadores com espelho/divisórias acrílicas, expositores de colecionáveis/medalhas, placas de mesa e presentes corporativos/afetivos de alto ticket (R$ 65 a R$ 150) e 100% autorais.',
+        hibrido_acrilico: 'Foque em peças em impressão 3D que usem UM COMPLEMENTO SIMPLES de acrílico (ex.: um espelhinho acrílico, uma base retangular simples ou plaquinha lisa — coisa simples e rápida, SEM projetos complexos de acrílico!) com ticket atrativo (R$ 49 a R$ 119) e 100% autoral.',
         stlflix_tendencia: 'Foque em estilos de peças que bombam no catálogo STLFlix e no TikTok Shop Brasil (articulados criativos sem marca registrada, utilidades virais de mesa/cozinha/escritório, luminárias e itens decorativos fotogênicos para Reels) que tenham boa velocidade de impressão em mesa cheia.',
         sazonal: `Foque em produtos sazonais com altíssima procura nos próximos 45–60 dias no Brasil${mesAlvo ? ` (foco: ${mesAlvo})` : ''}, fáceis de produzir em lote na Bambu Lab A1 e 100% livres de marcas registradas.`,
       };
@@ -585,6 +585,194 @@ Retorne APENAS JSON válido no formato:
       });
 
       return res.status(200).json({ ok: true, mode, ideas: enriched });
+    }
+
+    // =========================================================================
+    // 4. GERADOR DE PLANO QUINZENAL AUTO-AJUSTÁVEL COM IA (5 MISSÕES CONCRETAS)
+    // =========================================================================
+    if (action === 'generate_biweekly_plan') {
+      const {
+        periodKey = '2027-01-Q1',
+        periodLabel = 'Janeiro/2027 — 1ª Quinzena (01 a 15)',
+        planMonthNum = 1,
+        monthGoal = 5000,
+        monthActual = 0,
+        projectedMonth = 0,
+        printersCount = 2,
+        capacityPct = 0,
+        readyFtsToLaunch = [],
+        lowStockChampions = [],
+        previousSprintSummary = '',
+        userContextNote = '',
+        nextSeasonalEvent = '',
+        geminiApiKey = '',
+      } = body;
+
+      const topReady = (Array.isArray(readyFtsToLaunch) ? readyFtsToLaunch : []).slice(0, 6);
+      const topLow = (Array.isArray(lowStockChampions) ? lowStockChampions : []).slice(0, 5);
+
+      // Fallback determinístico super prático caso a IA esteja indisponível ou sem créditos
+      const firstReady = topReady[0];
+      const secondReady = topReady[1];
+      const firstLow = topLow[0];
+      const secondLow = topLow[1];
+
+      const fallbackPlan = {
+        diagnostico: `Foco desta quinzena (${periodLabel}): manter o ritmo enxuto para bater ${monthGoal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} no e-commerce sem sobrecarregar a rotina de vocês, priorizando apenas peças licenciadas de alto Lucro/Hora.`,
+        recalibracao: {
+          sugerirAjusteMeta: false,
+          novaMetaSugerida: monthGoal,
+          motivoAjuste: '',
+        },
+        missions: [
+          {
+            id: `m1_${periodKey}`,
+            category: 'anunciar',
+            owner: 'Daniel',
+            estimatedTime: '40 min',
+            title: firstReady
+              ? `Subir ${firstReady.id}${secondReady ? ` e ${secondReady.id}` : ''} no Gerador de Anúncios`
+              : 'Subir 2 FTs licenciadas prontas no Gerador de Anúncios',
+            detail: firstReady
+              ? `Priorize ${firstReady.id} (${firstReady.name} — ${firstReady.estoque} un, R$ ${Number(firstReady.lucroHora || 0).toFixed(2)}/h)${secondReady ? ` e ${secondReady.id} (${secondReady.name})` : ''}. Já tem cadastro e dá ótimo retorno por hora de A1.`
+              : 'Escolha 2 peças seguras (STLFlix ou autorais) de alto Lucro/Hora e publique no Site + ML + Shopee.',
+            actionRoute: firstReady ? `/gerador-anuncios?ft=${encodeURIComponent(firstReady.id)}` : '/gerador-anuncios',
+            actionLabel: firstReady ? `Abrir ${firstReady.id} no Gerador →` : 'Abrir Gerador de Anúncios →',
+          },
+          {
+            id: `m2_${periodKey}`,
+            category: 'producao',
+            owner: 'Bruno',
+            estimatedTime: '2 mesas na A1',
+            title: firstLow
+              ? `Repor estoque dos campeões (${firstLow.id}${secondLow ? ` e ${secondLow.id}` : ''})`
+              : 'Manter estoque mínimo dos Top 5 campeões de giro',
+            detail: firstLow
+              ? `Garantir estoque de ${firstLow.id} (${firstLow.name}, hoje ${firstLow.estoque} un)${secondLow ? ` e ${secondLow.id} (${secondLow.name}, ${secondLow.estoque} un)` : ''} para não pausar anúncios nem perder relevância.`
+              : 'Garantir pelo menos 5 a 8 unidades prontas dos itens que mais giram no ML e Shopee e manter divisão 50/50.',
+            actionRoute: '/estoque',
+            actionLabel: 'Abrir Estoque & Produção →',
+          },
+          {
+            id: `m3_${periodKey}`,
+            category: 'marketing',
+            owner: 'Cintia / Daniel',
+            estimatedTime: '30 min',
+            title: 'Publicar 2 Reels ou Carrosséis dos campeões (Insta & TikTok)',
+            detail: 'Usar as fotos IA ou 1 vídeo curto do Meshy Pro destacando o acabamento 3D e chamando para o site aem3d.com.br.',
+            actionRoute: '/marketing-ia',
+            actionLabel: 'Abrir Marketing & Insta IA →',
+          },
+          {
+            id: `m4_${periodKey}`,
+            category: 'gestao',
+            owner: 'Daniel',
+            estimatedTime: '30 min',
+            title: planMonthNum <= 2
+              ? 'Avançar abertura do CNPJ 3D (Simples Anexo II) e revisar Ads'
+              : 'Revisar travas de margem no IA Ads & Promoções + marco do mês',
+            detail: planMonthNum <= 2
+              ? 'Alinhar com o contador a abertura do CNPJ 3D (CNAE 2229-3/99) para liberar novo TikTok Shop (0% com. 60d) e ML Full, e dar uma olhada rápida de 10 min no IA Ads.'
+              : 'Conferir ROAS, pisos de margem no IA Ads e avançar o passo principal do mês (TikTok Shop / ML Full).',
+            actionRoute: '/ads-ia',
+            actionLabel: 'Abrir IA Ads & Promoções →',
+          },
+          {
+            id: `m5_${periodKey}`,
+            category: 'novo_produto',
+            owner: 'Daniel & Bruno',
+            estimatedTime: '45 min',
+            title: 'Testar / lançar 1 peça nova validada (3D rápido ou c/ complemento simples)',
+            detail: `Escolher 1 novidade do STLFlix, Meshy Pro ou utilidade rápida (se quiser, com complemento simples como espelho ou base lisa de acrílico) e passar no Validador antes de imprimir.${nextSeasonalEvent ? ` Olho em: ${nextSeasonalEvent}.` : ''}`,
+            actionRoute: 'tool:validador',
+            actionLabel: 'Abrir Validador Pré-Impressão →',
+          },
+        ],
+      };
+
+      const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        return res.status(200).json({ ok: true, source: 'fallback', plan: fallbackPlan });
+      }
+
+      const readyText = topReady.length
+        ? topReady.map((f) => `${f.id} (${f.name}, estoque: ${f.estoque}un, lucro/h: R$${Number(f.lucroHora || 0).toFixed(2)}, licenca: ${f.licencaStatus})`).join(' | ')
+        : 'Nenhuma FT pronta listada';
+      const lowText = topLow.length
+        ? topLow.map((f) => `${f.id} (${f.name}, estoque: ${f.estoque}un, vendas90d: ${f.sales90Qty})`).join(' | ')
+        : 'Estoque dos campeões ok';
+
+      const promptText = `Você é diretor estratégico da A&M 3D (impressão 3D com 2x Bambu Lab A1 em tempo parcial: Daniel e Bruno também têm empresa de acrílicos e Cintia tem loja física).
+Crie um PLANO QUINZENAL SUPER SIMPLES, ENXUTO E PRÁTICO (EXATAMENTE 5 missões objetivas) para eles executarem em 15 dias sem sobrecarga!
+
+DADOS REAIS DO SISTEMA AGORA:
+- Período do plano: ${periodLabel} (Mês ${planMonthNum} do plano de 12 meses p/ chegar a R$ 20k-25k/mês SOMENTE em E-commerce)
+- Meta E-commerce do mês: R$ ${monthGoal} | Já faturado no mês: R$ ${monthActual} | Projeção: R$ ${projectedMonth}
+- Máquinas: ${printersCount}x Bambu Lab A1 (ocupação últimos 30d online: ${capacityPct}%)
+- FTs prontas e seguras para anunciar: ${readyText}
+- Campeões com estoque baixo para repor: ${lowText}
+- Próxima data sazonal (45d): ${nextSeasonalEvent || 'Nenhuma imediata'}
+- Resumo da quinzena anterior: ${previousSprintSummary || 'Primeira quinzena do plano'}
+- Observação atual do Daniel: ${userContextNote || 'Sem observação extra'}
+
+REGRAS OBRIGATÓRIAS:
+1. EXATAMENTE 5 missões curtas e realistas para rotina em tempo parcial (somando poucas horas na quinzena).
+2. A Missão 5 DEVE ser sempre "Testar / lançar 1 peça nova validada" (priorizando 3D rápido / STLFlix / Meshy Pro; se mencionar acrílico, APENAS como um complemento simples como um espelho ou base simples — NUNCA projeto complexo de acrílico para não misturar as empresas!).
+3. Cite códigos reais de FT (ex.: FT-221, FT-16) quando houver nos dados acima!
+4. PROIBIDO sugerir marcas registradas/personagens (zero Pokémon, Nike, Stanley, Disney, etc.).
+5. Em "actionRoute", use SOMENTE uma destas rotas válidas: "/gerador-anuncios", "/gerador-anuncios?ft=FT-XXX", "/estoque", "/marketing-ia", "/ads-ia", "/envios", "tool:validador", "tool:radar", "tool:fila" ou "".
+6. Em "recalibracao", avalie com sinceridade se a meta do mês atual ou próximo mês deve ser mantida (sugerirAjusteMeta: false) ou ajustada para cima/baixo conforme o ritmo real e a observação do Daniel.
+
+Retorne APENAS JSON válido:
+{
+  "diagnostico": "2 frases curtas, diretas e motivadoras sobre o foco exato destes 15 dias.",
+  "recalibracao": {
+    "sugerirAjusteMeta": false,
+    "novaMetaSugerida": ${monthGoal},
+    "motivoAjuste": ""
+  },
+  "missions": [
+    {
+      "id": "m1",
+      "category": "anunciar | producao | marketing | gestao | novo_produto",
+      "owner": "Daniel | Bruno | Cintia | Daniel & Bruno",
+      "estimatedTime": "ex: 40 min",
+      "title": "Título curto e direto da missão",
+      "detail": "1-2 frases claras dizendo exatamente o que fazer.",
+      "actionRoute": "/gerador-anuncios?ft=FT-221",
+      "actionLabel": "Abrir no Gerador →"
+    }
+  ]
+}`;
+
+      const parsed = await callGeminiJson({ apiKey, promptText, temperature: 0.55 });
+      if (parsed && Array.isArray(parsed.missions) && parsed.missions.length >= 3) {
+        const cleanMissions = parsed.missions.slice(0, 5).map((m, idx) => ({
+          id: `${periodKey}_m${idx + 1}`,
+          category: String(m.category || 'gestao'),
+          owner: String(m.owner || 'Daniel'),
+          estimatedTime: String(m.estimatedTime || '30 min'),
+          title: String(m.title || `Missão ${idx + 1}`).trim(),
+          detail: String(m.detail || '').trim(),
+          actionRoute: String(m.actionRoute || ''),
+          actionLabel: String(m.actionLabel || (m.actionRoute ? 'Abrir tela →' : '')),
+        }));
+        return res.status(200).json({
+          ok: true,
+          source: 'ai',
+          plan: {
+            diagnostico: String(parsed.diagnostico || fallbackPlan.diagnostico),
+            recalibracao: {
+              sugerirAjusteMeta: Boolean(parsed.recalibracao?.sugerirAjusteMeta),
+              novaMetaSugerida: Number(parsed.recalibracao?.novaMetaSugerida || monthGoal),
+              motivoAjuste: String(parsed.recalibracao?.motivoAjuste || ''),
+            },
+            missions: cleanMissions,
+          },
+        });
+      }
+
+      return res.status(200).json({ ok: true, source: 'fallback', plan: fallbackPlan });
     }
 
     return res.status(400).json({ ok: false, error: `Ação desconhecida: ${action}` });

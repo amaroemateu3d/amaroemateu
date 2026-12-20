@@ -27,6 +27,9 @@ import {
   getUpcomingSeasonalEvents,
   parseAvantProCsv,
   calcQuick3dReturn,
+  buildBiweeklyPeriods,
+  getDefaultBiweeklyKey,
+  INITIAL_JAN_Q1_PLAN,
 } from '../utils/radarHelpers';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -52,6 +55,8 @@ const DEFAULT_CONFIG = {
   tiktokManualByMonth: {}, // { '2026-12': 0 }
   weeklyChecklist: {}, // { '2026-W51': { validar_produtos: true, ... } }
   customPlanMetas: {}, // { '1': 5000, ... }
+  biweeklyPlans: { '2027-01-Q1': INITIAL_JAN_Q1_PLAN }, // { '2027-01-Q1': { diagnostico, recalibracao, missions } }
+  missionStatus: {}, // { '2027-01-Q1_m1': { done: true, note: '' } }
 };
 
 function parseFlexibleHours(val) {
@@ -66,7 +71,11 @@ export default function RadarMetas() {
   const navigate = useNavigate();
   const empresaId = profile?.empresa_id || DEFAULT_EMPRESA_ID;
 
-  const [activeTab, setActiveTab] = useState('metas'); // 'metas' | 'radar' | 'validador' | 'avantpro'
+  const [activeTab, setActiveTab] = useState('plano'); // 'plano' | 'ferramentas'
+  const [toolTab, setToolTab] = useState('validador'); // 'validador' | 'radar' | 'avantpro' | 'metas'
+  const [selectedPeriodKey, setSelectedPeriodKey] = useState(() => getDefaultBiweeklyKey(new Date(), 2027));
+  const [sprintNoteInput, setSprintNoteInput] = useState('');
+  const [generatingSprint, setGeneratingSprint] = useState(false);
   const [loading, setLoading] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
   const [toast, setToast] = useState('');
@@ -209,6 +218,11 @@ export default function RadarMetas() {
             tiktokManualByMonth: d.settings.tiktokManualByMonth || {},
             weeklyChecklist: d.settings.weeklyChecklist || {},
             customPlanMetas: d.settings.customPlanMetas || {},
+            biweeklyPlans: {
+              '2027-01-Q1': INITIAL_JAN_Q1_PLAN,
+              ...(d.settings.biweeklyPlans || {}),
+            },
+            missionStatus: d.settings.missionStatus || {},
           }));
         }
       });
@@ -582,10 +596,10 @@ export default function RadarMetas() {
   };
 
   useEffect(() => {
-    if (activeTab === 'radar' && presets3d.length === 0 && !loadingTrends) {
+    if (activeTab === 'ferramentas' && toolTab === 'radar' && presets3d.length === 0 && !loadingTrends) {
       handleLoadTrends('');
     }
-  }, [activeTab]);
+  }, [activeTab, toolTab]);
 
   const handleAnalyzeRadarQuery = async (customTerm = null, extraParams = {}) => {
     const term = String(customTerm ?? radarQuery).trim();
@@ -961,6 +975,11 @@ export default function RadarMetas() {
     persistConfig(nextConfig, true);
   };
 
+  const openTool = (t) => {
+    setToolTab(t);
+    setActiveTab('ferramentas');
+  };
+
   const sendIdeaToValidator = (idea) => {
     setValForm({
       nome: idea.nome || '',
@@ -974,7 +993,163 @@ export default function RadarMetas() {
       notas: `${idea.porque_vende || ''} ${idea.diferencial_aem3d ? `| Diferencial: ${idea.diferencial_aem3d}` : ''}`.trim(),
     });
     setValResult(null);
-    setActiveTab('validador');
+    openTool('validador');
+  };
+
+  // ===========================================================================
+  // PLANO QUINZENAL AUTO-AJUSTÁVEL (IA PLANEJA, VOCÊS EXECUTAM)
+  // ===========================================================================
+  const allPeriods = useMemo(() => buildBiweeklyPeriods(2027), []);
+  const activePeriodObj = useMemo(
+    () => allPeriods.find((p) => p.key === selectedPeriodKey) || allPeriods[0],
+    [allPeriods, selectedPeriodKey]
+  );
+  const currentSprintPlan = config.biweeklyPlans?.[selectedPeriodKey] || null;
+  const currentSprintMissions = currentSprintPlan?.missions || [];
+  const sprintDoneCount = currentSprintMissions.filter((m) => Boolean(config.missionStatus?.[m.id]?.done)).length;
+
+  const toggleMissionDone = (missionId) => {
+    const prevSt = config.missionStatus?.[missionId] || {};
+    const nextConfig = {
+      ...config,
+      missionStatus: {
+        ...(config.missionStatus || {}),
+        [missionId]: { ...prevSt, done: !prevSt.done },
+      },
+    };
+    persistConfig(nextConfig, true);
+  };
+
+  const updateMissionNote = (missionId, noteVal, saveNow = false) => {
+    const prevSt = config.missionStatus?.[missionId] || {};
+    const nextConfig = {
+      ...config,
+      missionStatus: {
+        ...(config.missionStatus || {}),
+        [missionId]: { ...prevSt, note: noteVal },
+      },
+    };
+    if (saveNow) persistConfig(nextConfig, true);
+    else setConfig(nextConfig);
+  };
+
+  const handleMissionAction = (route) => {
+    if (!route) return;
+    if (route === 'tool:validador') return openTool('validador');
+    if (route === 'tool:radar') return openTool('radar');
+    if (route === 'tool:avantpro') return openTool('avantpro');
+    if (route === 'tool:fila' || route === 'tool:metas') return openTool('metas');
+    if (route.startsWith('/')) navigate(route);
+  };
+
+  const handleGenerateBiweeklyPlan = async () => {
+    setGeneratingSprint(true);
+    try {
+      const planMonthNum = activePeriodObj?.month || 1;
+      const planRow = DEFAULT_12M_PLAN.find((r) => r.mes === planMonthNum) || DEFAULT_12M_PLAN[0];
+      const customMeta = parseNumber(config.customPlanMetas?.[String(planMonthNum)]);
+      const monthGoal = customMeta > 0 ? customMeta : planRow.meta;
+
+      // Coleta FTs seguras prontas para anunciar e campeões com estoque baixo
+      const readyFtsToLaunch = enrichedFts
+        .filter((f) => !f.isOnlineMkt && f.licencaStatus !== 'marca_bloqueada' && f.licencaStatus !== 'somente_loja_fisica' && f.lucroHora >= 3.0)
+        .sort((a, b) => ((b.licMeta.safe ? 1 : 0) - (a.licMeta.safe ? 1 : 0)) || ((b.estoque > 0 ? 1 : 0) - (a.estoque > 0 ? 1 : 0)) || (b.lucroHora - a.lucroHora))
+        .slice(0, 6)
+        .map((f) => ({ id: f.id, name: f.name, estoque: f.estoque, lucroHora: f.lucroHora, licencaStatus: f.licencaStatus }));
+
+      const lowStockChampions = enrichedFts
+        .filter((f) => f.isOnlineMkt && f.sales90Qty > 0 && f.estoque <= 5)
+        .sort((a, b) => b.sales90Qty - a.sales90Qty)
+        .slice(0, 5)
+        .map((f) => ({ id: f.id, name: f.name, estoque: f.estoque, sales90Qty: f.sales90Qty }));
+
+      // Resume a quinzena anterior (se existir) para a IA ajustar a rota automaticamente
+      const curIdx = allPeriods.findIndex((p) => p.key === selectedPeriodKey);
+      let previousSprintSummary = '';
+      if (curIdx > 0) {
+        const prevKey = allPeriods[curIdx - 1].key;
+        const prevPlan = config.biweeklyPlans?.[prevKey];
+        if (prevPlan?.missions?.length) {
+          const doneList = prevPlan.missions.filter((m) => config.missionStatus?.[m.id]?.done).map((m) => m.title);
+          const pendList = prevPlan.missions.filter((m) => !config.missionStatus?.[m.id]?.done).map((m) => {
+            const nt = config.missionStatus?.[m.id]?.note;
+            return nt ? `${m.title} (obs: ${nt})` : m.title;
+          });
+          previousSprintSummary = `Concluídas (${doneList.length}): ${doneList.join('; ') || 'nenhuma'} | Pendentes (${pendList.length}): ${pendList.join('; ') || 'nenhuma'}`;
+        }
+      }
+
+      const nextSeason = seasonalEvents[0] ? `${seasonalEvents[0].name} em ${seasonalEvents[0].daysLeft} dias (${seasonalEvents[0].dateLabel})` : '';
+
+      const resp = await fetch('/api/product-radar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_biweekly_plan',
+          periodKey: selectedPeriodKey,
+          periodLabel: activePeriodObj.label,
+          planMonthNum,
+          monthGoal,
+          monthActual: Number(ecommerceMetrics.totalMonth.toFixed(2)),
+          projectedMonth: Number(ecommerceMetrics.projectedMonth.toFixed(2)),
+          printersCount: Number(config.printersCount || 2),
+          capacityPct: Number(ecommerceMetrics.capacityPct.toFixed(0)),
+          readyFtsToLaunch,
+          lowStockChampions,
+          previousSprintSummary,
+          userContextNote: sprintNoteInput.trim(),
+          nextSeasonalEvent: nextSeason,
+          geminiApiKey,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok || !data.plan) {
+        throw new Error(data.error || 'Erro ao gerar plano da quinzena.');
+      }
+
+      const nextConfig = {
+        ...config,
+        planoMesAtual: planMonthNum,
+        biweeklyPlans: {
+          ...(config.biweeklyPlans || {}),
+          [selectedPeriodKey]: {
+            ...data.plan,
+            periodKey: selectedPeriodKey,
+            generatedAt: new Date().toISOString(),
+            source: data.source || 'ai',
+          },
+        },
+      };
+      await persistConfig(nextConfig, true);
+      showToast(`✨ Plano de ${activePeriodObj.shortLabel} gerado e salvo com sucesso!`);
+    } catch (err) {
+      alert('Erro ao gerar plano da quinzena: ' + (err?.message || err));
+    } finally {
+      setGeneratingSprint(false);
+    }
+  };
+
+  const handleAcceptSuggestedMeta = async (newMeta) => {
+    const planMonthNum = activePeriodObj?.month || 1;
+    const nextConfig = {
+      ...config,
+      customPlanMetas: {
+        ...(config.customPlanMetas || {}),
+        [String(planMonthNum)]: Number(newMeta),
+      },
+      biweeklyPlans: {
+        ...(config.biweeklyPlans || {}),
+        [selectedPeriodKey]: {
+          ...currentSprintPlan,
+          recalibracao: {
+            ...(currentSprintPlan?.recalibracao || {}),
+            sugerirAjusteMeta: false,
+          },
+        },
+      },
+    };
+    await persistConfig(nextConfig, true);
+    showToast(`🎯 Meta do Mês ${planMonthNum} recalibrada para ${fmtBRL(newMeta)}!`);
   };
 
   const vereditoBadgeStyle = (ver) => {
@@ -1092,79 +1267,441 @@ export default function RadarMetas() {
         </div>
       </div>
 
-      {/* Navegação das 4 Sub-Abas */}
+      {/* Navegação Limpa em 2 Níveis: Plano da Quinzena (Principal) vs Ferramentas de Apoio */}
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-          gap: '0.65rem',
-          marginBottom: '1.25rem',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+          gap: '0.75rem',
+          marginBottom: '1.15rem',
         }}
       >
-        {[
-          {
-            id: 'metas',
-            icon: Target,
-            title: '🎯 Metas 12M & Fila Prioritária',
-            sub: `${fmtBRL(ecommerceMetrics.totalMonth)} / ${fmtBRL(ecommerceMetrics.targetMonth)} no mês`,
-            color: '#059669',
-          },
-          {
-            id: 'radar',
-            icon: Radar,
-            title: '🔍 Radar ML & IA Caçadora',
-            sub: 'Tendências ML + 3D & 3D+Acrílico',
-            color: '#0ea5e9',
-          },
-          {
-            id: 'validador',
-            icon: FlaskConical,
-            title: '🧪 Validador Pré-Impressão',
-            sub: `Testar antes de imprimir (${savedOpps.length} salvas)`,
-            color: '#7c3aed',
-          },
-          {
-            id: 'avantpro',
-            icon: FileSpreadsheet,
-            title: '📊 Importador AvantPro (CSV)',
-            sub: 'Cruzar vendas reais × Lucro/Hora A1',
-            color: '#f59e0b',
-          },
-        ].map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              style={{
-                textAlign: 'left',
-                padding: '0.8rem 1rem',
-                borderRadius: '13px',
-                border: active ? `2px solid ${tab.color}` : '1px solid var(--border-color)',
-                background: active ? `${tab.color}14` : 'var(--bg-secondary)',
-                color: 'var(--text-primary)',
-                cursor: 'pointer',
-                transition: 'all 0.15s ease',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700, fontSize: '0.92rem' }}>
-                <Icon size={17} style={{ color: tab.color, flexShrink: 0 }} />
-                <span>{tab.title}</span>
-              </div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
-                {tab.sub}
-              </div>
-            </button>
-          );
-        })}
+        <button
+          type="button"
+          onClick={() => setActiveTab('plano')}
+          style={{
+            textAlign: 'left',
+            padding: '0.9rem 1.1rem',
+            borderRadius: '14px',
+            border: activeTab === 'plano' ? '2px solid #059669' : '1px solid var(--border-color)',
+            background: activeTab === 'plano' ? 'rgba(5,150,105,0.1)' : 'var(--bg-secondary)',
+            color: 'var(--text-primary)',
+            cursor: 'pointer',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800, fontSize: '0.98rem' }}>
+              <Calendar size={18} style={{ color: '#059669' }} />
+              📅 Plano da Quinzena (Foco de Execução)
+            </span>
+            <span style={{ fontSize: '0.76rem', fontWeight: 800, padding: '2px 8px', borderRadius: '99px', background: '#059669', color: '#fff' }}>
+              {sprintDoneCount}/{currentSprintMissions.length || 5}
+            </span>
+          </div>
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.22rem' }}>
+            Só as 5 missões práticas destes 15 dias — a IA planeja e recalibra, vocês executam!
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('ferramentas')}
+          style={{
+            textAlign: 'left',
+            padding: '0.9rem 1.1rem',
+            borderRadius: '14px',
+            border: activeTab === 'ferramentas' ? '2px solid #0ea5e9' : '1px solid var(--border-color)',
+            background: activeTab === 'ferramentas' ? 'rgba(14,165,233,0.1)' : 'var(--bg-secondary)',
+            color: 'var(--text-primary)',
+            cursor: 'pointer',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800, fontSize: '0.98rem' }}>
+            <SlidersHorizontal size={18} style={{ color: '#0ea5e9' }} />
+            🧰 Ferramentas de Apoio (Radar, Validador, AvantPro &amp; FTs)
+          </div>
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.22rem' }}>
+            Abra quando precisar validar 1 peça nova, consultar tendências ML ou subir CSV do AvantPro
+          </div>
+        </button>
       </div>
 
       {/* ===================================================================== */}
-      {/* SUB-ABA 1: METAS E-COMMERCE 12M, MÁQUINAS, SAZONALIDADE & FILA FTs    */}
+      {/* ABA PRINCIPAL LIMPA: PLANO DA QUINZENA (5 MISSÕES AUTO-AJUSTÁVEIS)    */}
       {/* ===================================================================== */}
-      {activeTab === 'metas' && (
+      {activeTab === 'plano' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem' }}>
+          {/* Resumo Ultra Limpo do Mês + Seletor de Quinzena */}
+          <div style={cardStyle}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.9rem' }}>
+              <div style={{ flex: '1 1 300px' }}>
+                <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#059669', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Meta E-commerce do Mês ({currentMonthKey}) • ML + Shopee + Site + TikTok
+                </div>
+                <div style={{ fontSize: '1.75rem', fontWeight: 900, marginTop: '0.12rem' }}>
+                  {fmtBRL(ecommerceMetrics.totalMonth)}
+                  <span style={{ fontSize: '0.92rem', fontWeight: 600, color: 'var(--text-secondary)', marginLeft: '0.45rem' }}>
+                    / {fmtBRL(ecommerceMetrics.targetMonth)} ({ecommerceMetrics.pctGoal.toFixed(0)}%)
+                  </span>
+                </div>
+                <div style={{ height: '10px', background: 'var(--bg-primary)', borderRadius: '99px', overflow: 'hidden', border: '1px solid var(--border-color)', marginTop: '0.5rem', maxWidth: '460px' }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.max(2, ecommerceMetrics.pctGoal))}%`,
+                      height: '100%',
+                      background: ecommerceMetrics.pctGoal >= 100 ? '#10b981' : 'linear-gradient(90deg, #059669, #0ea5e9)',
+                    }}
+                  />
+                </div>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.42rem', display: 'flex', gap: '0.9rem', flexWrap: 'wrap' }}>
+                  <span>Projeção: <strong>{fmtBRL(ecommerceMetrics.projectedMonth)}</strong></span>
+                  <span>Ritmo alvo: <strong style={{ color: '#0284c7' }}>{fmtBRL(ecommerceMetrics.dailyNeeded)}/dia</strong></span>
+                  <span>Máquinas ({config.printersCount}× A1): <strong style={{ color: ecommerceMetrics.capacityPct >= 75 ? '#dc2626' : '#059669' }}>{ecommerceMetrics.capacityPct.toFixed(0)}% uso</strong></span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', minWidth: '270px' }}>
+                <label style={{ fontSize: '0.76rem', fontWeight: 800, color: 'var(--text-secondary)' }}>
+                  📆 Quinzena em Execução:
+                </label>
+                <select
+                  value={selectedPeriodKey}
+                  onChange={(e) => {
+                    const k = e.target.value;
+                    setSelectedPeriodKey(k);
+                    const found = allPeriods.find((p) => p.key === k);
+                    if (found) {
+                      persistConfig({ ...config, planoMesAtual: found.month, metaMesAtualOverride: 0 }, true);
+                    }
+                  }}
+                  style={{ ...inputStyle, fontWeight: 800, fontSize: '0.88rem' }}
+                >
+                  {allPeriods.map((p) => {
+                    const hasSaved = Boolean(config.biweeklyPlans?.[p.key]);
+                    return (
+                      <option key={p.key} value={p.key}>
+                        {p.label} {hasSaved ? '✓' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Card Principal das 5 Missões da Quinzena */}
+          <div style={cardStyle}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.7rem', marginBottom: '0.85rem' }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  🎯 {activePeriodObj?.label}
+                </h2>
+                {currentSprintPlan?.diagnostico && (
+                  <p style={{ margin: '0.3rem 0 0', fontSize: '0.86rem', color: 'var(--text-secondary)', lineHeight: 1.45, maxWidth: '880px' }}>
+                    {currentSprintPlan.diagnostico}
+                  </p>
+                )}
+              </div>
+              {currentSprintMissions.length > 0 && (
+                <span
+                  style={{
+                    padding: '0.32rem 0.78rem',
+                    borderRadius: '99px',
+                    fontSize: '0.82rem',
+                    fontWeight: 800,
+                    background: sprintDoneCount === currentSprintMissions.length ? '#ecfdf5' : '#f1f5f9',
+                    color: sprintDoneCount === currentSprintMissions.length ? '#059669' : '#334155',
+                  }}
+                >
+                  {sprintDoneCount === currentSprintMissions.length
+                    ? '🎉 Quinzena 100% Concluída!'
+                    : `${sprintDoneCount} de ${currentSprintMissions.length} concluídas`}
+                </span>
+              )}
+            </div>
+
+            {/* Banner de Recalibração Sugerida pela IA */}
+            {currentSprintPlan?.recalibracao?.sugerirAjusteMeta && (
+              <div
+                style={{
+                  marginBottom: '0.9rem',
+                  padding: '0.78rem 1rem',
+                  borderRadius: '11px',
+                  background: '#fffbeb',
+                  border: '1.5px solid #f59e0b',
+                  color: '#92400e',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.6rem',
+                  fontSize: '0.84rem',
+                }}
+              >
+                <div>
+                  <strong>🔄 Recalibração sugerida pela IA:</strong> {currentSprintPlan.recalibracao.motivoAjuste}{' '}
+                  (Meta sugerida: <strong>{fmtBRL(currentSprintPlan.recalibracao.novaMetaSugerida)}</strong>)
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleAcceptSuggestedMeta(currentSprintPlan.recalibracao.novaMetaSugerida)}
+                  style={{ padding: '0.4rem 0.85rem', borderRadius: '8px', border: 'none', background: '#d97706', color: '#fff', fontWeight: 800, cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  ✅ Aceitar Nova Meta
+                </button>
+              </div>
+            )}
+
+            {currentSprintMissions.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '2.2rem 1rem', color: 'var(--text-secondary)' }}>
+                <Sparkles size={34} style={{ color: '#7c3aed', marginBottom: '0.5rem' }} />
+                <div style={{ fontWeight: 800, color: 'var(--text-primary)', fontSize: '1rem' }}>
+                  Ainda não geramos o plano de {activePeriodObj?.shortLabel}
+                </div>
+                <p style={{ fontSize: '0.84rem', maxWidth: '480px', margin: '0.35rem auto 1rem' }}>
+                  Clique no botão abaixo que a IA lê suas vendas reais, estoque atual e o que ficou da quinzena anterior para montar exatamente 5 missões simples!
+                </p>
+                <button
+                  type="button"
+                  disabled={generatingSprint}
+                  onClick={handleGenerateBiweeklyPlan}
+                  style={{
+                    padding: '0.68rem 1.3rem',
+                    borderRadius: '11px',
+                    border: 'none',
+                    background: 'linear-gradient(135deg, #059669, #0ea5e9)',
+                    color: '#fff',
+                    fontWeight: 800,
+                    fontSize: '0.9rem',
+                    cursor: generatingSprint ? 'wait' : 'pointer',
+                  }}
+                >
+                  {generatingSprint ? '⏳ IA montando as 5 missões...' : `✨ Gerar Plano de ${activePeriodObj?.shortLabel} com IA`}
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+                {currentSprintMissions.map((m, idx) => {
+                  const st = config.missionStatus?.[m.id] || {};
+                  const done = Boolean(st.done);
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        padding: '0.85rem 1rem',
+                        borderRadius: '12px',
+                        background: done ? 'rgba(16,185,129,0.08)' : 'var(--bg-primary)',
+                        border: done ? '1.5px solid #10b981' : '1px solid var(--border-color)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.5rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.8rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem', flex: '1 1 380px' }}>
+                          <button
+                            type="button"
+                            onClick={() => toggleMissionDone(m.id)}
+                            style={{ background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', color: done ? '#059669' : 'var(--text-secondary)', marginTop: '1px' }}
+                            title="Marcar como concluída"
+                          >
+                            {done ? <CheckSquare size={22} /> : <Square size={22} />}
+                          </button>
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.74rem', fontWeight: 900, padding: '1px 7px', borderRadius: '6px', background: '#0f172a', color: '#fff' }}>
+                                #{idx + 1}
+                              </span>
+                              <strong style={{ fontSize: '0.96rem', textDecoration: done ? 'line-through' : 'none', opacity: done ? 0.72 : 1 }}>
+                                {m.title}
+                              </strong>
+                              <span style={{ fontSize: '0.73rem', fontWeight: 700, padding: '2px 8px', borderRadius: '99px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed' }}>
+                                👤 {m.owner}
+                              </span>
+                              {m.estimatedTime && (
+                                <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                                  ⏱️ {m.estimatedTime}
+                                </span>
+                              )}
+                            </div>
+                            <p style={{ margin: '0.3rem 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                              {m.detail}
+                            </p>
+                          </div>
+                        </div>
+
+                        {m.actionRoute && (
+                          <button
+                            type="button"
+                            onClick={() => handleMissionAction(m.actionRoute)}
+                            style={{
+                              padding: '0.46rem 0.88rem',
+                              borderRadius: '9px',
+                              border: 'none',
+                              background: done ? '#64748b' : '#7c3aed',
+                              color: '#fff',
+                              fontWeight: 700,
+                              fontSize: '0.8rem',
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {m.actionLabel || 'Executar →'}
+                          </button>
+                        )}
+                      </div>
+
+                      <div style={{ paddingLeft: '2rem' }}>
+                        <input
+                          type="text"
+                          placeholder="💬 Anotação rápida (opcional — ex.: 'contador pediu até dia 18' — a IA lê isso na próxima quinzena)"
+                          value={st.note || ''}
+                          onChange={(e) => updateMissionNote(m.id, e.target.value, false)}
+                          onBlur={(e) => updateMissionNote(m.id, e.target.value, true)}
+                          style={{
+                            width: '100%',
+                            padding: '0.36rem 0.65rem',
+                            borderRadius: '8px',
+                            border: '1px dashed var(--border-color)',
+                            background: 'transparent',
+                            color: 'var(--text-primary)',
+                            fontSize: '0.78rem',
+                            boxSizing: 'border-box',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Barra de Recalibração com IA */}
+            <div style={{ marginTop: '1rem', paddingTop: '0.9rem', borderTop: '1px solid var(--border-color)', display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                type="text"
+                placeholder="💬 Como está o momento de vocês? (opcional — ex.: 'semana corrida nos acrílicos', 'CNPJ saiu!', 'queremos focar na Shopee')"
+                value={sprintNoteInput}
+                onChange={(e) => setSprintNoteInput(e.target.value)}
+                style={{ ...inputStyle, flex: '1 1 340px' }}
+              />
+              <button
+                type="button"
+                disabled={generatingSprint}
+                onClick={handleGenerateBiweeklyPlan}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                  padding: '0.6rem 1.1rem',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #059669, #0ea5e9)',
+                  color: '#fff',
+                  fontWeight: 800,
+                  fontSize: '0.84rem',
+                  cursor: generatingSprint ? 'wait' : 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <Sparkles size={15} />
+                {generatingSprint ? 'Recalibrando com IA...' : '✨ Recalibrar / Gerar esta Quinzena com IA'}
+              </button>
+            </div>
+          </div>
+
+          {/* Curva do Ano + Datas Sazonais recolhidos p/ manter a tela limpa */}
+          <details style={cardStyle}>
+            <summary style={{ cursor: 'pointer', fontWeight: 800, fontSize: '0.92rem', color: 'var(--text-primary)' }}>
+              🗺️ Ver Curva de Metas do Ano (Jan → Dez: R$ 5k → R$ 25k) e Próximas Datas Sazonais
+            </summary>
+            <div style={{ marginTop: '0.9rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))', gap: '0.5rem' }}>
+                {DEFAULT_12M_PLAN.map((m) => {
+                  const customM = parseNumber(config.customPlanMetas?.[String(m.mes)]);
+                  const val = customM > 0 ? customM : m.meta;
+                  const isCurrent = activePeriodObj?.month === m.mes;
+                  return (
+                    <button
+                      key={m.mes}
+                      type="button"
+                      onClick={() => {
+                        const mm = String(m.mes).padStart(2, '0');
+                        setSelectedPeriodKey(`2027-${mm}-Q1`);
+                        persistConfig({ ...config, planoMesAtual: m.mes, metaMesAtualOverride: 0 }, true);
+                      }}
+                      style={{
+                        textAlign: 'left',
+                        padding: '0.58rem 0.7rem',
+                        borderRadius: '10px',
+                        border: isCurrent ? '2px solid #059669' : '1px solid var(--border-color)',
+                        background: isCurrent ? 'rgba(5,150,105,0.1)' : 'var(--bg-primary)',
+                        color: 'var(--text-primary)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.72rem', fontWeight: 800, color: isCurrent ? '#059669' : 'var(--text-secondary)' }}>
+                        MÊS {m.mes} • {m.maquinas}× A1
+                      </div>
+                      <div style={{ fontWeight: 900, fontSize: '0.98rem', margin: '2px 0' }}>{fmtBRL(val)}</div>
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{m.fase}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.5rem' }}>
+                {seasonalEvents.map((ev) => (
+                  <div key={ev.name} style={{ padding: '0.55rem 0.75rem', borderRadius: '9px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)', fontSize: '0.78rem' }}>
+                    <strong>📅 {ev.name} ({ev.dateLabel})</strong> — em <strong>{ev.daysLeft}d</strong>
+                    <div style={{ color: 'var(--text-secondary)', marginTop: '2px' }}>{ev.ideas}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </details>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* BARRA INTERNA DE FERRAMENTAS DE APOIO (SO APARECE NA ABA FERRAMENTAS) */}
+      {/* ===================================================================== */}
+      {activeTab === 'ferramentas' && (
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '1rem', padding: '0.55rem', borderRadius: '12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)' }}>
+          {[
+            { id: 'validador', label: `🧪 Validador Pré-Impressão (${savedOpps.length})`, color: '#7c3aed' },
+            { id: 'radar', label: '🔍 Radar ML & IA Caçadora', color: '#0ea5e9' },
+            { id: 'avantpro', label: '📊 Importador AvantPro (CSV)', color: '#f59e0b' },
+            { id: 'metas', label: `🛡️ Fila de FTs, Licenças & Máquinas (${queueCounts.ready} prontas)`, color: '#059669' },
+          ].map((t) => {
+            const active = toolTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setToolTab(t.id)}
+                style={{
+                  padding: '0.48rem 0.9rem',
+                  borderRadius: '9px',
+                  border: active ? `2px solid ${t.color}` : '1px solid var(--border-color)',
+                  background: active ? `${t.color}18` : 'var(--bg-primary)',
+                  color: active ? t.color : 'var(--text-primary)',
+                  fontWeight: 800,
+                  fontSize: '0.82rem',
+                  cursor: 'pointer',
+                }}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* FERRAMENTA: FILA DE FTs, LICENÇAS & DETALHES DE METAS                 */}
+      {/* ===================================================================== */}
+      {activeTab === 'ferramentas' && toolTab === 'metas' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
           {/* Linha 1: Termômetro da Meta + Ocupação das Máquinas */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1rem' }}>
@@ -1478,7 +2015,7 @@ export default function RadarMetas() {
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('radar');
+                    openTool('radar');
                     handleGenerateAiWinners('sazonal');
                   }}
                   style={{
@@ -1777,7 +2314,7 @@ export default function RadarMetas() {
       {/* ===================================================================== */}
       {/* SUB-ABA 2: RADAR MERCADO LIVRE + IA CAÇADORA DE VENCEDORES            */}
       {/* ===================================================================== */}
-      {activeTab === 'radar' && (
+      {activeTab === 'ferramentas' && toolTab === 'radar' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
           {/* Bloco 1: IA Caçadora de Produtos Vencedores */}
           <div style={cardStyle}>
@@ -1795,7 +2332,7 @@ export default function RadarMetas() {
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.9rem' }}>
               {[
-                { id: 'hibrido_acrilico', label: '💎 Linha Exclusiva 3D + Acrílico', color: '#7c3aed' },
+                { id: 'hibrido_acrilico', label: '💎 3D c/ Complemento Simples Acrílico', color: '#7c3aed' },
                 { id: 'geral_3d', label: '⚡ 3D Rápido Monocor (Alto Lucro/h)', color: '#059669' },
                 { id: 'stlflix_tendencia', label: '🎬 Estilo STLFlix / Viral TikTok', color: '#ec4899' },
                 { id: 'sazonal', label: `📅 Sazonal (${seasonalEvents[0]?.name || 'Próx. 45d'})`, color: '#f59e0b' },
@@ -2077,7 +2614,7 @@ export default function RadarMetas() {
                         precoManual: String(radarResult.market?.medianPrice || radarResult.market?.avgPrice || ''),
                       }));
                       setValResult(radarResult);
-                      setActiveTab('validador');
+                      openTool('validador');
                     }}
                     style={{
                       padding: '0.45rem 0.8rem',
@@ -2239,7 +2776,7 @@ export default function RadarMetas() {
       {/* ===================================================================== */}
       {/* SUB-ABA 3: VALIDADOR PRÉ-IMPRESSÃO (STLFLIX / AUTORAL / 3D+ACRÍLICO)  */}
       {/* ===================================================================== */}
-      {activeTab === 'validador' && (
+      {activeTab === 'ferramentas' && toolTab === 'validador' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(370px, 1fr))', gap: '1rem' }}>
             {/* Formulário */}
@@ -2653,7 +3190,7 @@ export default function RadarMetas() {
       {/* ===================================================================== */}
       {/* SUB-ABA 4: IMPORTADOR AVANTPRO (CSV / EXCEL)                          */}
       {/* ===================================================================== */}
-      {activeTab === 'avantpro' && (
+      {activeTab === 'ferramentas' && toolTab === 'avantpro' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
           <div style={cardStyle}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.8rem', marginBottom: '0.85rem' }}>
