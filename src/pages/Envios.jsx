@@ -64,6 +64,7 @@ export default function Envios() {
   const [busyUid, setBusyUid] = useState('');
   const [batchBusy, setBatchBusy] = useState('');
   const [showPickingList, setShowPickingList] = useState(false);
+  const [pdfPreviewModal, setPdfPreviewModal] = useState(null); // { url, title }
   const [toast, setToast] = useState('');
 
   // Rastreia etiquetas Shopee/Site impressas hoje no navegador (para facilitar reimpressão)
@@ -193,29 +194,59 @@ export default function Envios() {
     setSelectedUids(ids);
   };
 
-  // Abre blob PDF retornado pelo servidor em nova aba para impressão direta na 10x15
-  const openBinaryLabelResponse = async (resp, fallbackFilename) => {
+  // Abre aba imediatamente no clique (evita bloqueio de popup do navegador que forçava "Salvar como")
+  const openPendingPrintTab = (labelTitle = 'Gerando etiqueta 10×15...') => {
+    try {
+      const w = window.open('', '_blank');
+      if (w && !w.closed) {
+        w.document.write(
+          `<!doctype html><html><head><title>${labelTitle}</title></head>` +
+          `<body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;font-family:system-ui,sans-serif;background:#0f172a;color:#fff;text-align:center;padding:24px;">` +
+          `<div><div style="font-size:40px;margin-bottom:12px;">🖨️</div>` +
+          `<h2 style="margin:0 0 8px;">${labelTitle}</h2>` +
+          `<p style="margin:0;color:#94a3b8;font-size:14px;">Aguarde alguns segundos — o PDF vai abrir aqui pronto para imprimir sem precisar salvar.</p></div></body></html>`
+        );
+        w.document.close();
+        return w;
+      }
+    } catch {
+      // fallback via modal inline abaixo
+    }
+    return null;
+  };
+
+  // Abre blob PDF retornado pelo servidor direto no visualizador do navegador (sem pedir para salvar!)
+  const openBinaryLabelResponse = async (resp, fallbackFilename, preOpenedWin = null, modalTitle = 'Etiqueta 10×15') => {
     const ct = String(resp.headers.get('content-type') || '').toLowerCase();
     if (!resp.ok || ct.includes('application/json')) {
+      if (preOpenedWin && !preOpenedWin.closed) preOpenedWin.close();
       const errData = await resp.json().catch(() => ({}));
       throw new Error(errData?.error || `Erro HTTP ${resp.status} ao gerar etiqueta.`);
     }
-    const blob = await resp.blob();
-    const blobUrl = URL.createObjectURL(blob);
-    if (ct.includes('application/pdf')) {
-      const win = window.open(blobUrl, '_blank', 'noopener');
-      if (!win) {
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fallbackFilename;
-        a.click();
+
+    const arrayBuf = await resp.arrayBuffer();
+    const isPdf = ct.includes('application/pdf') || (arrayBuf.byteLength >= 4 && new TextDecoder().decode(arrayBuf.slice(0, 4)) === '%PDF');
+
+    if (isPdf) {
+      const pdfBlob = new Blob([arrayBuf], { type: 'application/pdf' });
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      if (preOpenedWin && !preOpenedWin.closed) {
+        preOpenedWin.location.replace(blobUrl);
+        return;
       }
-    } else {
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = fallbackFilename;
-      a.click();
+      // Se o navegador bloqueou popups, exibe direto no modal interno pronto p/ imprimir sem baixar!
+      setPdfPreviewModal({ url: blobUrl, title: modalTitle });
+      return;
     }
+
+    // Somente arquivos não-PDF (ex.: ZPL2 .zip) fazem download
+    if (preOpenedWin && !preOpenedWin.closed) preOpenedWin.close();
+    const rawBlob = new Blob([arrayBuf], { type: ct || 'application/octet-stream' });
+    const blobUrl = URL.createObjectURL(rawBlob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = fallbackFilename;
+    a.click();
   };
 
   // Imprimir 1 ou várias etiquetas do Mercado Livre
@@ -225,9 +256,11 @@ export default function Envios() {
     if (isBatch) setBatchBusy('ml');
     else setBusyUid(mlShipments[0].uid);
 
+    const mlFmt = printerFormat === 'zpl2' ? 'zpl2' : 'pdf';
+    const preWin = mlFmt === 'pdf' ? openPendingPrintTab(`Carregando ${mlShipments.length} etiqueta(s) Mercado Livre...`) : null;
+
     try {
       const ids = mlShipments.map((s) => s.shipmentId).filter(Boolean);
-      const mlFmt = printerFormat === 'zpl2' ? 'zpl2' : 'pdf';
       const resp = await fetch('/api/shipping-labels', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -240,12 +273,15 @@ export default function Envios() {
       });
       await openBinaryLabelResponse(
         resp,
-        mlFmt === 'zpl2' ? `etiquetas_ml_zpl_${Date.now()}.zip` : `etiquetas_ml_10x15_${Date.now()}.pdf`
+        mlFmt === 'zpl2' ? `etiquetas_ml_zpl_${Date.now()}.zip` : `etiquetas_ml_10x15_${Date.now()}.pdf`,
+        preWin,
+        `Etiquetas Mercado Livre (${ids.length})`
       );
       showToast(`🖨️ ${ids.length} etiqueta(s) do Mercado Livre aberta(s) para impressão!`);
       // Recarrega em background após 2s para mover para "Já Impressos"
       setTimeout(() => loadShipments(), 2200);
     } catch (err) {
+      if (preWin && !preWin.closed) preWin.close();
       alert('Erro ao gerar etiqueta ML: ' + (err?.message || err));
     } finally {
       setBusyUid('');
@@ -259,6 +295,9 @@ export default function Envios() {
     const isBatch = shopeeShipments.length > 1;
     if (isBatch) setBatchBusy('shopee');
     else setBusyUid(shopeeShipments[0].uid);
+
+    // Abre a aba sincronamente no clique para o PDF abrir direto no navegador sem pedir para salvar!
+    const preWin = openPendingPrintTab(`Gerando ${shopeeShipments.length} etiqueta(s) 10×15 Shopee...`);
 
     try {
       const resp = await fetch('/api/shipping-labels', {
@@ -278,11 +317,17 @@ export default function Envios() {
           })),
         }),
       });
-      await openBinaryLabelResponse(resp, `etiquetas_shopee_10x15_${Date.now()}.pdf`);
+      await openBinaryLabelResponse(
+        resp,
+        `etiquetas_shopee_10x15_${Date.now()}.pdf`,
+        preWin,
+        `Etiquetas Shopee 10×15 (${shopeeShipments.length})`
+      );
       markLocallyPrinted(shopeeShipments.map((s) => s.uid));
-      showToast(`🖨️ ${shopeeShipments.length} etiqueta(s) 10×15 da Shopee gerada(s) com sucesso!`);
+      showToast(`🖨️ ${shopeeShipments.length} etiqueta(s) 10×15 da Shopee aberta(s) direto no navegador!`);
       setTimeout(() => loadShipments(), 2500);
     } catch (err) {
+      if (preWin && !preWin.closed) preWin.close();
       alert('Erro ao gerar etiqueta Shopee: ' + (err?.message || err));
     } finally {
       setBusyUid('');
@@ -1083,6 +1128,63 @@ export default function Envios() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Visualizador PDF embutido (fallback automático caso o navegador bloqueie nova aba) */}
+      {pdfPreviewModal && (
+        <div
+          onClick={() => setPdfPreviewModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            background: 'rgba(15,23,42,0.82)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(900px, 95vw)',
+              height: '90vh',
+              background: '#fff',
+              borderRadius: '14px',
+              overflow: 'hidden',
+              display: 'flex',
+              flexDirection: 'column',
+              boxShadow: '0 24px 60px rgba(0,0,0,0.35)',
+            }}
+          >
+            <div style={{ padding: '0.75rem 1rem', background: '#0f172a', color: '#fff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+              <strong style={{ fontSize: '0.92rem' }}>🖨️ {pdfPreviewModal.title}</strong>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <a
+                  href={pdfPreviewModal.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ padding: '0.38rem 0.75rem', borderRadius: '8px', background: '#0ea5e9', color: '#fff', textDecoration: 'none', fontSize: '0.8rem', fontWeight: 700 }}
+                >
+                  Abrir em Nova Aba ↗
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPdfPreviewModal(null)}
+                  style={{ padding: '0.38rem 0.75rem', borderRadius: '8px', border: 'none', background: '#334155', color: '#fff', fontSize: '0.8rem', fontWeight: 700, cursor: 'pointer' }}
+                >
+                  Fechar
+                </button>
+              </div>
+            </div>
+            <iframe
+              src={pdfPreviewModal.url}
+              title={pdfPreviewModal.title}
+              style={{ flex: 1, width: '100%', border: 'none' }}
+            />
+          </div>
         </div>
       )}
     </div>
