@@ -133,23 +133,38 @@ export default function Envios() {
     loadShipments();
   }, [empresaId]);
 
-  // Classifica buckets considerando etiquetas recém-impressas na sessão
+  // Classifica buckets: quando etiqueta Shopee/Site já foi impressa hoje, move exclusivamente para 'printed' (sem duplicar!)
   const classifiedShipments = useMemo(() => {
     return shipments.map((s) => {
-      if (s.bucket === 'ready_today' && s.platform === 'shopee' && !s.needsArrange && locallyPrinted.includes(s.uid)) {
-        return { ...s, printedLocally: true };
+      if (s.bucket === 'ready_today' && !s.needsArrange && locallyPrinted.includes(s.uid)) {
+        return { ...s, bucket: 'printed', printedLocally: true };
       }
       return s;
     });
   }, [shipments, locallyPrinted]);
 
+  // Contadores exatos derivados da lista classificada (garante 0 duplicidade entre abas!)
+  const liveCounts = useMemo(() => {
+    const ready = classifiedShipments.filter((s) => s.bucket === 'ready_today');
+    const future = classifiedShipments.filter((s) => s.bucket === 'future');
+    const printed = classifiedShipments.filter((s) => s.bucket === 'printed');
+    const invoice = classifiedShipments.filter((s) => s.bucket === 'invoice_pending');
+    return {
+      readyTodayCount: ready.length,
+      futureCount: future.length,
+      printedCount: printed.length,
+      invoicePendingCount: invoice.length,
+      byChannel: {
+        ml: ready.filter((s) => s.platform === 'ml').length,
+        shopee: ready.filter((s) => s.platform === 'shopee').length,
+        site: ready.filter((s) => s.platform === 'site').length,
+      },
+    };
+  }, [classifiedShipments]);
+
   const filteredList = useMemo(() => {
     return classifiedShipments.filter((s) => {
-      if (activeBucket === 'printed') {
-        if (s.bucket !== 'printed' && !s.printedLocally) return false;
-      } else if (s.bucket !== activeBucket) {
-        return false;
-      }
+      if (s.bucket !== activeBucket) return false;
       if (channelFilter !== 'all' && s.platform !== channelFilter) return false;
       return true;
     });
@@ -679,15 +694,15 @@ export default function Envios() {
             id: 'ready_today',
             icon: Printer,
             title: '🔥 Enviar Hoje',
-            count: summary.readyTodayCount,
-            sub: `ML: ${summary.byChannel?.ml || 0} • Shopee: ${summary.byChannel?.shopee || 0} • Site: ${summary.byChannel?.site || 0}`,
+            count: liveCounts.readyTodayCount,
+            sub: `ML: ${liveCounts.byChannel.ml} • Shopee: ${liveCounts.byChannel.shopee} • Site: ${liveCounts.byChannel.site}`,
             color: '#059669',
           },
           {
             id: 'future',
             icon: CalendarClock,
             title: '🗓️ Agendados / Futuros',
-            count: summary.futureCount,
+            count: liveCounts.futureCount,
             sub: summary.nextReleaseDate
               ? `Próx. liberação: ${formatDateBR(summary.nextReleaseDate)}`
               : 'Nenhum agendado p/ dias futuros',
@@ -697,7 +712,7 @@ export default function Envios() {
             id: 'printed',
             icon: CheckCircle2,
             title: '✅ Já Impressos',
-            count: summary.printedCount + locallyPrinted.filter((id) => shipments.some((s) => s.uid === id && s.bucket !== 'printed')).length,
+            count: liveCounts.printedCount,
             sub: 'Prontos p/ levar ao ponto ou reimprimir',
             color: '#7c3aed',
           },
@@ -705,7 +720,7 @@ export default function Envios() {
             id: 'invoice_pending',
             icon: FileWarning,
             title: '📄 Aguardando DC-e / NF-e',
-            count: summary.invoicePendingCount,
+            count: liveCounts.invoicePendingCount,
             sub: 'Clique no pedido p/ emitir DC-e/NF-e no ML',
             color: '#d97706',
           },

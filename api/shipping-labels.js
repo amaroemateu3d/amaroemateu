@@ -646,7 +646,12 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
         });
 
         const addr = ord.recipient_address || {};
-        const cityUf = [addr.city, addr.state].filter(Boolean).join(' - ');
+        const cleanUnmasked = (v) => {
+          const s = String(v || '').trim();
+          return s && !/^[*•\s-]+$/.test(s) ? s : '';
+        };
+        const cityUf = [cleanUnmasked(addr.city), cleanUnmasked(addr.state)].filter(Boolean).join(' - ');
+        const cleanBuyer = cleanUnmasked(addr.name) || cleanUnmasked(ord.buyer_username) || 'Cliente Shopee';
         const isReadyToArrange = st === 'READY_TO_SHIP';
 
         results.push({
@@ -671,7 +676,7 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
           deadlineRaw: shipByDateRaw,
           deadlineDate,
           createdAt,
-          buyerName: addr.name || ord.buyer_username || 'Cliente Shopee',
+          buyerName: cleanBuyer,
           cityUf,
           totalAmount: Number(Number(ord.total_amount || 0).toFixed(2)),
           items,
