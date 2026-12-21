@@ -388,8 +388,9 @@ export default function Envios() {
         preWin,
         `Etiquetas Mercado Livre (${ids.length})`
       );
+      markLocallyPrinted(mlShipments.map((s) => s.uid));
       showToast(`🖨️ ${ids.length} etiqueta(s) do Mercado Livre aberta(s) para impressão!`);
-      // Recarrega em background após 2s para mover para "Já Impressos"
+      // Recarrega em background após 2s para sincronizar com o ML
       setTimeout(() => loadShipments(), 2200);
     } catch (err) {
       if (preWin && !preWin.closed) preWin.close();

@@ -434,6 +434,24 @@ async function fetchMlPendingShipments(empresaId, lookup, warnings) {
           if (logisticType === 'fulfillment') return null;
           if (!['pending', 'handling', 'ready_to_ship'].includes(status)) return null;
 
+          // Ignora pacotes que já foram entregues no ponto de coleta / coletados pela transportadora
+          // (no ML xd_drop_off, status continua 'ready_to_ship' com substatus 'dropped_off' até o caminhão bipar)
+          const ML_ALREADY_DROPPED_SUBSTATUSES = new Set([
+            'dropped_off',
+            'picked_up',
+            'in_hub',
+            'in_warehouse',
+            'in_transit',
+            'out_for_delivery',
+            'delivered',
+            'handed_to_carrier',
+            'shipped',
+            'dispatched',
+            'returned_to_hub',
+            'returned_to_warehouse',
+          ]);
+          if (ML_ALREADY_DROPPED_SUBSTATUSES.has(substatus)) return null;
+
           const leadTime = ship.lead_time || ship.shipping_option || {};
           const bufferingDateRaw =
             leadTime?.buffering?.date ||
@@ -454,10 +472,19 @@ async function fetchMlPendingShipments(empresaId, lookup, warnings) {
           let bucket = 'ready_today';
           let statusLabel = 'Pronto p/ imprimir';
 
+          const ML_PRINTED_SUBSTATUSES = new Set([
+            'printed',
+            'in_packing_list',
+            'in_pickup_list',
+            'ready_for_pickup',
+            'ready_for_dropoff',
+            'waiting_for_carrier_authorization',
+          ]);
+
           if (['invoice_pending', 'fiscal_data_pending'].includes(substatus)) {
             bucket = 'invoice_pending';
             statusLabel = 'Aguardando DC-e / NF-e';
-          } else if (substatus === 'printed') {
+          } else if (ML_PRINTED_SUBSTATUSES.has(substatus)) {
             bucket = 'printed';
             statusLabel = 'Etiqueta já impressa';
           } else if (
@@ -620,6 +647,11 @@ async function fetchShopeePendingShipments(empresaId, lookup, warnings) {
 
         const pkgList = Array.isArray(ord.package_list) ? ord.package_list : [];
         const pkg = pkgList[0] || {};
+        const logStatus = String(pkg.logistics_status || '').toUpperCase();
+        // Ignora pacotes Shopee já entregues no ponto de coleta / coletados
+        if (['LOGISTICS_PICKUP_DONE', 'LOGISTICS_IN_TRANSIT', 'LOGISTICS_DELIVERY_DONE'].includes(logStatus)) {
+          continue;
+        }
         const isSplitOrder = pkgList.length > 1;
         const shipByDateRaw = ord.ship_by_date ? new Date(ord.ship_by_date * 1000).toISOString() : '';
         const deadlineDate = extractSafeDateStr(shipByDateRaw);
