@@ -14,6 +14,7 @@ import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre'
 import {
   generateDimensionsInfographic,
   normalizeToSquareMarketplaceBlob,
+  parseDimensionParts,
 } from '../services/listingImageGenerator';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -242,6 +243,15 @@ export default function GeradorAnuncios() {
     gift: false,
   });
   const [includeInfographic, setIncludeInfographic] = useState(true);
+  const [dimPhotoOpts, setDimPhotoOpts] = useState({
+    larguraCm: '',
+    alturaCm: '',
+    profundidadeCm: '',
+    extraDetail: '',
+    showLogo: true,
+    showDetailsFooter: true,
+  });
+  const [generatingDimOnly, setGeneratingDimOnly] = useState(false);
   const [aiSlotPrompts, setAiSlotPrompts] = useState({
     white_bg: '',
     lifestyle: '',
@@ -537,6 +547,15 @@ export default function GeradorAnuncios() {
       estoqueInicial: String(Math.max(0, Number(ftObj.estoque || 0))),
       coresText: varsNames,
     });
+    const parsedDim = parseDimensionParts(d.medidaSemCaixa || '');
+    setDimPhotoOpts({
+      larguraCm: parsedDim.largura,
+      alturaCm: parsedDim.altura,
+      profundidadeCm: parsedDim.profundidade,
+      extraDetail: '',
+      showLogo: true,
+      showDetailsFooter: true,
+    });
 
     // Coleta fotos já existentes no Site ou ML como fotos base iniciais
     const existingPhotos = [];
@@ -795,6 +814,13 @@ export default function GeradorAnuncios() {
         setMlColorVariants(nextColorVars);
         setMlUseColorFamily(nextColorVars.length >= 2);
       }
+      const parsedSaveDim = parseDimensionParts(updatedData.medidaSemCaixa || '');
+      setDimPhotoOpts((prev) => ({
+        ...prev,
+        larguraCm: prev.larguraCm || parsedSaveDim.largura,
+        alturaCm: prev.alturaCm || parsedSaveDim.altura,
+        profundidadeCm: prev.profundidadeCm || parsedSaveDim.profundidade,
+      }));
       setMlCategoryQuery(updatedData.nomePeca);
       setStep(2);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -938,21 +964,27 @@ export default function GeradorAnuncios() {
       }
 
       if (includeInfographic) {
-        setGeneratingPhotoStatus('Montando Infográfico de Medidas Reais (Grátis)...');
+        setGeneratingPhotoStatus('Montando Foto Técnica de Medidas com linhas finas e Logo (Grátis)...');
         // Usa a Capa Fundo Branco recém-criada se existir, senão a foto base selecionada!
         const bestForInfo = created.find((c) => c.mode === 'white_bg')?.dataUrl || refPhoto.url;
         const info = await generateDimensionsInfographic({
           photoUrl: bestForInfo,
           productName: ftForm.nomePeca,
           medidasSemCaixa: ftForm.medidaSemCaixa,
+          larguraCm: dimPhotoOpts.larguraCm,
+          alturaCm: dimPhotoOpts.alturaCm,
+          profundidadeCm: dimPhotoOpts.profundidadeCm,
           pesoGramas: ftForm.pesoGramas,
           material: ftForm.material,
           cor: ftForm.coresText,
+          extraDetail: dimPhotoOpts.extraDetail,
+          showLogo: dimPhotoOpts.showLogo,
+          showDetailsFooter: dimPhotoOpts.showDetailsFooter,
         });
         const infoCloudUrl = await uploadSinglePhotoToCloud(info.blob, selectedFtId || ftForm.indiceFt, 'info');
         created.push({
           id: `info_${Date.now()}`,
-          label: 'Infográfico — Medidas & Especificações (Grátis)',
+          label: 'Foto Técnica — Medidas & Detalhes (Grátis)',
           mode: 'infographic',
           isAi: false,
           prompt: '',
@@ -968,6 +1000,52 @@ export default function GeradorAnuncios() {
     } finally {
       setGeneratingPhotos(false);
       setGeneratingPhotoStatus('');
+    }
+  };
+
+  // Gera ou atualiza SOMENTE a Foto Técnica de Medidas (instantâneo, grátis, sem regerar fotos IA!)
+  const handleGenerateDimensionsPhotoOnly = async () => {
+    const whiteBgPhoto = finalPhotos.find((p) => p.mode === 'white_bg');
+    const refPhoto = sourcePhotos[selectedSourceIdx] || sourcePhotos[0];
+    const bestUrl = whiteBgPhoto?.publicUrl || whiteBgPhoto?.dataUrl || refPhoto?.url || finalPhotos[0]?.dataUrl;
+    if (!bestUrl) {
+      return alert('Suba ou gere pelo menos 1 foto primeiro para montar a foto de medidas!');
+    }
+    setGeneratingDimOnly(true);
+    try {
+      const info = await generateDimensionsInfographic({
+        photoUrl: bestUrl,
+        productName: ftForm.nomePeca,
+        medidasSemCaixa: ftForm.medidaSemCaixa,
+        larguraCm: dimPhotoOpts.larguraCm,
+        alturaCm: dimPhotoOpts.alturaCm,
+        profundidadeCm: dimPhotoOpts.profundidadeCm,
+        pesoGramas: ftForm.pesoGramas,
+        material: ftForm.material,
+        cor: ftForm.coresText,
+        extraDetail: dimPhotoOpts.extraDetail,
+        showLogo: dimPhotoOpts.showLogo,
+        showDetailsFooter: dimPhotoOpts.showDetailsFooter,
+      });
+      const infoCloudUrl = await uploadSinglePhotoToCloud(info.blob, selectedFtId || ftForm.indiceFt, 'info');
+      const newPhotoObj = {
+        id: `info_${Date.now()}`,
+        label: 'Foto Técnica — Medidas & Detalhes (Grátis)',
+        mode: 'infographic',
+        isAi: false,
+        prompt: '',
+        dataUrl: infoCloudUrl || info.dataUrl,
+        blob: info.blob,
+        publicUrl: infoCloudUrl,
+      };
+      setFinalPhotos((prev) => {
+        const withoutOld = prev.filter((p) => p.mode !== 'infographic');
+        return [...withoutOld, newPhotoObj];
+      });
+    } catch (err) {
+      alert('Erro ao gerar foto de medidas: ' + (err?.message || String(err)));
+    } finally {
+      setGeneratingDimOnly(false);
     }
   };
 
@@ -2125,11 +2203,101 @@ export default function GeradorAnuncios() {
                   })}
                 </div>
 
-                {/* Toggle Infográfico Grátis */}
-                <label style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 14px', borderRadius: '12px', background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.35)', cursor: 'pointer', fontSize: '0.88rem', fontWeight: 700 }}>
-                  <input type="checkbox" checked={includeInfographic} onChange={(e) => setIncludeInfographic(e.target.checked)} style={{ width: '18px', height: '18px', accentColor: '#059669' }} />
-                  <span>📐 Incluir Foto Infográfico de Medidas Reais da FT (100% Grátis • sem risco de IA errar números!)</span>
-                </label>
+                {/* Bloco Foto Técnica Minimalista de Medidas (linhas finas + losangos + Logo A&M 3D + detalhes) */}
+                <div style={{ padding: '12px 14px', borderRadius: '12px', background: 'rgba(16,185,129,0.07)', border: '1.5px solid rgba(16,185,129,0.35)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer', fontSize: '0.88rem', fontWeight: 800 }}>
+                      <input type="checkbox" checked={includeInfographic} onChange={(e) => setIncludeInfographic(e.target.checked)} style={{ width: '18px', height: '18px', accentColor: '#059669' }} />
+                      <span>📐 Incluir Foto Técnica de Medidas (estilo limpo c/ linhas finas, losangos e Logo A&amp;M 3D — 100% Grátis!)</span>
+                    </label>
+                    {includeInfographic && (
+                      <button
+                        type="button"
+                        className="btn-outline btn-sm"
+                        disabled={generatingDimOnly || (sourcePhotos.length === 0 && finalPhotos.length === 0)}
+                        onClick={handleGenerateDimensionsPhotoOnly}
+                        style={{ borderColor: '#059669', color: '#047857', fontWeight: 800, background: '#ecfdf5' }}
+                      >
+                        {generatingDimOnly ? '⏳ Gerando...' : '⚡ Gerar / Atualizar só Medidas'}
+                      </button>
+                    )}
+                  </div>
+
+                  {includeInfographic && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px', borderTop: '1px dashed rgba(16,185,129,0.35)' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px', alignItems: 'end' }}>
+                        <div>
+                          <label style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'block', marginBottom: '3px' }}>↔️ Largura (embaixo, cm)</label>
+                          <input
+                            type="text"
+                            placeholder="Ex: 22"
+                            value={dimPhotoOpts.larguraCm}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, larguraCm: e.target.value }))}
+                            style={{ ...inputStyle, padding: '0.42rem 0.65rem', fontSize: '0.84rem', fontWeight: 700 }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'block', marginBottom: '3px' }}>↕️ Altura (direita, cm)</label>
+                          <input
+                            type="text"
+                            placeholder="Ex: 25"
+                            value={dimPhotoOpts.alturaCm}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, alturaCm: e.target.value }))}
+                            style={{ ...inputStyle, padding: '0.42rem 0.65rem', fontSize: '0.84rem', fontWeight: 700 }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'block', marginBottom: '3px' }}>📦 Profundidade (rodapé, cm)</label>
+                          <input
+                            type="text"
+                            placeholder="Opcional (ex: 6)"
+                            value={dimPhotoOpts.profundidadeCm}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, profundidadeCm: e.target.value }))}
+                            style={{ ...inputStyle, padding: '0.42rem 0.65rem', fontSize: '0.84rem' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ fontSize: '0.73rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'block', marginBottom: '3px' }}>✨ Detalhe extra (opcional)</label>
+                          <input
+                            type="text"
+                            placeholder="Ex: Articulado / Com espelho"
+                            value={dimPhotoOpts.extraDetail}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, extraDetail: e.target.value }))}
+                            style={{ ...inputStyle, padding: '0.42rem 0.65rem', fontSize: '0.82rem' }}
+                          />
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center', fontSize: '0.78rem', fontWeight: 700 }}>
+                        <button
+                          type="button"
+                          className="btn-outline btn-sm"
+                          onClick={() => setDimPhotoOpts((p) => ({ ...p, larguraCm: p.alturaCm, alturaCm: p.larguraCm }))}
+                          style={{ padding: '3px 9px', fontSize: '0.74rem' }}
+                          title="Troca Largura com Altura"
+                        >
+                          ⇄ Inverter Largura / Altura
+                        </button>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={dimPhotoOpts.showLogo}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, showLogo: e.target.checked }))}
+                          />
+                          🏷️ Incluir Logo A&amp;M 3D
+                        </label>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={dimPhotoOpts.showDetailsFooter}
+                            onChange={(e) => setDimPhotoOpts((p) => ({ ...p, showDetailsFooter: e.target.checked }))}
+                          />
+                          📋 Rodapé discreto (Material / Peso / Profundidade)
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                   <button type="button" className="btn-outline" onClick={handleUseOriginalPhotosDirectly} disabled={sourcePhotos.length === 0}>
