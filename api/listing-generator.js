@@ -70,6 +70,44 @@ function formatColorName(raw) {
     .replace(/^./, (c) => c.toUpperCase());
 }
 
+async function tryApplyMlPriceDiscount(itemId, dealPrice, mlHeaders = {}) {
+  const cleanDeal = Number(Number(dealPrice || 0).toFixed(2));
+  if (!itemId || cleanDeal <= 0) {
+    return { applied: false, reason: 'Preço promocional inválido.' };
+  }
+  try {
+    const now = new Date();
+    const start = new Date(now.getTime() + 60 * 1000);
+    const finish = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const fmtIso = (d) => d.toISOString().slice(0, 19);
+
+    const postResp = await fetch(
+      `https://api.mercadolibre.com/seller-promotions/items/${encodeURIComponent(itemId)}?app_version=v2`,
+      {
+        method: 'POST',
+        headers: mlHeaders,
+        body: JSON.stringify({
+          promotion_type: 'PRICE_DISCOUNT',
+          deal_price: cleanDeal,
+          start_date: fmtIso(start),
+          finish_date: fmtIso(finish),
+        }),
+      }
+    );
+    const postData = await postResp.json().catch(() => ({}));
+    if (postResp.ok) {
+      return { applied: true, dealPrice: cleanDeal, raw: postData };
+    }
+    const reason =
+      postData?.message ||
+      (Array.isArray(postData?.cause) ? postData.cause.map((c) => c.message || c.code).join(' | ') : '') ||
+      `HTTP ${postResp.status}`;
+    return { applied: false, reason };
+  } catch (err) {
+    return { applied: false, reason: err?.message || String(err) };
+  }
+}
+
 async function fetchMlCategoryMeta(categoryId, mlHeaders = {}) {
   const cid = String(categoryId || '').trim();
   if (!cid) return null;
@@ -717,6 +755,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         packageInfo = {},
         extraAttributes = [],
         publishPaused = true,
+        promoDealPrice = 0, // opcional: se > 0 e ativo, já tenta aplicar PRICE_DISCOUNT (ex: 30% OFF) na criação!
         colorVariants = [], // opcional: [{ color, sku, availableQuantity, pictureUrls }] -> cria Família multi-cor!
       } = body;
 
@@ -1018,6 +1057,10 @@ Retorne EXCLUSIVAMENTE JSON válido:
         }
 
         let finalStatus = created.status || 'active';
+        let promoApplied = false;
+        let promoReason = '';
+        const targetDealPrice = Number(promoDealPrice || 0);
+
         if (publishPaused) {
           const pauseResp = await fetch(`https://api.mercadolibre.com/items/${itemId}`, {
             method: 'PUT',
@@ -1027,6 +1070,17 @@ Retorne EXCLUSIVAMENTE JSON válido:
           if (pauseResp.ok) {
             finalStatus = 'paused';
           }
+          if (targetDealPrice > 0 && targetDealPrice < numPrice * 0.95) {
+            promoReason = 'Criado pausado — assim que ativar no ML, clique em "Aplicar Desconto" ou aguarde o robô de Ads & Promos.';
+          }
+        } else if (targetDealPrice > 0 && targetDealPrice < numPrice * 0.95) {
+          // Anúncio criado ATIVO no preço Cadastro "De" -> tenta aplicar o desconto (ex: 30% OFF) automaticamente!
+          await new Promise((r) => setTimeout(r, 1200));
+          const discRes = await tryApplyMlPriceDiscount(itemId, targetDealPrice, mlHeaders);
+          promoApplied = discRes.applied;
+          promoReason = discRes.applied
+            ? ''
+            : `ML ainda não liberou promoção para anúncio recém-criado (${discRes.reason}) — o robô de Ads & Promos aplicará automaticamente assim que liberar!`;
         }
 
         return {
@@ -1042,6 +1096,9 @@ Retorne EXCLUSIVAMENTE JSON válido:
           status: finalStatus,
           thumbnail: created.secure_thumbnail || created.thumbnail || (variantPics[0] || cleanPics[0]),
           price: Number(created.price || numPrice),
+          promoApplied,
+          promoDealPrice: promoApplied ? Number(targetDealPrice.toFixed(2)) : 0,
+          promoReason,
         };
       };
 
@@ -1119,7 +1176,37 @@ Retorne EXCLUSIVAMENTE JSON válido:
         status: singleRes.status,
         thumbnail: singleRes.thumbnail,
         price: singleRes.price,
+        promoApplied: singleRes.promoApplied,
+        promoDealPrice: singleRes.promoDealPrice,
+        promoReason: singleRes.promoReason,
         items: [singleRes],
+      });
+    }
+
+    // =========================================================================
+    // 6. APLICAR DESCONTO (PRICE_DISCOUNT) EM 1 OU MAIS MLBs RECÉM-CRIADOS
+    // =========================================================================
+    if (action === 'apply_ml_discount') {
+      const { accessToken = '', itemIds = [], dealPrice = 0 } = body;
+      if (!accessToken) return res.status(400).json({ ok: false, error: 'Token do Mercado Livre não informado.' });
+      const ids = (Array.isArray(itemIds) ? itemIds : []).map((x) => String(x || '').trim()).filter(Boolean);
+      const cleanDeal = Number(Number(dealPrice || 0).toFixed(2));
+      if (ids.length === 0 || cleanDeal <= 0) {
+        return res.status(400).json({ ok: false, error: 'Informe os MLBs e o preço promocional válido.' });
+      }
+      const mlHeaders = {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      };
+      const results = [];
+      for (const id of ids) {
+        const r = await tryApplyMlPriceDiscount(id, cleanDeal, mlHeaders);
+        results.push({ itemId: id, ...r });
+      }
+      return res.status(200).json({
+        ok: true,
+        appliedCount: results.filter((r) => r.applied).length,
+        results,
       });
     }
 

@@ -349,9 +349,10 @@ export default function GeradorAnuncios() {
   const [mlUseColorFamily, setMlUseColorFamily] = useState(false);
   const [mlColorVariants, setMlColorVariants] = useState([]); // [{ id, varId, color, sku, stock, coverPhotoIdx, enabled }]
   const [mlListingType, setMlListingType] = useState('gold_special'); // Clássico
-  const [mlUseBasePrice, setMlUseBasePrice] = useState(false);
+  const [mlUseBasePrice, setMlUseBasePrice] = useState(true); // PADRÃO: criar no Cadastro "De" p/ rodar com ~30% OFF e bater margem de 30%!
   const [mlPublishPaused, setMlPublishPaused] = useState(true); // PADRÃO: entrar PAUSADO p/ revisão!
   const [publishingMl, setPublishingMl] = useState(false);
+  const [applyingMlDiscount, setApplyingMlDiscount] = useState(false);
   const [mlPublishedInfo, setMlPublishedInfo] = useState(null);
   const [savingShopeePrice, setSavingShopeePrice] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState('');
@@ -1672,6 +1673,7 @@ export default function GeradorAnuncios() {
           },
           extraAttributes: extraAttrsArr,
           publishPaused: mlPublishPaused,
+          promoDealPrice: mlUseBasePrice ? parseNumber(pricingForm.mlPrice) : 0,
           colorVariants: colorVariantsPayload,
         }),
       });
@@ -1718,7 +1720,7 @@ export default function GeradorAnuncios() {
           permalink: it.permalink,
           status: it.status,
           price: it.price,
-          price_promo: 0,
+          price_promo: it.promoApplied ? Number(it.promoDealPrice || 0) : 0,
           stock_ml: Math.max(1, parseInt(it.availableQuantity, 10) || 1),
           ft_id: linkedFtId,
           variations: [],
@@ -1764,6 +1766,62 @@ export default function GeradorAnuncios() {
       alert('Erro ao publicar no Mercado Livre: ' + (err?.message || String(err)));
     } finally {
       setPublishingMl(false);
+    }
+  };
+
+  // Aplica o desconto alvo (ex: 30% OFF -> preço de venda saudável) nos anúncios ML recém-criados
+  const handleApplyMlDiscountNow = async () => {
+    const items = Array.isArray(mlPublishedInfo?.items) && mlPublishedInfo.items.length > 0
+      ? mlPublishedInfo.items
+      : mlPublishedInfo?.itemId
+      ? [mlPublishedInfo]
+      : [];
+    const targetDeal = parseNumber(pricingForm.mlPrice);
+    if (items.length === 0 || targetDeal <= 0) return;
+
+    setApplyingMlDiscount(true);
+    try {
+      const tokObj = await getValidMlToken(empresaId);
+      if (!tokObj?.access_token) throw new Error('Mercado Livre não conectado.');
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'apply_ml_discount',
+          accessToken: tokObj.access_token,
+          itemIds: items.map((x) => x.itemId),
+          dealPrice: targetDeal,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Erro ao aplicar promoção.');
+
+      const resMap = Object.fromEntries((data.results || []).map((r) => [r.itemId, r]));
+      setMlPublishedInfo((prev) => {
+        if (!prev) return prev;
+        const nextItems = (Array.isArray(prev.items) ? prev.items : [prev]).map((it) => {
+          const r = resMap[it.itemId];
+          if (!r) return it;
+          return {
+            ...it,
+            promoApplied: Boolean(r.applied),
+            promoDealPrice: r.applied ? targetDeal : 0,
+            promoReason: r.applied ? '' : r.reason || '',
+          };
+        });
+        return { ...prev, items: nextItems };
+      });
+
+      if (data.appliedCount > 0) {
+        alert(`🏷️ Promoção aplicada com sucesso em ${data.appliedCount}/${items.length} anúncio(s) para ${fmtBRL(targetDeal)}!`);
+      } else {
+        const firstReason = data.results?.[0]?.reason || 'O ML ainda não liberou promoção para o anúncio (verifique se já está Ativo).';
+        alert(`⚠️ O Mercado Livre ainda não liberou o desconto agora:\n${firstReason}\n\nSem problema: assim que o anúncio estiver ativo e elegível, o robô de IA Ads & Promoções aplica o desconto automaticamente!`);
+      }
+    } catch (err) {
+      alert('Erro ao aplicar desconto no ML: ' + (err?.message || String(err)));
+    } finally {
+      setApplyingMlDiscount(false);
     }
   };
 
@@ -3817,11 +3875,20 @@ export default function GeradorAnuncios() {
                     </div>
                     <div>
                       <label style={{ fontSize: '0.76rem', fontWeight: 700, display: 'block', marginBottom: '3px' }}>Valor ao Criar</label>
-                      <select value={mlUseBasePrice ? 'base' : 'sale'} onChange={(e) => setMlUseBasePrice(e.target.value === 'base')} style={{ ...inputStyle, fontSize: '0.82rem' }}>
-                        <option value="sale">Venda ({fmtBRL(pricingForm.mlPrice)})</option>
-                        <option value="base">Cadastro "De" ({fmtBRL(pricingForm.mlBasePrice)})</option>
+                      <select value={mlUseBasePrice ? 'base' : 'sale'} onChange={(e) => setMlUseBasePrice(e.target.value === 'base')} style={{ ...inputStyle, fontSize: '0.82rem', fontWeight: 700 }}>
+                        <option value="base">Cadastro "De" ({fmtBRL(pricingForm.mlBasePrice)}) — Padrão 30% OFF</option>
+                        <option value="sale">Venda Direta ({fmtBRL(pricingForm.mlPrice)})</option>
                       </select>
                     </div>
+                  </div>
+                  <div style={{ fontSize: '0.73rem', padding: '6px 9px', borderRadius: '8px', background: mlUseBasePrice ? 'rgba(16,185,129,0.09)' : 'var(--bg-secondary)', border: `1px solid ${mlUseBasePrice ? 'rgba(16,185,129,0.35)' : 'var(--border-color)'}`, color: mlUseBasePrice ? '#047857' : 'var(--text-secondary)', lineHeight: 1.4 }}>
+                    {mlUseBasePrice ? (
+                      <>
+                        🏷️ <strong>Padrão 30% OFF:</strong> nasce em <strong>{fmtBRL(pricingForm.mlBasePrice)}</strong> para cair em <strong>{fmtBRL(pricingForm.mlPrice)}</strong> (margem 30%) com desconto — o robô de <strong>IA Ads &amp; Promoções</strong> ajusta automaticamente assim que o ML liberar!
+                      </>
+                    ) : (
+                      <>⚡ Cria direto no preço final de venda (<strong>{fmtBRL(pricingForm.mlPrice)}</strong>) sem preço riscado inicial.</>
+                    )}
                   </div>
 
                   {/* CONFIRMAÇÃO EXPLÍCITA: PAUSADO vs ATIVO */}
@@ -3871,7 +3938,7 @@ export default function GeradorAnuncios() {
                   })()}
 
                   {mlPublishedInfo && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', padding: '8px 10px', borderRadius: '9px', background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.35)' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '9px 10px', borderRadius: '9px', background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.35)' }}>
                       {mlPublishedInfo.isFamily && mlPublishedInfo.familyId && (
                         <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#047857' }}>
                           🎨 Família agrupada no ML (#{mlPublishedInfo.familyId})
@@ -3881,10 +3948,29 @@ export default function GeradorAnuncios() {
                         ? mlPublishedInfo.items
                         : [mlPublishedInfo]
                       ).map((it) => (
-                        <a key={it.itemId} href={it.permalink} target="_blank" rel="noreferrer" style={{ fontSize: '0.8rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                          <CheckCircle2 size={15} /> {it.color ? `${it.color} — ` : ''}{it.itemId} ({it.status}) <ExternalLink size={13} />
-                        </a>
+                        <div key={it.itemId} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                          <a href={it.permalink} target="_blank" rel="noreferrer" style={{ fontSize: '0.8rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                            <CheckCircle2 size={15} /> {it.color ? `${it.color} — ` : ''}{it.itemId} ({it.status})
+                            {it.promoApplied ? ` • 🏷️ Promo ${fmtBRL(it.promoDealPrice)}` : ''} <ExternalLink size={13} />
+                          </a>
+                          {it.promoReason && (
+                            <span style={{ fontSize: '0.7rem', color: '#475569', paddingLeft: '20px' }}>{it.promoReason}</span>
+                          )}
+                        </div>
                       ))}
+                      {mlUseBasePrice && !(Array.isArray(mlPublishedInfo.items) ? mlPublishedInfo.items : [mlPublishedInfo]).every((x) => x.promoApplied) && (
+                        <button
+                          type="button"
+                          className="btn-outline btn-sm"
+                          disabled={applyingMlDiscount}
+                          onClick={handleApplyMlDiscountNow}
+                          style={{ marginTop: '4px', borderColor: '#059669', color: '#047857', background: '#ecfdf5', fontWeight: 800, fontSize: '0.75rem' }}
+                        >
+                          {applyingMlDiscount
+                            ? '⏳ Aplicando desconto no ML...'
+                            : `🏷️ Tentar aplicar 30% OFF (${fmtBRL(pricingForm.mlPrice)}) agora`}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
