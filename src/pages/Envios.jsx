@@ -68,32 +68,100 @@ export default function Envios() {
   const [pdfPreviewModal, setPdfPreviewModal] = useState(null); // { url, title }
   const [toast, setToast] = useState('');
 
-  // Rastreia etiquetas Shopee/Site impressas hoje no navegador (para facilitar reimpressão)
-  const [locallyPrinted, setLocallyPrinted] = useState(() => {
+  // Rastreia etiquetas impressas (sincronizado na nuvem via Supabase + cache localStorage p/ funcionar Casa ↔ Escritório!)
+  const PRINTED_TTL_MS = 14 * 24 * 60 * 60 * 1000; // mantém por 14 dias
+  const prunePrintedMap = (rawMap = {}) => {
+    const now = Date.now();
+    const clean = {};
+    Object.entries(rawMap || {}).forEach(([uid, ts]) => {
+      const time = typeof ts === 'number' ? ts : Date.parse(ts);
+      if (!Number.isNaN(time) && now - time <= PRINTED_TTL_MS) {
+        clean[uid] = time;
+      }
+    });
+    return clean;
+  };
+
+  const [printedMap, setPrintedMap] = useState(() => {
     try {
-      const saved = localStorage.getItem('am3d_printed_today');
-      const parsed = saved ? JSON.parse(saved) : {};
-      const todayKey = new Date().toISOString().slice(0, 10);
-      return parsed.date === todayKey ? (parsed.uids || []) : [];
+      const savedV2 = localStorage.getItem('am3d_printed_map_v2');
+      if (savedV2) return prunePrintedMap(JSON.parse(savedV2));
+      // Migração suave do formato antigo am3d_printed_today
+      const savedOld = localStorage.getItem('am3d_printed_today');
+      if (savedOld) {
+        const parsed = JSON.parse(savedOld);
+        const migrated = {};
+        (parsed.uids || []).forEach((u) => { migrated[u] = Date.now(); });
+        return migrated;
+      }
+      return {};
     } catch {
-      return [];
+      return {};
     }
   });
+
+  const locallyPrinted = useMemo(() => Object.keys(printedMap), [printedMap]);
 
   const showToast = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3600);
   };
 
+  const persistPrintedMapCloud = async (nextMap) => {
+    try {
+      localStorage.setItem('am3d_printed_map_v2', JSON.stringify(nextMap));
+    } catch {}
+    try {
+      await supabase.from('ecommerce_channel_defaults').upsert(
+        {
+          channel_id: 'envios_printed_uids',
+          empresa_id: empresaId,
+          nome: 'Etiquetas Já Impressas (Central de Envios)',
+          settings: { map: nextMap },
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'channel_id' }
+      );
+    } catch (err) {
+      console.warn('[Envios] Falha ao sincronizar etiquetas impressas na nuvem:', err?.message || err);
+    }
+  };
+
+  const loadPrintedMapFromCloud = async () => {
+    try {
+      const { data } = await supabase
+        .from('ecommerce_channel_defaults')
+        .select('settings')
+        .eq('channel_id', 'envios_printed_uids')
+        .limit(1);
+      const cloudMap = prunePrintedMap(data?.[0]?.settings?.map || {});
+      setPrintedMap((prev) => {
+        const merged = prunePrintedMap({ ...prev, ...cloudMap });
+        try {
+          localStorage.setItem('am3d_printed_map_v2', JSON.stringify(merged));
+        } catch {}
+        return merged;
+      });
+    } catch {}
+  };
+
   const markLocallyPrinted = (uids = []) => {
-    setLocallyPrinted((prev) => {
-      const next = Array.from(new Set([...prev, ...uids]));
-      try {
-        localStorage.setItem(
-          'am3d_printed_today',
-          JSON.stringify({ date: new Date().toISOString().slice(0, 10), uids: next })
-        );
-      } catch {}
+    if (!uids.length) return;
+    setPrintedMap((prev) => {
+      const now = Date.now();
+      const next = prunePrintedMap({ ...prev });
+      uids.forEach((u) => { next[u] = now; });
+      persistPrintedMapCloud(next);
+      return next;
+    });
+  };
+
+  const unmarkLocallyPrinted = (uid) => {
+    if (!uid) return;
+    setPrintedMap((prev) => {
+      const next = { ...prev };
+      delete next[uid];
+      persistPrintedMapCloud(next);
       return next;
     });
   };
@@ -130,13 +198,14 @@ export default function Envios() {
   };
 
   useEffect(() => {
+    loadPrintedMapFromCloud();
     loadShipments();
   }, [empresaId]);
 
-  // Classifica buckets: quando etiqueta Shopee/Site já foi impressa hoje, move exclusivamente para 'printed' (sem duplicar!)
+  // Classifica buckets: quando etiqueta já foi impressa (neste PC ou em outro via Supabase), move exclusivamente para 'printed' (sem duplicar!)
   const classifiedShipments = useMemo(() => {
     return shipments.map((s) => {
-      if (s.bucket === 'ready_today' && !s.needsArrange && locallyPrinted.includes(s.uid)) {
+      if (s.bucket === 'ready_today' && locallyPrinted.includes(s.uid)) {
         return { ...s, bucket: 'printed', printedLocally: true };
       }
       return s;
@@ -1252,31 +1321,78 @@ export default function Envios() {
                         {isBusy ? 'Gerando...' : ship.bucket === 'printed' ? 'Reimprimir Etiqueta ML' : 'Imprimir Etiqueta ML'}
                       </button>
                     ) : ship.platform === 'shopee' ? (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handlePrintShopee([ship])}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.4rem',
-                          padding: '0.52rem 0.95rem',
-                          borderRadius: '10px',
-                          border: 'none',
-                          background: '#ea580c',
-                          color: '#fff',
-                          fontWeight: 800,
-                          fontSize: '0.82rem',
-                          cursor: isBusy ? 'wait' : 'pointer',
-                        }}
-                      >
-                        <Printer size={15} />
-                        {isBusy
-                          ? 'Organizando & Baixando...'
-                          : ship.needsArrange
-                          ? 'Organizar Envio & Etiqueta 10×15'
-                          : 'Imprimir Etiqueta 10×15'}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handlePrintShopee([ship])}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            padding: '0.52rem 0.95rem',
+                            borderRadius: '10px',
+                            border: 'none',
+                            background: '#ea580c',
+                            color: '#fff',
+                            fontWeight: 800,
+                            fontSize: '0.82rem',
+                            cursor: isBusy ? 'wait' : 'pointer',
+                          }}
+                        >
+                          <Printer size={15} />
+                          {isBusy
+                            ? 'Organizando & Baixando...'
+                            : ship.bucket === 'printed'
+                            ? 'Reimprimir Etiqueta 10×15'
+                            : ship.needsArrange
+                            ? 'Organizar Envio & Etiqueta 10×15'
+                            : 'Imprimir Etiqueta 10×15'}
+                        </button>
+                        {ship.bucket === 'ready_today' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              markLocallyPrinted([ship.uid]);
+                              showToast('✅ Pedido movido para "Já Impressos" (sincronizado em todos os PCs).');
+                            }}
+                            style={{
+                              padding: '0.5rem 0.72rem',
+                              borderRadius: '10px',
+                              border: '1px solid #cbd5e1',
+                              background: '#fff',
+                              color: '#475569',
+                              fontWeight: 700,
+                              fontSize: '0.76rem',
+                              cursor: 'pointer',
+                            }}
+                            title="Marcar como já impresso (se imprimiu fora do sistema ou em outro PC)"
+                          >
+                            ✓ Já imprimi
+                          </button>
+                        ) : ship.printedLocally ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              unmarkLocallyPrinted(ship.uid);
+                              showToast('↩️ Pedido retornado para "Enviar Hoje".');
+                            }}
+                            style={{
+                              padding: '0.5rem 0.72rem',
+                              borderRadius: '10px',
+                              border: '1px solid #cbd5e1',
+                              background: '#fff',
+                              color: '#64748b',
+                              fontWeight: 700,
+                              fontSize: '0.75rem',
+                              cursor: 'pointer',
+                            }}
+                            title="Voltar este pedido para a aba Enviar Hoje"
+                          >
+                            ↩️ Voltar
+                          </button>
+                        ) : null}
+                      </>
                     ) : (
                       <>
                         <button
