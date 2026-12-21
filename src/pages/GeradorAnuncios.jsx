@@ -558,12 +558,22 @@ export default function GeradorAnuncios() {
         .map((f, idx) => {
           const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(`${folder}/${f.name}`);
           const url = pubData?.publicUrl || '';
+          const fname = String(f.name || '').toLowerCase();
+          const isInfo = fname.includes('_info.');
+          const isWhite = fname.includes('_white_bg');
+          const varMatch = fname.match(/_var_([a-z0-9]+)_/);
+          const detectedColor = varMatch?.[1] ? formatColorTitle(varMatch[1]) : '';
           return {
             id: `cloud_${f.name}`,
-            label: `Foto Salva na Nuvem ${idx + 1}`,
-            mode: idx === 0 ? 'white_bg' : 'lifestyle',
-            isAi: true,
+            label: isInfo
+              ? 'Foto Técnica — Medidas & Detalhes'
+              : detectedColor
+              ? `Foto ${detectedColor} (${idx + 1})`
+              : `Foto Salva na Nuvem ${idx + 1}`,
+            mode: isInfo ? 'infographic' : isWhite ? 'white_bg' : idx === 0 ? 'white_bg' : 'lifestyle',
+            isAi: !isInfo,
             prompt: '',
+            variantColor: isInfo ? '' : detectedColor,
             dataUrl: url,
             blob: null,
             publicUrl: url,
@@ -1421,19 +1431,62 @@ export default function GeradorAnuncios() {
     return urls;
   };
 
-  // Passo 5A: Publicar 100% Automático no Site Oficial (aem3d.com.br)
+  // Passo 5A: Publicar 100% Automático no Site Oficial (aem3d.com.br) — já com fotos por variação!
   const handlePublishToSite = async () => {
     if (!selectedFtId) return alert('Salve a FT no Passo 1 primeiro.');
     setPublishingSite(true);
     try {
       const publicUrls = await ensurePublicPhotoUrls();
       const prevSite = overridesMap.site?.[selectedFtId] || {};
+
+      // Monta variacoesLoja com foto capa + galeria individual de cada cor para o Site trocar a foto ao clicar na variação!
+      const galleryMeta = finalPhotos.length > 0
+        ? finalPhotos.map((p, idx) => ({ idx, variantColor: p.variantColor || '', mode: p.mode || '' }))
+        : sourcePhotos.map((p, idx) => ({ idx, variantColor: '', mode: 'original' }));
+
+      const ftVarsList = Array.isArray(selectedFtObj?.data?.variacoesEstoque)
+        ? selectedFtObj.data.variacoesEstoque
+        : [];
+      const activeColorVars = mlColorVariants.filter((v) => v.enabled !== false && String(v.color || '').trim());
+
+      let variacoesLoja = prevSite.variacoesLoja || [];
+      if (activeColorVars.length > 0) {
+        variacoesLoja = activeColorVars.map((v, idx) => {
+          const matchedFtVar = ftVarsList.find(
+            (fv) =>
+              (v.varId && fv.id === v.varId) ||
+              String(fv.nome || '').trim().toLowerCase() === String(v.color || '').trim().toLowerCase()
+          );
+          const selectedIdxs = getVariantPhotoIndices(v, galleryMeta).filter((i) => i >= 0 && i < publicUrls.length);
+          const fallbackIdxs = selectedIdxs.length > 0 ? selectedIdxs : publicUrls.map((_, i) => i);
+          const cIdx = Number(v.coverPhotoIdx);
+          const coverIdx = fallbackIdxs.includes(cIdx) ? cIdx : fallbackIdxs[0];
+          const orderedIdxs = [coverIdx, ...fallbackIdxs.filter((i) => i !== coverIdx)];
+          const varPics = orderedIdxs.map((i) => publicUrls[i]).filter(Boolean);
+          const stockNum = matchedFtVar
+            ? Math.max(0, parseNumber(matchedFtVar.estoqueCasa) + parseNumber(matchedFtVar.estoqueGalpao))
+            : Math.max(0, parseInt(v.stock, 10) || 1);
+
+          return {
+            id: matchedFtVar?.id || v.varId || v.id || `var_${idx + 1}`,
+            variacaoEstoqueId: matchedFtVar?.id || v.varId || '',
+            nome: String(matchedFtVar?.nome || v.color).trim(),
+            sku: String(v.sku || matchedFtVar?.sku || `${selectedFtId.replace('-', ' ')} ${v.color}`).trim(),
+            foto: varPics[0] || publicUrls[0] || '',
+            fotos: varPics.length > 0 ? varPics : publicUrls,
+            estoque: stockNum,
+            ativo: true,
+          };
+        });
+      }
+
       const nextSettings = {
         ...prevSite,
         cadastrado: true,
         tituloLoja: copyForm.siteTitle.trim() || ftForm.nomePeca,
         descricaoLoja: copyForm.description.trim(),
         fotosLoja: publicUrls,
+        ...(variacoesLoja.length > 0 ? { variacoesLoja } : {}),
         categoriasLoja: copyForm.siteCategoryIds,
         precoVendaManual: String(parseNumber(pricingForm.sitePrice).toFixed(2)),
         taxaMLPerc: String(parseNumber(channelFees.site?.taxaMLPerc)),
@@ -1458,7 +1511,11 @@ export default function GeradorAnuncios() {
       }));
       const url = `https://aem3d.com.br/?produto=${encodeURIComponent(selectedFtId)}`;
       setSitePublishedUrl(url);
-      alert(`🚀 Produto ${selectedFtId} publicado no Site Oficial (aem3d.com.br) com ${publicUrls.length} foto(s)!`);
+      alert(
+        `🚀 Produto ${selectedFtId} publicado no Site Oficial (aem3d.com.br) com ${publicUrls.length} foto(s)${
+          variacoesLoja.length > 0 ? ` e ${variacoesLoja.length} variações com troca automática de foto!` : '!'
+        }`
+      );
     } catch (err) {
       alert('Erro ao publicar no Site: ' + (err?.message || String(err)));
     } finally {
