@@ -191,67 +191,176 @@ export function getDefaultBiweeklyKey(now = new Date(), planYear = 2027) {
   return `${planYear}-${m}-${q}`;
 }
 
+export const PARTNER_BLOCKS = [
+  {
+    key: 'daniel',
+    name: 'Daniel',
+    emoji: '💻',
+    role: 'Ajuste de Modelos 3D, Sistema/Antigravity, Anúncios & Gestão',
+    accent: '#2563eb',
+    bg: 'rgba(37,99,235,0.08)',
+    border: 'rgba(37,99,235,0.35)',
+  },
+  {
+    key: 'cintia',
+    name: 'Cintia',
+    emoji: '✨',
+    role: 'Garimpo Criativo, Impressões-Teste de Peças Novas & Conteúdo',
+    accent: '#db2777',
+    bg: 'rgba(219,39,119,0.08)',
+    border: 'rgba(219,39,119,0.35)',
+  },
+  {
+    key: 'bruno',
+    name: 'Bruno',
+    emoji: '🏭',
+    role: 'Produção A1, Montagem, Estoque, Impressoras & Envios',
+    accent: '#d97706',
+    bg: 'rgba(217,119,6,0.08)',
+    border: 'rgba(217,119,6,0.35)',
+  },
+];
+
+export const PARTNER_MAP = Object.fromEntries(PARTNER_BLOCKS.map((p) => [p.key, p]));
+
+export function normalizeOwnerKey(owner = '', category = '') {
+  const s = String(owner || '').toLowerCase();
+  if (s.includes('cintia') || s.includes('cíntia')) return 'cintia';
+  if (s.includes('bruno') && !s.includes('daniel')) return 'bruno';
+  if (s.includes('daniel')) return 'daniel';
+  const cat = String(category || '').toLowerCase();
+  if (cat === 'producao' || cat === 'estoque' || cat === 'manutencao') return 'bruno';
+  if (cat === 'marketing' || cat === 'novo_produto' || cat === 'teste') return 'cintia';
+  return 'daniel';
+}
+
 export const INITIAL_JAN_Q1_PLAN = {
   periodKey: '2027-01-Q1',
-  generatedAt: '2026-12-20T00:00:00Z',
+  version: 2,
+  generatedAt: '2026-12-21T00:00:00Z',
   source: 'inicial',
   diagnostico:
-    'Começo enxuto e sem sobrecarga: nesta 1ª quinzena de Janeiro vamos ativar 2 FTs licenciadas que já têm estoque parado, proteger o estoque dos campeões, postar 2 conteúdos rápidos, alinhar o CNPJ 3D e testar 1 peça nova validada.',
+    'Plano dividido por sócio para facilitar a execução em tempo parcial: Daniel foca em anúncios, modelos e gestão; Cintia lidera garimpo criativo, testes de peças novas e conteúdo; Bruno comanda produção na A1, montagem, estoque e manutenção das máquinas.',
   recalibracao: {
     sugerirAjusteMeta: false,
     novaMetaSugerida: 5000,
     motivoAjuste: '',
   },
   missions: [
+    // === BLOCO DANIEL (4 etapas) ===
     {
-      id: '2027-01-Q1_m1',
-      category: 'anunciar',
+      id: '2027-01-Q1_d1',
+      ownerKey: 'daniel',
       owner: 'Daniel',
-      estimatedTime: '40 min',
-      title: 'Subir 2 FTs STLFlix que já têm estoque parado (FT-221 e FT-220)',
-      detail: 'Use o Gerador de Anúncios para publicar FT-221 (Kit Mini Jesus + Banquinho — 10 un) e FT-220 (Kit Mini Jesus + Trono — 6 un) no Site, ML e Shopee — 100% licenciados.',
+      category: 'anunciar',
+      estimatedTime: '45 min',
+      title: 'Subir 2 FTs STLFlix com estoque parado (FT-221 e FT-220)',
+      detail: 'Usar o Gerador de Anúncios para publicar FT-221 (Kit Mini Jesus + Banquinho — 10 un) e FT-220 (Kit Mini Jesus + Trono — 6 un) no Site, ML (já com Família de cor se tiver) e Shopee.',
       actionRoute: '/gerador-anuncios?ft=FT-221',
       actionLabel: 'Abrir FT-221 no Gerador →',
     },
     {
-      id: '2027-01-Q1_m2',
-      category: 'producao',
-      owner: 'Bruno',
-      estimatedTime: '2 mesas A1',
-      title: 'Garantir estoque dos campeões de Lucro/Hora (FT-16 e FT-131)',
-      detail: 'Manter estoque cheio de FT-16 (Porta Batom c/ Espelho) e FT-131 (Kit Escritório) e usar a divisão 50/50 para nunca zerar no ML nem na Shopee.',
-      actionRoute: '/estoque',
-      actionLabel: 'Abrir Estoque & Produção →',
-    },
-    {
-      id: '2027-01-Q1_m3',
-      category: 'marketing',
-      owner: 'Cintia / Daniel',
-      estimatedTime: '30 min',
-      title: 'Publicar 2 Reels ou Carrosséis dos campeões no Insta',
-      detail: 'Fazer 2 postagens leves com o Assistente de Marketing IA (1 carrossel com fotos IA + 1 vídeo curto do Meshy Pro) levando tráfego para o site aem3d.com.br.',
-      actionRoute: '/marketing-ia',
-      actionLabel: 'Abrir Marketing & Insta IA →',
-    },
-    {
-      id: '2027-01-Q1_m4',
-      category: 'gestao',
+      id: '2027-01-Q1_d2',
+      ownerKey: 'daniel',
       owner: 'Daniel',
+      category: 'modelos',
+      estimatedTime: '40 min',
+      title: 'Ajustar modelos 3D e fatiamento das 2 novas peças da Cintia',
+      detail: 'Revisar escala, encaixes, preenchimento e tempo de mesa no fatiador para garantir Lucro/Hora ≥ R$ 3,50 na A1 antes de entrar em produção fixa.',
+      actionRoute: 'tool:validador',
+      actionLabel: 'Validar Lucro/Hora →',
+    },
+    {
+      id: '2027-01-Q1_d3',
+      ownerKey: 'daniel',
+      owner: 'Daniel',
+      category: 'gestao',
       estimatedTime: '30 min',
-      title: 'Alinhar abertura do CNPJ 3D com o contador (Simples Anexo II)',
-      detail: 'Confirmar CNAE Indústria 2229-3/99 (alíquota inicial 4,5%) e estrutura societária — assim que o CNPJ sair, abrimos o TikTok Shop limpo (0% com. por 60 dias) e o ML Full.',
+      title: 'Avançar abertura do CNPJ 3D (Simples Anexo II) com contador',
+      detail: 'Confirmar CNAE Indústria 2229-3/99 (4,5% inicial) para liberar a nova conta TikTok Shop (0% com. por 60 dias) e entrada no ML Full nos próximos meses.',
       actionRoute: '',
       actionLabel: '',
     },
     {
-      id: '2027-01-Q1_m5',
+      id: '2027-01-Q1_d4',
+      ownerKey: 'daniel',
+      owner: 'Daniel',
+      category: 'gestao',
+      estimatedTime: '20 min',
+      title: 'Revisar IA Ads, travas de margem e selos de licença das FTs',
+      detail: 'Conferir ROAS/pisos no IA Ads e marcar a origem/licença (STLFlix vs MakerWorld vs Só Loja Física) das Top 15 FTs na Fila Prioritária.',
+      actionRoute: '/ads-ia',
+      actionLabel: 'Abrir IA Ads & Promoções →',
+    },
+
+    // === BLOCO CINTIA (3 etapas) ===
+    {
+      id: '2027-01-Q1_c1',
+      ownerKey: 'cintia',
+      owner: 'Cintia',
       category: 'novo_produto',
-      owner: 'Daniel & Bruno',
       estimatedTime: '45 min',
-      title: 'Testar / lançar 1 peça nova validada',
-      detail: 'Escolher 1 novidade rápida no STLFlix ou Meshy Pro (se fizer sentido, com um complemento simples como espelho ou base lisa de acrílico, sem complicar) e validar o Lucro/Hora antes de imprimir.',
+      title: 'Garimpar 3 a 4 ideias novas com potencial online (STLFlix / tendências)',
+      detail: 'Buscar peças criativas e rápidas sem marca registrada (podendo incluir complemento simples como espelho ou base lisa, sem complicar) e mandar para validação antes de produzir em lote.',
+      actionRoute: 'tool:radar',
+      actionLabel: 'Abrir Radar & IA Caçadora →',
+    },
+    {
+      id: '2027-01-Q1_c2',
+      ownerKey: 'cintia',
+      owner: 'Cintia',
+      category: 'teste',
+      estimatedTime: '1–2 testes',
+      title: 'Imprimir e testar 1–2 protótipos aprovados + definir paleta de cores',
+      detail: 'Avaliar acabamento real, resistência, facilidade de embalar e escolher as 2–3 melhores cores comerciais para fotografar e anunciar.',
       actionRoute: 'tool:validador',
-      actionLabel: 'Validar Nova Peça →',
+      actionLabel: 'Abrir Validador →',
+    },
+    {
+      id: '2027-01-Q1_c3',
+      ownerKey: 'cintia',
+      owner: 'Cintia',
+      category: 'marketing',
+      estimatedTime: '35 min',
+      title: 'Criar 2 conteúdos dos campeões ou novidades (Insta & TikTok)',
+      detail: 'Tirar fotos caprichadas no celular e gerar 1 Carrossel IA + 1 vídeo curto (Meshy Pro ou Reels mostrando o acabamento) levando tráfego para aem3d.com.br.',
+      actionRoute: '/marketing-ia',
+      actionLabel: 'Abrir Marketing & Insta IA →',
+    },
+
+    // === BLOCO BRUNO (3 etapas) ===
+    {
+      id: '2027-01-Q1_b1',
+      ownerKey: 'bruno',
+      owner: 'Bruno',
+      category: 'producao',
+      estimatedTime: 'Mesas 24h A1',
+      title: 'Repor estoque mínimo dos campeões de giro (FT-16 e FT-131)',
+      detail: 'Manter 5 a 8 unidades prontas dos itens que mais vendem no ML e Shopee, rodando mesas cheias nas duas A1 e aplicando divisão 50/50 para nunca zerar anúncio.',
+      actionRoute: '/estoque',
+      actionLabel: 'Abrir Estoque & Produção →',
+    },
+    {
+      id: '2027-01-Q1_b2',
+      ownerKey: 'bruno',
+      owner: 'Bruno',
+      category: 'estoque',
+      estimatedTime: '30 min',
+      title: 'Montagem, acabamento e conferência de estoque físico + insumos',
+      detail: 'Montar acessórios das peças prontas (espelhos, argolas, colagem), conferir saldo físico vs sistema e checar estoque de caixas, plástico bolha e filamentos principais.',
+      actionRoute: '/estoque',
+      actionLabel: 'Conferir Estoque →',
+    },
+    {
+      id: '2027-01-Q1_b3',
+      ownerKey: 'bruno',
+      owner: 'Bruno',
+      category: 'manutencao',
+      estimatedTime: '25 min',
+      title: 'Manutenção preventiva das 2 Bambu Lab A1 + rotina de envios 10×15',
+      detail: 'Limpeza das placas PEI, conferência de bicos/lubrificação dos eixos e acompanhamento diário da Central de Envios para despacho rápido no ponto de entrega.',
+      actionRoute: '/envios',
+      actionLabel: 'Abrir Central de Envios →',
     },
   ],
 };

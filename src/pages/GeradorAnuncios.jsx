@@ -21,6 +21,61 @@ const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 const fmtBRL = (v) =>
   Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
+const formatColorTitle = (raw) => {
+  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean
+    .split(' ')
+    .map((w) => (w.length <= 2 ? w.toLowerCase() : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
+    .join(' ')
+    .replace(/^./, (c) => c.toUpperCase());
+};
+
+// Categorias 3D/Decoração já verificadas na API do ML que ACEITAM variação de Cor (COLOR + MAIN_COLOR)
+const ML_COLOR_CATEGORY_SHORTCUTS = [
+  { id: 'MLB455181', label: 'Figuras Decorativas > Outros', note: 'Ideal p/ articulados, bichinhos e esculturas 3D' },
+  { id: 'MLB186814', label: 'Figuras Decorativas > Estatuetas', note: 'Ideal p/ miniaturas e peças decorativas' },
+  { id: 'MLB186818', label: 'Enfeites e Decoração > Outros', note: 'Geral de decoração e mesa' },
+  { id: 'MLB182082', label: 'Organizadores de Maquiagem', note: 'Porta-batom, pincéis e beleza' },
+];
+
+function buildInitialColorVariants(ftId, variacoesEstoque = [], coresText = '', fallbackStock = 3) {
+  const baseSku = String(ftId || '').replace('-', ' ').trim();
+  if (Array.isArray(variacoesEstoque) && variacoesEstoque.length > 0) {
+    return variacoesEstoque
+      .filter((v) => String(v?.nome || '').trim())
+      .map((v, idx) => {
+        const cor = formatColorTitle(v.nome);
+        const st = Math.max(1, parseNumber(v.estoqueGalpao) + parseNumber(v.estoqueCasa) || 1);
+        return {
+          id: v.id || `cv_${idx}`,
+          varId: v.id || '',
+          color: cor,
+          sku: String(v.sku || `${baseSku} ${v.nome}`).trim(),
+          stock: String(st),
+          coverPhotoIdx: idx,
+          enabled: true,
+        };
+      });
+  }
+  const splitColors = String(coresText || '')
+    .split(/[,;/]|(?:\s+ou\s+)/i)
+    .map((c) => formatColorTitle(c))
+    .filter(Boolean);
+  if (splitColors.length > 0) {
+    return splitColors.map((cor, idx) => ({
+      id: `cv_${idx}`,
+      varId: '',
+      color: cor,
+      sku: `${baseSku} ${cor.toUpperCase()}`.trim(),
+      stock: String(Math.max(1, Number(fallbackStock) || 1)),
+      coverPhotoIdx: idx,
+      enabled: true,
+    }));
+  }
+  return [];
+}
+
 const AI_PHOTO_SLOTS = [
   {
     key: 'white_bg',
@@ -238,11 +293,15 @@ export default function GeradorAnuncios() {
   const [sitePublishedUrl, setSitePublishedUrl] = useState('');
   const [mlCategoryQuery, setMlCategoryQuery] = useState('');
   const [predictingMlCat, setPredictingMlCat] = useState(false);
+  const [loadingMlCatMeta, setLoadingMlCatMeta] = useState(false);
   const [mlCategories, setMlCategories] = useState([]);
   const [selectedMlCatId, setSelectedMlCatId] = useState('');
   const [mlCatPath, setMlCatPath] = useState('');
+  const [mlCatAllowsColor, setMlCatAllowsColor] = useState(null); // true | false | null
   const [mlRequiredAttrs, setMlRequiredAttrs] = useState([]);
   const [mlExtraAttrValues, setMlExtraAttrValues] = useState({});
+  const [mlUseColorFamily, setMlUseColorFamily] = useState(false);
+  const [mlColorVariants, setMlColorVariants] = useState([]); // [{ id, varId, color, sku, stock, coverPhotoIdx, enabled }]
   const [mlListingType, setMlListingType] = useState('gold_special'); // Clássico
   const [mlUseBasePrice, setMlUseBasePrice] = useState(false);
   const [mlPublishPaused, setMlPublishPaused] = useState(true); // PADRÃO: entrar PAUSADO p/ revisão!
@@ -499,6 +558,16 @@ export default function GeradorAnuncios() {
     setSceneSuggestions({});
     setSitePublishedUrl('');
     setMlPublishedInfo(null);
+    setMlCategories([]);
+    setSelectedMlCatId('');
+    setMlCatPath('');
+    setMlCatAllowsColor(null);
+    setMlRequiredAttrs([]);
+
+    // Carrega variações de cor da FT para publicação automática em Família ML!
+    const initVars = buildInitialColorVariants(ftObj.id, d.variacoesEstoque, varsNames, ftObj.estoque || 3);
+    setMlColorVariants(initVars);
+    setMlUseColorFamily(initVars.length >= 2);
 
     // Preenche textos iniciais
     const baseName = d.nomePeca || ftObj.name || '';
@@ -550,6 +619,10 @@ export default function GeradorAnuncios() {
         if (draft?.pricingForm) setPricingForm((prev) => ({ ...prev, ...draft.pricingForm }));
         if (draft?.mlCategoryQuery) setMlCategoryQuery(draft.mlCategoryQuery);
         if (draft?.selectedMlCatId) setSelectedMlCatId(draft.selectedMlCatId);
+        if (typeof draft?.mlUseColorFamily === 'boolean') setMlUseColorFamily(draft.mlUseColorFamily);
+        if (Array.isArray(draft?.mlColorVariants) && draft.mlColorVariants.length > 0) {
+          setMlColorVariants(draft.mlColorVariants);
+        }
         if (Array.isArray(draft?.finalPhotos) && draft.finalPhotos.length > 0) {
           restoredPhotos = draft.finalPhotos.filter((p) => p?.publicUrl);
           setFinalPhotos(restoredPhotos);
@@ -717,6 +790,11 @@ export default function GeradorAnuncios() {
         siteTitle: prev.siteTitle || updatedData.nomePeca,
         model: prev.model || updatedData.nomePeca.slice(0, 45),
       }));
+      const nextColorVars = buildInitialColorVariants(ftId, nextVars, ftForm.coresText, totalStock || 3);
+      if (nextColorVars.length > 0) {
+        setMlColorVariants(nextColorVars);
+        setMlUseColorFamily(nextColorVars.length >= 2);
+      }
       setMlCategoryQuery(updatedData.nomePeca);
       setStep(2);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1126,7 +1204,69 @@ export default function GeradorAnuncios() {
     }
   };
 
-  // Passo 5B: Preditor de Categoria ML
+  // Passo 5B: Selecionar categoria ML (carrega caminho, selo de variação de cor e atributos obrigatórios)
+  const handleSelectMlCategory = async (catId, preloadedList = null) => {
+    const cid = String(catId || '').trim();
+    setSelectedMlCatId(cid);
+    if (!cid) {
+      setMlCatPath('');
+      setMlCatAllowsColor(null);
+      setMlRequiredAttrs([]);
+      return;
+    }
+
+    const list = preloadedList || mlCategories;
+    const found = list.find((c) => c.category_id === cid);
+    if (found && typeof found.allowsColorVariation === 'boolean' && found.path) {
+      setMlCatPath(found.path);
+      setMlCatAllowsColor(found.allowsColorVariation);
+      setMlRequiredAttrs(found.requiredAttributes || []);
+      return;
+    }
+
+    setLoadingMlCatMeta(true);
+    try {
+      let token = '';
+      try {
+        const tokObj = await getValidMlToken(empresaId);
+        token = tokObj?.access_token || '';
+      } catch {
+        // segue sem token
+      }
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'get_ml_category_meta', categoryId: cid, accessToken: token }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok && data.meta) {
+        const m = data.meta;
+        setMlCatPath(m.path || '');
+        setMlCatAllowsColor(Boolean(m.allowsColorVariation));
+        setMlRequiredAttrs(m.requiredAttributes || []);
+        setMlCategories((prev) => {
+          const exists = prev.some((c) => c.category_id === cid);
+          const enriched = {
+            category_id: m.category_id,
+            category_name: m.category_name,
+            domain_name: m.path ? m.path.split(' > ').slice(-2, -1)[0] || '' : '',
+            path: m.path,
+            allowsColorVariation: Boolean(m.allowsColorVariation),
+            requiredAttributes: m.requiredAttributes || [],
+          };
+          return exists
+            ? prev.map((c) => (c.category_id === cid ? { ...c, ...enriched } : c))
+            : [enriched, ...prev];
+        });
+      }
+    } catch {
+      // ignora silenciosamente
+    } finally {
+      setLoadingMlCatMeta(false);
+    }
+  };
+
+  // Passo 5B: Preditor de Categoria ML (já checa suporte a variação de cor em cada categoria!)
   const handlePredictMlCategory = async (overrideQ = null) => {
     const q = String(overrideQ ?? mlCategoryQuery ?? copyForm.mlTitle ?? ftForm.nomePeca).trim();
     if (!q) return;
@@ -1146,12 +1286,21 @@ export default function GeradorAnuncios() {
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || 'Erro ao buscar categoria no ML.');
-      setMlCategories(data.categories || []);
-      if (data.categories?.[0]?.category_id) {
-        setSelectedMlCatId(data.categories[0].category_id);
+      const cats = data.categories || [];
+      setMlCategories(cats);
+      if (cats.length > 0) {
+        // Se o produto usa Família multi-cor, já pré-seleciona automaticamente a 1ª categoria que ACEITA variação de cor!
+        const preferred =
+          (mlUseColorFamily ? cats.find((c) => c.allowsColorVariation) : null) || cats[0];
+        setSelectedMlCatId(preferred.category_id);
+        setMlCatPath(preferred.path || data.topCategoryPath || '');
+        setMlCatAllowsColor(Boolean(preferred.allowsColorVariation));
+        setMlRequiredAttrs(preferred.requiredAttributes || data.requiredAttributes || []);
+      } else {
+        setMlCatPath('');
+        setMlCatAllowsColor(null);
+        setMlRequiredAttrs([]);
       }
-      setMlCatPath(data.topCategoryPath || '');
-      setMlRequiredAttrs(data.requiredAttributes || []);
     } catch (err) {
       alert('Erro ao consultar categoria ML: ' + err.message);
     } finally {
@@ -1159,7 +1308,7 @@ export default function GeradorAnuncios() {
     }
   };
 
-  // Passo 5B: Publicar Direto no Mercado Livre (com confirmação Pausado vs Ativo!)
+  // Passo 5B: Publicar Direto no Mercado Livre (Simples OU Família Multi-Cor!)
   const handlePublishToMl = async () => {
     if (!selectedFtId) return alert('Salve a FT no Passo 1 primeiro.');
     if (!selectedMlCatId) return alert('Busque e selecione uma Categoria do Mercado Livre primeiro.');
@@ -1168,13 +1317,35 @@ export default function GeradorAnuncios() {
     const chosenPrice = mlUseBasePrice ? parseNumber(pricingForm.mlBasePrice) : parseNumber(pricingForm.mlPrice);
     if (chosenPrice <= 0) return alert('Informe um preço válido no Passo 4.');
 
+    const activeVariants = mlUseColorFamily
+      ? mlColorVariants
+          .filter((v) => v.enabled !== false && String(v.color || '').trim())
+          .map((v) => ({
+            ...v,
+            color: formatColorTitle(v.color),
+            sku: String(v.sku || `${selectedFtId.replace('-', ' ')} ${v.color}`).trim(),
+            stockNum: Math.max(1, parseInt(v.stock, 10) || 1),
+          }))
+      : [];
+
+    const isMultiColor = mlUseColorFamily && activeVariants.length >= 2;
+    if (isMultiColor && mlCatAllowsColor === false) {
+      return alert(
+        `A categoria ${selectedMlCatId} NÃO permite variação de cor no Mercado Livre!\n\nTroque para uma categoria com o selo "🎨 Aceita Cor" (ex.: MLB455181 Figuras Decorativas > Outros ou MLB186814 Estatuetas) antes de publicar.`
+      );
+    }
+
     const modeMsg = mlPublishPaused
       ? '⏸️ PAUSADO (para você revisar no Mercado Livre antes de ativar)'
       : '🟢 JÁ ATIVO AO VIVO (disponível para venda imediatamente!)';
 
-    const ok = window.confirm(
-      `Confirmar criação de anúncio no Mercado Livre?\n\n• Produto: ${selectedFtId} — ${copyForm.mlTitle.trim()}\n• Categoria: ${selectedMlCatId}\n• Preço: ${fmtBRL(chosenPrice)}\n• Estoque: ${pricingForm.stockQty} un\n• Status inicial: ${modeMsg}`
-    );
+    const confirmBody = isMultiColor
+      ? `Confirmar criação em FAMÍLIA MULTI-COR no Mercado Livre?\n\n• Família: ${copyForm.mlTitle.trim()}\n• Categoria: ${selectedMlCatId}\n• Preço: ${fmtBRL(chosenPrice)}\n• Serão criados ${activeVariants.length} anúncios agrupados na mesma Família:\n${activeVariants
+          .map((v) => `   - ${v.color} (${v.stockNum} un) • SKU: ${v.sku}`)
+          .join('\n')}\n• Status inicial: ${modeMsg}`
+      : `Confirmar criação de anúncio no Mercado Livre?\n\n• Produto: ${selectedFtId} — ${copyForm.mlTitle.trim()}\n• Categoria: ${selectedMlCatId}\n• Preço: ${fmtBRL(chosenPrice)}\n• Estoque: ${pricingForm.stockQty} un\n• Status inicial: ${modeMsg}`;
+
+    const ok = window.confirm(confirmBody);
     if (!ok) return;
 
     setPublishingMl(true);
@@ -1188,6 +1359,25 @@ export default function GeradorAnuncios() {
       const extraAttrsArr = Object.entries(mlExtraAttrValues)
         .filter(([, v]) => String(v || '').trim())
         .map(([id, value_name]) => ({ id, value_name: String(value_name).trim() }));
+
+      // Para cada cor da Família, coloca a foto-capa escolhida em 1º lugar e mantém o restante da galeria!
+      const colorVariantsPayload = isMultiColor
+        ? activeVariants.map((v) => {
+            const cIdx = Number(v.coverPhotoIdx) || 0;
+            const validIdx = cIdx >= 0 && cIdx < publicUrls.length ? cIdx : 0;
+            const orderedPics = [
+              publicUrls[validIdx],
+              ...publicUrls.filter((_, i) => i !== validIdx),
+            ];
+            return {
+              color: v.color,
+              sku: v.sku,
+              availableQuantity: v.stockNum,
+              pictureUrls: orderedPics,
+              varId: v.varId || '',
+            };
+          })
+        : [];
 
       const resp = await fetch('/api/listing-generator', {
         method: 'POST',
@@ -1207,7 +1397,7 @@ export default function GeradorAnuncios() {
             brand: copyForm.brand,
             model: copyForm.model,
             material: copyForm.material,
-            color: copyForm.color,
+            color: isMultiColor ? activeVariants[0].color : copyForm.color,
           },
           packageInfo: {
             medidaComCaixa: ftForm.medidaComCaixa,
@@ -1217,6 +1407,7 @@ export default function GeradorAnuncios() {
           },
           extraAttributes: extraAttrsArr,
           publishPaused: mlPublishPaused,
+          colorVariants: colorVariantsPayload,
         }),
       });
       const data = await resp.json();
@@ -1224,25 +1415,52 @@ export default function GeradorAnuncios() {
         throw new Error(data.error || 'Falha ao publicar no Mercado Livre.');
       }
 
-      // Salva vínculo automático em marketplace_listings + preço em ecommerce_overrides (ml)
-      await upsertMlListingsToDb(
-        [
-          {
-            ml_item_id: data.itemId,
-            title: copyForm.mlTitle.trim(),
-            sku: skuStr,
-            thumbnail_url: data.thumbnail || publicUrls[0],
-            permalink: data.permalink,
-            status: data.status,
-            price: data.price,
-            price_promo: 0,
-            stock_ml: Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
-            ft_id: selectedFtId,
-            variations: [],
-          },
-        ],
-        empresaId
-      );
+      // Salva vínculo automático de TODOS os MLBs criados (1 no modo simples, N no modo Família!)
+      const ftVarsList = Array.isArray(selectedFtObj?.data?.variacoesEstoque)
+        ? selectedFtObj.data.variacoesEstoque
+        : [];
+      const createdList = Array.isArray(data.items) && data.items.length > 0
+        ? data.items
+        : [
+            {
+              itemId: data.itemId,
+              color: copyForm.color,
+              sku: skuStr,
+              availableQuantity: Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
+              permalink: data.permalink,
+              status: data.status,
+              thumbnail: data.thumbnail || publicUrls[0],
+              price: data.price,
+              varId: '',
+            },
+          ];
+
+      const rowsToUpsert = createdList.map((it) => {
+        let linkedFtId = selectedFtId;
+        if (it.varId) {
+          linkedFtId = `${selectedFtId}__var__${it.varId}`;
+        } else if (isMultiColor && it.color && ftVarsList.length > 0) {
+          const matchedVar = ftVarsList.find(
+            (fv) => String(fv.nome || '').trim().toLowerCase() === String(it.color).trim().toLowerCase()
+          );
+          if (matchedVar?.id) linkedFtId = `${selectedFtId}__var__${matchedVar.id}`;
+        }
+        return {
+          ml_item_id: it.itemId,
+          title: isMultiColor && it.color ? `${copyForm.mlTitle.trim()} - ${it.color}` : copyForm.mlTitle.trim(),
+          sku: it.sku || skuStr,
+          thumbnail_url: it.thumbnail || publicUrls[0],
+          permalink: it.permalink,
+          status: it.status,
+          price: it.price,
+          price_promo: 0,
+          stock_ml: Math.max(1, parseInt(it.availableQuantity, 10) || 1),
+          ft_id: linkedFtId,
+          variations: [],
+        };
+      });
+
+      await upsertMlListingsToDb(rowsToUpsert, empresaId);
 
       const prevMlOv = overridesMap.ml?.[selectedFtId] || {};
       await supabase.from('ecommerce_overrides').upsert(
@@ -1263,9 +1481,20 @@ export default function GeradorAnuncios() {
       );
 
       setMlPublishedInfo(data);
-      alert(
-        `✅ Anúncio ${data.itemId} criado no Mercado Livre (${data.status === 'paused' ? 'PAUSADO para revisão' : 'ATIVO'}) e vinculado automaticamente à ${selectedFtId}!`
-      );
+      if (isMultiColor) {
+        const failMsg = Array.isArray(data.errors) && data.errors.length > 0
+          ? `\n\n⚠️ ${data.errors.length} cor(es) com erro: ${data.errors.map((e) => `${e.color}: ${e.error}`).join(' | ')}`
+          : '';
+        alert(
+          `✅ Família Multi-Cor criada no Mercado Livre (${createdList.length} cores agrupadas${data.familyId ? ` • Família #${data.familyId}` : ''})!\n\n${createdList
+            .map((it) => `• ${it.color}: ${it.itemId} (${it.status === 'paused' ? 'PAUSADO' : 'ATIVO'})`)
+            .join('\n')}${failMsg}`
+        );
+      } else {
+        alert(
+          `✅ Anúncio ${data.itemId} criado no Mercado Livre (${data.status === 'paused' ? 'PAUSADO para revisão' : 'ATIVO'}) e vinculado automaticamente à ${selectedFtId}!`
+        );
+      }
     } catch (err) {
       alert('Erro ao publicar no Mercado Livre: ' + (err?.message || String(err)));
     } finally {
@@ -1402,6 +1631,8 @@ export default function GeradorAnuncios() {
         channelFees,
         mlCategoryQuery,
         selectedMlCatId,
+        mlUseColorFamily,
+        mlColorVariants,
         finalPhotos: serializablePhotos,
         savedAt: Date.now(),
       };
@@ -1409,7 +1640,7 @@ export default function GeradorAnuncios() {
     } catch {
       // ignora se localStorage estiver cheio
     }
-  }, [loading, selectedFtId, step, copyForm, mlTitleOptions, shopeeTitleOptions, pricingForm, channelFees, mlCategoryQuery, selectedMlCatId, finalPhotos]);
+  }, [loading, selectedFtId, step, copyForm, mlTitleOptions, shopeeTitleOptions, pricingForm, channelFees, mlCategoryQuery, selectedMlCatId, mlUseColorFamily, mlColorVariants, finalPhotos]);
 
   const goToStep = (n) => {
     if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
@@ -2541,15 +2772,15 @@ export default function GeradorAnuncios() {
                   )}
                 </div>
 
-                {/* CARD 2: MERCADO LIVRE (API OFICIAL — PAUSADO OU ATIVO!) */}
+                {/* CARD 2: MERCADO LIVRE (API OFICIAL — SIMPLES OU FAMÍLIA MULTI-COR!) */}
                 <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(234,179,8,0.5)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#a16207' }}>🟡 2. Mercado Livre (API Oficial)</h3>
 
-                  {/* Preditor de Categoria */}
+                  {/* Preditor de Categoria + Selo de Variação de Cor */}
                   <div>
                     <label style={{ fontSize: '0.8rem', fontWeight: 800, display: 'block', marginBottom: '4px' }}>Categoria do Mercado Livre:</label>
                     <div style={{ display: 'flex', gap: '6px' }}>
-                      <input type="text" value={mlCategoryQuery} onChange={(e) => setMlCategoryQuery(e.target.value)} placeholder="Buscar categoria..." style={{ ...inputStyle, fontSize: '0.84rem' }} />
+                      <input type="text" value={mlCategoryQuery} onChange={(e) => setMlCategoryQuery(e.target.value)} placeholder="Buscar categoria (ex: figura decorativa, estatueta)..." style={{ ...inputStyle, fontSize: '0.84rem' }} />
                       <button type="button" className="btn-outline btn-sm" disabled={predictingMlCat} onClick={() => handlePredictMlCategory()}>
                         {predictingMlCat ? '...' : <><Search size={14} /> Buscar</>}
                       </button>
@@ -2557,18 +2788,256 @@ export default function GeradorAnuncios() {
                     {mlCategories.length > 0 && (
                       <select
                         value={selectedMlCatId}
-                        onChange={(e) => setSelectedMlCatId(e.target.value)}
-                        style={{ ...inputStyle, marginTop: '6px', fontSize: '0.84rem', fontWeight: 700 }}
+                        onChange={(e) => handleSelectMlCategory(e.target.value)}
+                        style={{ ...inputStyle, marginTop: '6px', fontSize: '0.82rem', fontWeight: 700 }}
                       >
                         {mlCategories.map((c) => (
                           <option key={c.category_id} value={c.category_id}>
-                            {c.category_id} — {c.category_name} ({c.domain_name})
+                            {c.allowsColorVariation ? '🎨 [Aceita Cor] ' : '⚠️ [Sem Cor] '}
+                            {c.category_id} — {c.category_name} {c.domain_name ? `(${c.domain_name})` : ''}
                           </option>
                         ))}
                       </select>
                     )}
                     {mlCatPath && <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', marginTop: '4px' }}>📁 {mlCatPath}</div>}
+
+                    {/* Selo claro de compatibilidade com Variação de Cor */}
+                    {selectedMlCatId && mlCatAllowsColor !== null && (
+                      <div
+                        style={{
+                          marginTop: '6px',
+                          padding: '7px 10px',
+                          borderRadius: '9px',
+                          fontSize: '0.76rem',
+                          fontWeight: 700,
+                          background: mlCatAllowsColor ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.1)',
+                          border: `1px solid ${mlCatAllowsColor ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.35)'}`,
+                          color: mlCatAllowsColor ? '#047857' : '#b91c1c',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                        }}
+                      >
+                        <span>
+                          {loadingMlCatMeta
+                            ? '⏳ Verificando regras da categoria...'
+                            : mlCatAllowsColor
+                            ? '🎨 Categoria ACEITA variação de cor no ML (Família liberada!)'
+                            : '⚠️ Esta categoria NÃO permite variação de cor no ML! Se o produto tiver 2+ cores, troque para uma categoria compatível abaixo:'}
+                        </span>
+                        {!mlCatAllowsColor && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                            {ML_COLOR_CATEGORY_SHORTCUTS.map((sc) => (
+                              <button
+                                key={sc.id}
+                                type="button"
+                                onClick={() => handleSelectMlCategory(sc.id)}
+                                title={sc.note}
+                                style={{
+                                  padding: '4px 8px',
+                                  borderRadius: '99px',
+                                  border: '1px solid rgba(16,185,129,0.55)',
+                                  background: '#ecfdf5',
+                                  color: '#065f46',
+                                  fontSize: '0.71rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                🎨 {sc.id} ({sc.label})
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
+
+                  {/* BLOCO DE VARIAÇÕES DE COR (MODELO FAMÍLIA USER PRODUCTS ML) */}
+                  {(() => {
+                    const galleryPhotos = finalPhotos.length > 0
+                      ? finalPhotos.map((p, idx) => ({ idx, url: p.publicUrl || p.dataUrl, label: p.label || `Foto ${idx + 1}` }))
+                      : sourcePhotos.map((p, idx) => ({ idx, url: p.url, label: p.label || `Foto ${idx + 1}` }));
+                    const activeCount = mlColorVariants.filter((v) => v.enabled !== false && String(v.color || '').trim()).length;
+
+                    return (
+                      <div
+                        style={{
+                          padding: '10px',
+                          borderRadius: '11px',
+                          background: mlUseColorFamily ? 'rgba(124,58,237,0.07)' : 'var(--bg-secondary)',
+                          border: `1.5px solid ${mlUseColorFamily ? 'rgba(124,58,237,0.4)' : 'var(--border-color)'}`,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', fontWeight: 800, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={mlUseColorFamily}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setMlUseColorFamily(checked);
+                                if (checked && mlColorVariants.length < 2) {
+                                  const baseSku = selectedFtId.replace('-', ' ');
+                                  const seeded = mlColorVariants.length === 1
+                                    ? [
+                                        ...mlColorVariants,
+                                        { id: `cv_${Date.now()}`, varId: '', color: '', sku: `${baseSku} `, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), enabled: true },
+                                      ]
+                                    : [
+                                        { id: `cv_${Date.now()}_1`, varId: '', color: copyForm.color || 'Preto', sku: `${baseSku} PRETO`, stock: pricingForm.stockQty || '2', coverPhotoIdx: 0, enabled: true },
+                                        { id: `cv_${Date.now()}_2`, varId: '', color: 'Branco', sku: `${baseSku} BRANCO`, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), enabled: true },
+                                      ];
+                                  setMlColorVariants(seeded);
+                                }
+                              }}
+                            />
+                            🎨 Publicar com Variações de Cor (Família ML)
+                          </label>
+                          {mlUseColorFamily && (
+                            <span style={{ fontSize: '0.7rem', fontWeight: 800, padding: '2px 7px', borderRadius: '99px', background: '#7c3aed', color: '#fff' }}>
+                              {activeCount} cor(es)
+                            </span>
+                          )}
+                        </div>
+
+                        {mlUseColorFamily && (
+                          <>
+                            <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                              No modelo novo do ML, criamos <strong>1 MLB por cor</strong> compartilhando o mesmo <code>family_name</code> — o próprio ML junta tudo numa única página com os quadradinhos clicáveis de cor!
+                            </div>
+
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                              {mlColorVariants.map((v, idx) => {
+                                const coverObj = galleryPhotos[v.coverPhotoIdx] || galleryPhotos[0];
+                                return (
+                                  <div
+                                    key={v.id || idx}
+                                    style={{
+                                      padding: '8px',
+                                      borderRadius: '9px',
+                                      background: 'var(--bg-primary)',
+                                      border: '1px solid var(--border-color)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '6px',
+                                    }}
+                                  >
+                                    <div style={{ display: 'grid', gridTemplateColumns: '40px 1fr 1fr 56px 26px', gap: '6px', alignItems: 'center' }}>
+                                      {coverObj?.url ? (
+                                        <img
+                                          src={coverObj.url}
+                                          alt={v.color}
+                                          style={{ width: '38px', height: '38px', borderRadius: '7px', objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                                        />
+                                      ) : (
+                                        <div style={{ width: '38px', height: '38px', borderRadius: '7px', background: 'var(--bg-secondary)' }} />
+                                      )}
+                                      <input
+                                        type="text"
+                                        placeholder="Cor (ex: Rosa)"
+                                        value={v.color}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMlColorVariants((prev) =>
+                                            prev.map((item, i) => (i === idx ? { ...item, color: val } : item))
+                                          );
+                                        }}
+                                        style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.78rem', fontWeight: 700 }}
+                                      />
+                                      <input
+                                        type="text"
+                                        placeholder="SKU"
+                                        value={v.sku}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMlColorVariants((prev) =>
+                                            prev.map((item, i) => (i === idx ? { ...item, sku: val } : item))
+                                          );
+                                        }}
+                                        style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.74rem' }}
+                                      />
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        title="Estoque desta cor"
+                                        value={v.stock}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMlColorVariants((prev) =>
+                                            prev.map((item, i) => (i === idx ? { ...item, stock: val } : item))
+                                          );
+                                        }}
+                                        style={{ ...inputStyle, padding: '0.35rem 0.4rem', fontSize: '0.78rem', textAlign: 'center', fontWeight: 800 }}
+                                      />
+                                      <button
+                                        type="button"
+                                        title="Remover cor"
+                                        onClick={() =>
+                                          setMlColorVariants((prev) => prev.filter((_, i) => i !== idx))
+                                        }
+                                        style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', padding: '2px' }}
+                                      >
+                                        <Trash2 size={14} />
+                                      </button>
+                                    </div>
+
+                                    {galleryPhotos.length > 1 && (
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                        <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>Foto capa:</span>
+                                        <select
+                                          value={v.coverPhotoIdx ?? 0}
+                                          onChange={(e) => {
+                                            const nextIdx = Number(e.target.value) || 0;
+                                            setMlColorVariants((prev) =>
+                                              prev.map((item, i) => (i === idx ? { ...item, coverPhotoIdx: nextIdx } : item))
+                                            );
+                                          }}
+                                          style={{ ...inputStyle, padding: '0.25rem 0.45rem', fontSize: '0.73rem' }}
+                                        >
+                                          {galleryPhotos.map((gp) => (
+                                            <option key={gp.idx} value={gp.idx}>
+                                              #{gp.idx + 1} — {gp.label}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            <button
+                              type="button"
+                              className="btn-outline btn-sm"
+                              onClick={() => {
+                                const baseSku = selectedFtId.replace('-', ' ');
+                                setMlColorVariants((prev) => [
+                                  ...prev,
+                                  {
+                                    id: `cv_${Date.now()}`,
+                                    varId: '',
+                                    color: '',
+                                    sku: `${baseSku} `,
+                                    stock: '2',
+                                    coverPhotoIdx: Math.min(prev.length, Math.max(0, galleryPhotos.length - 1)),
+                                    enabled: true,
+                                  },
+                                ]);
+                              }}
+                              style={{ alignSelf: 'flex-start', fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              <Plus size={13} /> Adicionar outra cor
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Atributos obrigatórios extras se a categoria exigir */}
                   {mlRequiredAttrs.length > 0 && (
@@ -2628,20 +3097,47 @@ export default function GeradorAnuncios() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={publishingMl || !selectedMlCatId}
-                    onClick={handlePublishToMl}
-                    style={{ background: '#eab308', color: '#0f172a', border: 'none', padding: '0.85rem', fontWeight: 900 }}
-                  >
-                    {publishingMl ? '⏳ Criando anúncio no ML...' : mlPublishPaused ? '⏸️ Criar Anúncio PAUSADO no ML' : '🟢 Publicar Anúncio ATIVO no ML'}
-                  </button>
+                  {(() => {
+                    const activeVarCount = mlUseColorFamily
+                      ? mlColorVariants.filter((v) => v.enabled !== false && String(v.color || '').trim()).length
+                      : 0;
+                    const isFam = mlUseColorFamily && activeVarCount >= 2;
+                    const blockedByCat = isFam && mlCatAllowsColor === false;
+                    return (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={publishingMl || !selectedMlCatId || blockedByCat}
+                        onClick={handlePublishToMl}
+                        style={{ background: blockedByCat ? '#94a3b8' : '#eab308', color: '#0f172a', border: 'none', padding: '0.85rem', fontWeight: 900 }}
+                      >
+                        {publishingMl
+                          ? (isFam ? `⏳ Criando Família (${activeVarCount} cores) no ML...` : '⏳ Criando anúncio no ML...')
+                          : blockedByCat
+                          ? '⚠️ Troque p/ uma categoria que Aceita Cor acima'
+                          : isFam
+                          ? (mlPublishPaused ? `⏸️ Criar Família (${activeVarCount} cores) PAUSADA no ML` : `🟢 Publicar Família (${activeVarCount} cores) ATIVA no ML`)
+                          : (mlPublishPaused ? '⏸️ Criar Anúncio PAUSADO no ML' : '🟢 Publicar Anúncio ATIVO no ML')}
+                      </button>
+                    );
+                  })()}
 
                   {mlPublishedInfo && (
-                    <a href={mlPublishedInfo.permalink} target="_blank" rel="noreferrer" style={{ fontSize: '0.84rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                      <CheckCircle2 size={16} /> Criado ({mlPublishedInfo.itemId} • {mlPublishedInfo.status})! Abrir no ML <ExternalLink size={14} />
-                    </a>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', padding: '8px 10px', borderRadius: '9px', background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.35)' }}>
+                      {mlPublishedInfo.isFamily && mlPublishedInfo.familyId && (
+                        <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#047857' }}>
+                          🎨 Família agrupada no ML (#{mlPublishedInfo.familyId})
+                        </div>
+                      )}
+                      {(Array.isArray(mlPublishedInfo.items) && mlPublishedInfo.items.length > 0
+                        ? mlPublishedInfo.items
+                        : [mlPublishedInfo]
+                      ).map((it) => (
+                        <a key={it.itemId} href={it.permalink} target="_blank" rel="noreferrer" style={{ fontSize: '0.8rem', color: '#059669', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                          <CheckCircle2 size={15} /> {it.color ? `${it.color} — ` : ''}{it.itemId} ({it.status}) <ExternalLink size={13} />
+                        </a>
+                      ))}
+                    </div>
                   )}
                 </div>
 

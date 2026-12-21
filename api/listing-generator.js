@@ -4,8 +4,9 @@
 //   - generate_marketplace_photo : cria foto 1:1 (Capa Fundo Branco ML, Ambientada, Close, Presente) via Gemini Image / Nano Banana
 //   - suggest_photo_scenes       : gera 5 sugestões rotativas de cena de marketplace com base na foto + FT
 //   - generate_listing_copy      : gera 3 títulos ML (<=60), 2 títulos Shopee (<=120), título Site, descrição e ficha técnica
-//   - predict_ml_category        : consulta o Preditor Oficial do ML + atributos obrigatórios da categoria
-//   - publish_ml_item            : cria anúncio no Mercado Livre (Pausado p/ revisão ou Ativo) + vincula na FT
+//   - predict_ml_category        : consulta o Preditor Oficial do ML + verifica suporte a variação de cor + atributos obrigatórios
+//   - get_ml_category_meta       : consulta caminho, suporte a variação de cor e atributos obrigatórios de uma categoria específica
+//   - publish_ml_item            : cria anúncio no Mercado Livre (simples OU Família multi-cor no modelo user_product_seller) + vincula na FT
 // ============================================================================
 
 const ALLOWED_IMG_HOSTS = [
@@ -56,6 +57,77 @@ function clampTitle(str, maxLen) {
   const cut = clean.slice(0, maxLen);
   const sp = cut.lastIndexOf(' ');
   return (sp > Math.floor(maxLen * 0.6) ? cut.slice(0, sp) : cut).replace(/[\s\-–—,+:|/]+$/, '').trim();
+}
+
+function formatColorName(raw) {
+  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean
+    .split(' ')
+    .map((w) => (w.length <= 2 ? w.toLowerCase() : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
+    .join(' ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
+async function fetchMlCategoryMeta(categoryId, mlHeaders = {}) {
+  const cid = String(categoryId || '').trim();
+  if (!cid) return null;
+  try {
+    const [catResp, attrResp] = await Promise.all([
+      fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(cid)}`, { headers: mlHeaders }),
+      fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(cid)}/attributes`, { headers: mlHeaders }),
+    ]);
+    const catInfo = catResp.ok ? await catResp.json().catch(() => ({})) : {};
+    const attrList = attrResp.ok ? await attrResp.json().catch(() => []) : [];
+    const safeAttrs = Array.isArray(attrList) ? attrList : [];
+
+    const path = Array.isArray(catInfo.path_from_root)
+      ? catInfo.path_from_root.map((p) => p.name).join(' > ')
+      : '';
+
+    const variationColorAttr = safeAttrs.find(
+      (a) =>
+        (a?.id === 'COLOR' || a?.id === 'MAIN_COLOR') &&
+        (a?.tags?.allow_variations === true || a?.tags?.variation_attribute === true)
+    );
+    const variationAttrs = safeAttrs
+      .filter((a) => a?.tags?.allow_variations === true || a?.tags?.variation_attribute === true)
+      .map((a) => ({ id: a.id, name: a.name }));
+
+    const requiredAttributes = safeAttrs
+      .filter((a) => a?.tags?.required || a?.tags?.catalog_required || a?.tags?.new_required)
+      .filter(
+        (a) =>
+          ![
+            'GTIN',
+            'ITEM_CONDITION',
+            'SELLER_PACKAGE_HEIGHT',
+            'SELLER_PACKAGE_WIDTH',
+            'SELLER_PACKAGE_LENGTH',
+            'SELLER_PACKAGE_WEIGHT',
+          ].includes(a.id)
+      )
+      .slice(0, 14)
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        value_type: a.value_type,
+        values: Array.isArray(a.values) ? a.values.slice(0, 15).map((v) => ({ id: v.id, name: v.name })) : [],
+      }));
+
+    return {
+      category_id: cid,
+      category_name: catInfo.name || cid,
+      path,
+      allowsColorVariation: Boolean(variationColorAttr),
+      colorAttrId: variationColorAttr?.id || '',
+      hasMainColorAttr: safeAttrs.some((a) => a?.id === 'MAIN_COLOR'),
+      variationAttrs,
+      requiredAttributes,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export default async function handler(req, res) {
@@ -435,7 +507,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
     }
 
     // =========================================================================
-    // 4. PREDITOR DE CATEGORIA E ATRIBUTOS OBRIGATÓRIOS DO MERCADO LIVRE
+    // 4. PREDITOR DE CATEGORIA + DETECÇÃO DE VARIAÇÃO DE COR NO MERCADO LIVRE
     // =========================================================================
     if (action === 'predict_ml_category') {
       const { query = '', accessToken = '' } = body;
@@ -444,11 +516,11 @@ Retorne EXCLUSIVAMENTE JSON válido:
 
       const mlHeaders = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
       const predResp = await fetch(
-        `https://api.mercadolibre.com/sites/MLB/domain_discovery/search?limit=5&q=${encodeURIComponent(q)}`,
+        `https://api.mercadolibre.com/sites/MLB/domain_discovery/search?limit=6&q=${encodeURIComponent(q)}`,
         { headers: mlHeaders }
       );
       const predData = await predResp.json().catch(() => []);
-      const categories = (Array.isArray(predData) ? predData : []).map((d) => ({
+      const rawCategories = (Array.isArray(predData) ? predData : []).map((d) => ({
         category_id: d.category_id,
         category_name: d.category_name,
         domain_id: d.domain_id,
@@ -456,40 +528,52 @@ Retorne EXCLUSIVAMENTE JSON válido:
         attributes: Array.isArray(d.attributes) ? d.attributes : [],
       }));
 
-      let requiredAttributes = [];
-      let topCategoryPath = '';
-      if (categories[0]?.category_id) {
-        const [catResp, attrResp] = await Promise.all([
-          fetch(`https://api.mercadolibre.com/categories/${categories[0].category_id}`, { headers: mlHeaders }),
-          fetch(`https://api.mercadolibre.com/categories/${categories[0].category_id}/attributes`, { headers: mlHeaders }),
-        ]);
-        const catInfo = catResp.ok ? await catResp.json().catch(() => ({})) : {};
-        const attrList = attrResp.ok ? await attrResp.json().catch(() => []) : [];
-        if (Array.isArray(catInfo.path_from_root)) {
-          topCategoryPath = catInfo.path_from_root.map((p) => p.name).join(' > ');
+      // Deduplica por category_id e consulta metadados (caminho + suporte a variação de cor) em paralelo!
+      const uniqueCats = [];
+      const seenCatIds = new Set();
+      for (const c of rawCategories) {
+        if (c.category_id && !seenCatIds.has(c.category_id)) {
+          seenCatIds.add(c.category_id);
+          uniqueCats.push(c);
         }
-        requiredAttributes = (Array.isArray(attrList) ? attrList : [])
-          .filter((a) => a?.tags?.required || a?.tags?.catalog_required || a?.tags?.new_required)
-          .filter((a) => !['GTIN', 'ITEM_CONDITION', 'SELLER_PACKAGE_HEIGHT', 'SELLER_PACKAGE_WIDTH', 'SELLER_PACKAGE_LENGTH', 'SELLER_PACKAGE_WEIGHT'].includes(a.id))
-          .slice(0, 14)
-          .map((a) => ({
-            id: a.id,
-            name: a.name,
-            value_type: a.value_type,
-            values: Array.isArray(a.values) ? a.values.slice(0, 15).map((v) => ({ id: v.id, name: v.name })) : [],
-          }));
       }
 
+      const metas = await Promise.all(uniqueCats.map((c) => fetchMlCategoryMeta(c.category_id, mlHeaders)));
+      const categories = uniqueCats.map((c, idx) => {
+        const meta = metas[idx];
+        return {
+          ...c,
+          path: meta?.path || '',
+          allowsColorVariation: Boolean(meta?.allowsColorVariation),
+          colorAttrId: meta?.colorAttrId || '',
+          requiredAttributes: meta?.requiredAttributes || [],
+        };
+      });
+
+      const topMeta = metas[0] || null;
       return res.status(200).json({
         ok: true,
         categories,
-        topCategoryPath,
-        requiredAttributes,
+        topCategoryPath: topMeta?.path || '',
+        requiredAttributes: topMeta?.requiredAttributes || [],
       });
     }
 
     // =========================================================================
-    // 5. PUBLICAR ANÚNCIO DIRETO NO MERCADO LIVRE (PAUSADO OU ATIVO)
+    // 4B. METADADOS DE UMA CATEGORIA ESPECÍFICA DO ML (TROCA MANUAL / ATALHO)
+    // =========================================================================
+    if (action === 'get_ml_category_meta') {
+      const { categoryId = '', accessToken = '' } = body;
+      const cid = String(categoryId || '').trim();
+      if (!cid) return res.status(400).json({ ok: false, error: 'Informe o categoryId.' });
+      const mlHeaders = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+      const meta = await fetchMlCategoryMeta(cid, mlHeaders);
+      if (!meta) return res.status(404).json({ ok: false, error: `Categoria ${cid} não encontrada no Mercado Livre.` });
+      return res.status(200).json({ ok: true, meta });
+    }
+
+    // =========================================================================
+    // 5. PUBLICAR ANÚNCIO DIRETO NO MERCADO LIVRE (SIMPLES OU FAMÍLIA MULTI-COR)
     // =========================================================================
     if (action === 'publish_ml_item') {
       const {
@@ -506,6 +590,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         packageInfo = {},
         extraAttributes = [],
         publishPaused = true,
+        colorVariants = [], // opcional: [{ color, sku, availableQuantity, pictureUrls }] -> cria Família multi-cor!
       } = body;
 
       if (!accessToken) return res.status(400).json({ ok: false, error: 'Token do Mercado Livre não informado.' });
@@ -519,30 +604,6 @@ Retorne EXCLUSIVAMENTE JSON válido:
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       };
-
-      const attrList = [
-        { id: 'BRAND', value_name: String(attributes.brand || 'A&M 3D').trim() },
-        { id: 'MODEL', value_name: String(attributes.model || clampTitle(title, 45)).trim() },
-        { id: 'EMPTY_GTIN_REASON', value_id: '17055160' }, // Produto artesanal / sem código de barras
-      ];
-      if (sku) {
-        attrList.push({ id: 'SELLER_SKU', value_name: String(sku).trim() });
-      }
-      if (attributes.color) {
-        attrList.push({ id: 'COLOR', value_name: String(attributes.color).trim() });
-      }
-      if (attributes.material) {
-        attrList.push({ id: 'MATERIAL', value_name: String(attributes.material).trim() });
-      }
-
-      // Atributos obrigatórios extras da categoria preenchidos pelo usuário
-      const usedIds = new Set(attrList.map((a) => a.id));
-      (Array.isArray(extraAttributes) ? extraAttributes : []).forEach((ea) => {
-        if (ea?.id && ea?.value_name && !usedIds.has(ea.id)) {
-          usedIds.add(ea.id);
-          attrList.push({ id: ea.id, value_name: String(ea.value_name).trim() });
-        }
-      });
 
       // Extrai medidas e peso do pacote (SELLER_PACKAGE_*) a partir da FT — exigidos pelo ML!
       const parseDims = (str) => {
@@ -561,26 +622,73 @@ Retorne EXCLUSIVAMENTE JSON válido:
       const rawItemWeight = Number(String(packageInfo.pesoGramas || '').replace(',', '.').replace(/[^0-9.]/g, '')) || 0;
       const pkgWeightG = Math.max(50, Math.round(rawBoxWeight > 0 ? rawBoxWeight : (rawItemWeight > 0 ? rawItemWeight + 45 : 150)));
 
-      const ensureAttr = (id, valueObj) => {
-        if (usedIds.has(id)) return;
-        usedIds.add(id);
-        attrList.push({ id, ...valueObj });
-      };
-
-      ensureAttr('SELLER_PACKAGE_LENGTH', { value_name: `${pkgL} cm` });
-      ensureAttr('SELLER_PACKAGE_WIDTH', { value_name: `${pkgW} cm` });
-      ensureAttr('SELLER_PACKAGE_HEIGHT', { value_name: `${pkgH} cm` });
-      ensureAttr('SELLER_PACKAGE_WEIGHT', { value_name: `${pkgWeightG} g` });
-
       const cleanTitle = clampTitle(title, 60);
 
-      // Busca atributos obrigatórios da categoria no ML e auto-preenche qualquer campo burocrático faltante (ex.: Coleção, Linha, Personagem, Idade, Articulado, Dimensões)
-      const buildSmartAttrValue = (attr) => {
+      // Busca atributos da categoria + checa se suporta variação de cor
+      let catAttrsAll = [];
+      let catAllowsColorVar = false;
+      let catHasMainColor = false;
+      try {
+        const attrResp = await fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(categoryId)}/attributes`, { headers: mlHeaders });
+        if (attrResp.ok) {
+          const list = await attrResp.json().catch(() => []);
+          catAttrsAll = Array.isArray(list) ? list : [];
+          catAllowsColorVar = catAttrsAll.some(
+            (a) =>
+              (a?.id === 'COLOR' || a?.id === 'MAIN_COLOR') &&
+              (a?.tags?.allow_variations === true || a?.tags?.variation_attribute === true)
+          );
+          catHasMainColor = catAttrsAll.some((a) => a?.id === 'MAIN_COLOR');
+        }
+      } catch {
+        // segue normalmente
+      }
+
+      // Normaliza lista de variantes de cor (se >= 2 cores válidas -> modo Família multi-cor!)
+      const validVariants = (Array.isArray(colorVariants) ? colorVariants : [])
+        .map((v) => ({
+          color: formatColorName(v?.color || v?.nome || ''),
+          sku: String(v?.sku || '').trim(),
+          availableQuantity: Math.max(1, parseInt(v?.availableQuantity ?? v?.stock, 10) || 1),
+          pictureUrls: (Array.isArray(v?.pictureUrls) && v.pictureUrls.length > 0 ? v.pictureUrls : cleanPics)
+            .map((u) => String(u || '').trim())
+            .filter(Boolean)
+            .slice(0, 10),
+          varId: String(v?.varId || '').trim(),
+        }))
+        .filter((v) => Boolean(v.color));
+
+      const isMultiColorFamily = validVariants.length >= 2;
+      if (isMultiColorFamily && !catAllowsColorVar) {
+        return res.status(400).json({
+          ok: false,
+          error: `A categoria ${categoryId} não permite variação de cor no Mercado Livre. Escolha uma categoria com o selo "🎨 Aceita Cor" (ex.: MLB455181 Figuras Decorativas ou MLB186814 Estatuetas).`,
+        });
+      }
+
+      // Detecta se a conta do vendedor já opera no novo modelo User Products (exige family_name)
+      let isUserProductSeller = false;
+      try {
+        const meResp = await fetch('https://api.mercadolibre.com/users/me', { headers: mlHeaders });
+        if (meResp.ok) {
+          const meData = await meResp.json().catch(() => ({}));
+          if (Array.isArray(meData?.tags) && meData.tags.includes('user_product_seller')) {
+            isUserProductSeller = true;
+          }
+        }
+      } catch {
+        // segue com fallback automático abaixo
+      }
+
+      const buildSmartAttrValue = (attr, currentColor = '') => {
         const id = String(attr.id || '').toUpperCase();
         const nameLower = String(attr.name || '').toLowerCase();
         const vt = String(attr.value_type || '').toLowerCase();
         const vals = Array.isArray(attr.values) ? attr.values : [];
 
+        if ((id === 'COLOR' || id === 'MAIN_COLOR') && currentColor) {
+          return { value_name: currentColor };
+        }
         if (id === 'COLLECTION' || nameLower.includes('coleç') || nameLower.includes('colec')) {
           return { value_name: 'A&M 3D Exclusivo' };
         }
@@ -591,7 +699,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
           return { value_name: clampTitle(attributes.model || cleanTitle, 40) };
         }
         if (id === 'IS_ARTICULATED' || nameLower.includes('articulad')) {
-          const yes = /articulad|flex|drag[ãa]o|esqueleto|caranguejo|dinossauro|t-rex/i.test(cleanTitle);
+          const yes = /articulad|flex|drag[ãa]o|esqueleto|caranguejo|dinossauro|t-rex|estrela/i.test(cleanTitle);
           return { value_name: yes ? 'Sim' : 'Não' };
         }
         if (id === 'MIN_RECOMMENDED_AGE' || nameLower.includes('idade m')) {
@@ -633,154 +741,258 @@ Retorne EXCLUSIVAMENTE JSON válido:
         return { value_name: 'A&M 3D' };
       };
 
-      let catAttrsAll = [];
-      try {
-        const attrResp = await fetch(`https://api.mercadolibre.com/categories/${encodeURIComponent(categoryId)}/attributes`, { headers: mlHeaders });
-        if (attrResp.ok) {
-          const list = await attrResp.json().catch(() => []);
-          catAttrsAll = Array.isArray(list) ? list : [];
-          const skipIds = new Set(['GTIN', 'ITEM_CONDITION', 'PACKAGE_HEIGHT', 'PACKAGE_WIDTH', 'PACKAGE_LENGTH', 'PACKAGE_WEIGHT']);
+      // Helper para criar 1 item (usado 1x no modo simples ou N vezes com mesmo family_name no modo Família!)
+      const createSingleMlListing = async ({ variantColor = '', variantSku = '', variantQty = 1, variantPics = cleanPics, varId = '' }) => {
+        const cleanColor = formatColorName(variantColor || attributes.color || '');
+        const cleanSku = String(variantSku || sku || '').trim();
+
+        const attrList = [
+          { id: 'BRAND', value_name: String(attributes.brand || 'A&M 3D').trim() },
+          { id: 'MODEL', value_name: String(attributes.model || clampTitle(title, 45)).trim() },
+          { id: 'EMPTY_GTIN_REASON', value_id: '17055160' }, // Produto artesanal / sem código de barras
+        ];
+        if (cleanSku) {
+          attrList.push({ id: 'SELLER_SKU', value_name: cleanSku });
+        }
+        if (cleanColor) {
+          attrList.push({ id: 'COLOR', value_name: cleanColor });
+          if (catHasMainColor) {
+            attrList.push({ id: 'MAIN_COLOR', value_name: cleanColor });
+          }
+        }
+        if (attributes.material) {
+          attrList.push({ id: 'MATERIAL', value_name: String(attributes.material).trim() });
+        }
+
+        const usedIds = new Set(attrList.map((a) => a.id));
+        (Array.isArray(extraAttributes) ? extraAttributes : []).forEach((ea) => {
+          if (ea?.id && ea?.value_name && !usedIds.has(ea.id)) {
+            usedIds.add(ea.id);
+            attrList.push({ id: ea.id, value_name: String(ea.value_name).trim() });
+          }
+        });
+
+        const ensureAttr = (id, valueObj) => {
+          if (usedIds.has(id)) return;
+          usedIds.add(id);
+          attrList.push({ id, ...valueObj });
+        };
+
+        ensureAttr('SELLER_PACKAGE_LENGTH', { value_name: `${pkgL} cm` });
+        ensureAttr('SELLER_PACKAGE_WIDTH', { value_name: `${pkgW} cm` });
+        ensureAttr('SELLER_PACKAGE_HEIGHT', { value_name: `${pkgH} cm` });
+        ensureAttr('SELLER_PACKAGE_WEIGHT', { value_name: `${pkgWeightG} g` });
+
+        const skipIds = new Set(['GTIN', 'ITEM_CONDITION', 'PACKAGE_HEIGHT', 'PACKAGE_WIDTH', 'PACKAGE_LENGTH', 'PACKAGE_WEIGHT']);
+        for (const a of catAttrsAll) {
+          if (!a?.id || usedIds.has(a.id) || skipIds.has(a.id)) continue;
+          const tags = a.tags || {};
+          if (tags.required || tags.catalog_required || tags.new_required) {
+            ensureAttr(a.id, buildSmartAttrValue(a, cleanColor));
+          }
+        }
+
+        const basePayload = {
+          category_id: String(categoryId).trim(),
+          price: Number(numPrice.toFixed(2)),
+          currency_id: 'BRL',
+          available_quantity: Math.max(1, parseInt(variantQty, 10) || 1),
+          buying_mode: 'buy_it_now',
+          condition: 'new',
+          listing_type_id: listingTypeId || 'gold_special',
+          pictures: (variantPics.length ? variantPics : cleanPics).slice(0, 10).map((source) => ({ source })),
+          attributes: attrList,
+          sale_terms: [
+            { id: 'WARRANTY_TYPE', value_name: 'Garantia do vendedor' },
+            { id: 'WARRANTY_TIME', value_name: '30 dias' },
+          ],
+        };
+        if (cleanSku) {
+          basePayload.seller_custom_field = cleanSku;
+        }
+
+        const tryCreateItem = async (payloadBase) => {
+          // Quando é Família multi-cor ou conta User Products, prioriza family_name (agrupamento oficial do ML!)
+          const attempts = isUserProductSeller || isMultiColorFamily
+            ? [
+                { ...payloadBase, family_name: cleanTitle },
+                { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
+              ]
+            : [
+                { ...payloadBase, title: cleanTitle },
+                { ...payloadBase, family_name: cleanTitle },
+                { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
+              ];
+
+          let resp = null;
+          let data = {};
+          for (let i = 0; i < attempts.length; i++) {
+            resp = await fetch('https://api.mercadolibre.com/items', {
+              method: 'POST',
+              headers: mlHeaders,
+              body: JSON.stringify(attempts[i]),
+            });
+            data = await resp.json().catch(() => ({}));
+            if (resp.ok && data?.id) break;
+            const errBlob = JSON.stringify(data || {}).toLowerCase();
+            const isTitleFamilyError =
+              errBlob.includes('family_name') ||
+              errBlob.includes('title') ||
+              errBlob.includes('user_product');
+            if (!isTitleFamilyError) break;
+          }
+          return { resp, data };
+        };
+
+        let { resp: createResp, data: created } = await tryCreateItem(basePayload);
+
+        // Retry inteligente se o ML pedir atributo condicional extra (ex.: "Coleção" / "Personagem")
+        if ((!createResp?.ok || !created?.id) && catAttrsAll.length > 0 && Array.isArray(created?.cause)) {
+          const causeText = created.cause.map((c) => `${c.code || ''} ${c.message || ''}`).join(' ').toLowerCase();
+          let addedExtra = false;
           for (const a of catAttrsAll) {
-            if (!a?.id || usedIds.has(a.id) || skipIds.has(a.id)) continue;
-            const tags = a.tags || {};
-            if (tags.required || tags.catalog_required || tags.new_required) {
-              ensureAttr(a.id, buildSmartAttrValue(a));
+            if (!a?.id || usedIds.has(a.id)) continue;
+            const idLow = String(a.id).toLowerCase();
+            const nameLow = String(a.name || '').toLowerCase();
+            if (causeText.includes(idLow) || (nameLow.length >= 3 && causeText.includes(nameLow))) {
+              ensureAttr(a.id, buildSmartAttrValue(a, cleanColor));
+              addedExtra = true;
             }
           }
-        }
-      } catch {
-        // segue normalmente
-      }
-
-      // Detecta se a conta do vendedor já opera no novo modelo User Products (exige family_name)
-      let isUserProductSeller = false;
-      try {
-        const meResp = await fetch('https://api.mercadolibre.com/users/me', { headers: mlHeaders });
-        if (meResp.ok) {
-          const meData = await meResp.json().catch(() => ({}));
-          if (Array.isArray(meData?.tags) && meData.tags.includes('user_product_seller')) {
-            isUserProductSeller = true;
+          if (addedExtra) {
+            const retry = await tryCreateItem({ ...basePayload, attributes: attrList });
+            createResp = retry.resp;
+            created = retry.data;
           }
         }
-      } catch {
-        // segue com fallback automático abaixo
-      }
 
-      const basePayload = {
-        category_id: String(categoryId).trim(),
-        price: Number(numPrice.toFixed(2)),
-        currency_id: 'BRL',
-        available_quantity: Math.max(1, parseInt(availableQuantity, 10) || 1),
-        buying_mode: 'buy_it_now',
-        condition: 'new',
-        listing_type_id: listingTypeId || 'gold_special',
-        pictures: cleanPics.slice(0, 10).map((source) => ({ source })),
-        attributes: attrList,
-        sale_terms: [
-          { id: 'WARRANTY_TYPE', value_name: 'Garantia do vendedor' },
-          { id: 'WARRANTY_TIME', value_name: '30 dias' },
-        ],
-      };
-      if (sku && String(sku).trim()) {
-        basePayload.seller_custom_field = String(sku).trim();
-      }
+        if (!createResp?.ok || !created?.id) {
+          const causes = Array.isArray(created?.cause)
+            ? created.cause.map((c) => c.message || c.code).filter(Boolean).join(' | ')
+            : '';
+          return {
+            ok: false,
+            color: cleanColor,
+            sku: cleanSku,
+            statusCode: createResp?.status || 400,
+            error: `${created?.message || 'Erro ao criar anúncio no Mercado Livre'}${causes ? ` — ${causes}` : ''}`,
+            raw: created,
+          };
+        }
 
-      const tryCreateItem = async (payloadBase) => {
-        const attempts = isUserProductSeller
-          ? [
-              { ...payloadBase, family_name: cleanTitle },
-              { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
-            ]
-          : [
-              { ...payloadBase, title: cleanTitle },
-              { ...payloadBase, family_name: cleanTitle },
-              { ...payloadBase, family_name: cleanTitle, title: cleanTitle },
-            ];
+        const itemId = created.id;
 
-        let resp = null;
-        let data = {};
-        for (let i = 0; i < attempts.length; i++) {
-          resp = await fetch('https://api.mercadolibre.com/items', {
+        if (description && String(description).trim()) {
+          await fetch(`https://api.mercadolibre.com/items/${itemId}/description`, {
             method: 'POST',
             headers: mlHeaders,
-            body: JSON.stringify(attempts[i]),
-          });
-          data = await resp.json().catch(() => ({}));
-          if (resp.ok && data?.id) break;
-          const errBlob = JSON.stringify(data || {}).toLowerCase();
-          const isTitleFamilyError =
-            errBlob.includes('family_name') ||
-            errBlob.includes('title') ||
-            errBlob.includes('user_product');
-          if (!isTitleFamilyError) break;
+            body: JSON.stringify({ plain_text: String(description).trim() }),
+          }).catch(() => {});
         }
-        return { resp, data };
-      };
 
-      let { resp: createResp, data: created } = await tryCreateItem(basePayload);
-
-      // Se o ML ainda reclamar de algum atributo condicional obrigatório (ex.: "Coleção" / "Personagem"), preenche automaticamente e tenta +1 vez!
-      if ((!createResp?.ok || !created?.id) && catAttrsAll.length > 0 && Array.isArray(created?.cause)) {
-        const causeText = created.cause.map((c) => `${c.code || ''} ${c.message || ''}`).join(' ').toLowerCase();
-        let addedExtra = false;
-        for (const a of catAttrsAll) {
-          if (!a?.id || usedIds.has(a.id)) continue;
-          const idLow = String(a.id).toLowerCase();
-          const nameLow = String(a.name || '').toLowerCase();
-          if (causeText.includes(idLow) || (nameLow.length >= 3 && causeText.includes(nameLow))) {
-            ensureAttr(a.id, buildSmartAttrValue(a));
-            addedExtra = true;
+        let finalStatus = created.status || 'active';
+        if (publishPaused) {
+          const pauseResp = await fetch(`https://api.mercadolibre.com/items/${itemId}`, {
+            method: 'PUT',
+            headers: mlHeaders,
+            body: JSON.stringify({ status: 'paused' }),
+          });
+          if (pauseResp.ok) {
+            finalStatus = 'paused';
           }
         }
-        if (addedExtra) {
-          const retry = await tryCreateItem({ ...basePayload, attributes: attrList });
-          createResp = retry.resp;
-          created = retry.data;
+
+        return {
+          ok: true,
+          itemId,
+          color: cleanColor,
+          sku: cleanSku,
+          varId,
+          availableQuantity: Math.max(1, parseInt(variantQty, 10) || 1),
+          familyId: created.family_id || null,
+          userProductId: created.user_product_id || null,
+          permalink: created.permalink || `https://produto.mercadolivre.com.br/${itemId}`,
+          status: finalStatus,
+          thumbnail: created.secure_thumbnail || created.thumbnail || (variantPics[0] || cleanPics[0]),
+          price: Number(created.price || numPrice),
+        };
+      };
+
+      // Modo 1: Família Multi-Cor (1 MLB por cor compartilhando o mesmo family_name!)
+      if (isMultiColorFamily) {
+        const createdItems = [];
+        const failedItems = [];
+        for (let i = 0; i < validVariants.length; i++) {
+          const v = validVariants[i];
+          const resOne = await createSingleMlListing({
+            variantColor: v.color,
+            variantSku: v.sku || `${sku} ${v.color}`.trim(),
+            variantQty: v.availableQuantity,
+            variantPics: v.pictureUrls,
+            varId: v.varId,
+          });
+          if (resOne.ok) createdItems.push(resOne);
+          else failedItems.push(resOne);
+          if (i < validVariants.length - 1) {
+            await new Promise((r) => setTimeout(r, 350));
+          }
         }
+
+        if (createdItems.length === 0) {
+          const firstErr = failedItems[0];
+          return res.status(firstErr?.statusCode || 400).json({
+            ok: false,
+            error: firstErr?.error || 'Não foi possível criar nenhuma variação de cor no Mercado Livre.',
+            errors: failedItems,
+          });
+        }
+
+        const firstOk = createdItems[0];
+        return res.status(200).json({
+          ok: true,
+          isFamily: true,
+          familyId: firstOk.familyId || createdItems.find((x) => x.familyId)?.familyId || null,
+          itemId: firstOk.itemId,
+          permalink: firstOk.permalink,
+          status: firstOk.status,
+          thumbnail: firstOk.thumbnail,
+          price: firstOk.price,
+          items: createdItems,
+          errors: failedItems,
+        });
       }
 
-      if (!createResp?.ok || !created?.id) {
-        const causes = Array.isArray(created?.cause)
-          ? created.cause.map((c) => c.message || c.code).filter(Boolean).join(' | ')
-          : '';
-        return res.status(createResp?.status || 400).json({
+      // Modo 2: Anúncio Simples (cor única)
+      const singleColor = validVariants[0]?.color || attributes.color || '';
+      const singleSku = validVariants[0]?.sku || sku;
+      const singleQty = validVariants[0]?.availableQuantity || availableQuantity;
+      const singlePics = validVariants[0]?.pictureUrls || cleanPics;
+      const singleRes = await createSingleMlListing({
+        variantColor: singleColor,
+        variantSku: singleSku,
+        variantQty: singleQty,
+        variantPics: singlePics,
+        varId: validVariants[0]?.varId || '',
+      });
+
+      if (!singleRes.ok) {
+        return res.status(singleRes.statusCode || 400).json({
           ok: false,
-          error: `${created?.message || 'Erro ao criar anúncio no Mercado Livre'}${causes ? ` — ${causes}` : ''}`,
-          raw: created,
+          error: singleRes.error,
+          raw: singleRes.raw,
         });
-      }
-
-      const itemId = created.id;
-
-      // Adiciona descrição em texto puro
-      if (description && String(description).trim()) {
-        await fetch(`https://api.mercadolibre.com/items/${itemId}/description`, {
-          method: 'POST',
-          headers: mlHeaders,
-          body: JSON.stringify({ plain_text: String(description).trim() }),
-        }).catch(() => {});
-      }
-
-      // Se o usuário marcou "Criar Pausado para revisar antes de ativar", pausa imediatamente!
-      let finalStatus = created.status || 'active';
-      if (publishPaused) {
-        const pauseResp = await fetch(`https://api.mercadolibre.com/items/${itemId}`, {
-          method: 'PUT',
-          headers: mlHeaders,
-          body: JSON.stringify({ status: 'paused' }),
-        });
-        if (pauseResp.ok) {
-          finalStatus = 'paused';
-        }
       }
 
       return res.status(200).json({
         ok: true,
-        itemId,
-        permalink: created.permalink || `https://produto.mercadolivre.com.br/${itemId}`,
-        status: finalStatus,
-        thumbnail: created.secure_thumbnail || created.thumbnail || cleanPics[0],
-        price: Number(created.price || numPrice),
+        isFamily: false,
+        familyId: singleRes.familyId,
+        itemId: singleRes.itemId,
+        permalink: singleRes.permalink,
+        status: singleRes.status,
+        thumbnail: singleRes.thumbnail,
+        price: singleRes.price,
+        items: [singleRes],
       });
     }
 

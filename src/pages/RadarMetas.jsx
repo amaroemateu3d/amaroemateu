@@ -30,6 +30,9 @@ import {
   buildBiweeklyPeriods,
   getDefaultBiweeklyKey,
   INITIAL_JAN_Q1_PLAN,
+  PARTNER_BLOCKS,
+  PARTNER_MAP,
+  normalizeOwnerKey,
 } from '../utils/radarHelpers';
 
 const DEFAULT_EMPRESA_ID = 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
@@ -74,6 +77,9 @@ export default function RadarMetas() {
   const [activeTab, setActiveTab] = useState('plano'); // 'plano' | 'ferramentas'
   const [toolTab, setToolTab] = useState('validador'); // 'validador' | 'radar' | 'avantpro' | 'metas'
   const [selectedPeriodKey, setSelectedPeriodKey] = useState(() => getDefaultBiweeklyKey(new Date(), 2027));
+  const [partnerFilter, setPartnerFilter] = useState('all'); // 'all' | 'daniel' | 'cintia' | 'bruno'
+  const [addingForPartner, setAddingForPartner] = useState(''); // '' | 'daniel' | 'cintia' | 'bruno'
+  const [newMissionDraft, setNewMissionDraft] = useState({ title: '', detail: '', estimatedTime: '30 min' });
   const [sprintNoteInput, setSprintNoteInput] = useState('');
   const [generatingSprint, setGeneratingSprint] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -212,16 +218,19 @@ export default function RadarMetas() {
           setGeminiApiKey(String(d.settings?.geminiApiKey || '').trim());
         }
         if (d.channel_id === 'radar_metas_config' && d.settings) {
+          const savedPlans = { ...(d.settings.biweeklyPlans || {}) };
+          // Atualiza automaticamente o plano inicial v1 (5 missões) para o novo v2 (3 blocos por sócio)
+          const janPlan = savedPlans['2027-01-Q1'];
+          if (!janPlan || (janPlan.source === 'inicial' && (!janPlan.version || janPlan.version < 2))) {
+            savedPlans['2027-01-Q1'] = INITIAL_JAN_Q1_PLAN;
+          }
           setConfig((prev) => ({
             ...prev,
             ...d.settings,
             tiktokManualByMonth: d.settings.tiktokManualByMonth || {},
             weeklyChecklist: d.settings.weeklyChecklist || {},
             customPlanMetas: d.settings.customPlanMetas || {},
-            biweeklyPlans: {
-              '2027-01-Q1': INITIAL_JAN_Q1_PLAN,
-              ...(d.settings.biweeklyPlans || {}),
-            },
+            biweeklyPlans: savedPlans,
             missionStatus: d.settings.missionStatus || {},
           }));
         }
@@ -1008,6 +1017,97 @@ export default function RadarMetas() {
   const currentSprintMissions = currentSprintPlan?.missions || [];
   const sprintDoneCount = currentSprintMissions.filter((m) => Boolean(config.missionStatus?.[m.id]?.done)).length;
 
+  const missionsByPartner = useMemo(() => {
+    const grouped = { daniel: [], cintia: [], bruno: [] };
+    currentSprintMissions.forEach((m) => {
+      const k = PARTNER_MAP[m.ownerKey] ? m.ownerKey : normalizeOwnerKey(m.owner, m.category);
+      grouped[k].push({ ...m, ownerKey: k });
+    });
+    return grouped;
+  }, [currentSprintMissions]);
+
+  const handleAddCustomMission = async (partnerKey) => {
+    const title = String(newMissionDraft.title || '').trim();
+    if (!title) return alert('Informe o título da etapa antes de adicionar.');
+    const partner = PARTNER_MAP[partnerKey] || PARTNER_BLOCKS[0];
+    const basePlan = currentSprintPlan || {
+      periodKey: selectedPeriodKey,
+      version: 2,
+      generatedAt: new Date().toISOString(),
+      source: 'manual',
+      diagnostico: `Plano quinzenal personalizado de ${activePeriodObj?.shortLabel || selectedPeriodKey}.`,
+      recalibracao: { sugerirAjusteMeta: false, novaMetaSugerida: ecommerceMetrics.targetMonth, motivoAjuste: '' },
+      missions: [],
+    };
+    const newMission = {
+      id: `${selectedPeriodKey}_custom_${Date.now()}`,
+      ownerKey: partner.key,
+      owner: partner.name,
+      category: 'custom',
+      estimatedTime: String(newMissionDraft.estimatedTime || '30 min').trim(),
+      title,
+      detail: String(newMissionDraft.detail || '').trim(),
+      actionRoute: '',
+      actionLabel: '',
+    };
+    const nextConfig = {
+      ...config,
+      biweeklyPlans: {
+        ...(config.biweeklyPlans || {}),
+        [selectedPeriodKey]: {
+          ...basePlan,
+          version: 2,
+          missions: [...(basePlan.missions || []), newMission],
+        },
+      },
+    };
+    await persistConfig(nextConfig, true);
+    setNewMissionDraft({ title: '', detail: '', estimatedTime: '30 min' });
+    setAddingForPartner('');
+    showToast(`➕ Etapa adicionada no bloco de ${partner.name}!`);
+  };
+
+  const handleReassignMissionOwner = async (missionId, newOwnerKey) => {
+    if (!currentSprintPlan) return;
+    const partner = PARTNER_MAP[newOwnerKey];
+    if (!partner) return;
+    const nextMissions = currentSprintMissions.map((m) =>
+      m.id === missionId ? { ...m, ownerKey: partner.key, owner: partner.name } : m
+    );
+    const nextConfig = {
+      ...config,
+      biweeklyPlans: {
+        ...(config.biweeklyPlans || {}),
+        [selectedPeriodKey]: {
+          ...currentSprintPlan,
+          version: 2,
+          missions: nextMissions,
+        },
+      },
+    };
+    await persistConfig(nextConfig, true);
+    showToast(`🔄 Etapa movida para o bloco de ${partner.name}`);
+  };
+
+  const handleDeleteMission = async (missionId) => {
+    if (!currentSprintPlan) return;
+    if (!window.confirm('Remover esta etapa desta quinzena?')) return;
+    const nextMissions = currentSprintMissions.filter((m) => m.id !== missionId);
+    const nextConfig = {
+      ...config,
+      biweeklyPlans: {
+        ...(config.biweeklyPlans || {}),
+        [selectedPeriodKey]: {
+          ...currentSprintPlan,
+          version: 2,
+          missions: nextMissions,
+        },
+      },
+    };
+    await persistConfig(nextConfig, true);
+    showToast('🗑️ Etapa removida desta quinzena.');
+  };
+
   const toggleMissionDone = (missionId) => {
     const prevSt = config.missionStatus?.[missionId] || {};
     const nextConfig = {
@@ -1292,14 +1392,14 @@ export default function RadarMetas() {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800, fontSize: '0.98rem' }}>
               <Calendar size={18} style={{ color: '#059669' }} />
-              📅 Plano da Quinzena (Foco de Execução)
+              📅 Plano da Quinzena (Blocos por Sócio)
             </span>
             <span style={{ fontSize: '0.76rem', fontWeight: 800, padding: '2px 8px', borderRadius: '99px', background: '#059669', color: '#fff' }}>
-              {sprintDoneCount}/{currentSprintMissions.length || 5}
+              {sprintDoneCount}/{currentSprintMissions.length || 10}
             </span>
           </div>
           <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.22rem' }}>
-            Só as 5 missões práticas destes 15 dias — a IA planeja e recalibra, vocês executam!
+            Etapas divididas entre Daniel, Cintia e Bruno — editáveis e recalibradas pela IA a cada 15 dias!
           </div>
         </button>
 
@@ -1458,8 +1558,8 @@ export default function RadarMetas() {
                 <div style={{ fontWeight: 800, color: 'var(--text-primary)', fontSize: '1rem' }}>
                   Ainda não geramos o plano de {activePeriodObj?.shortLabel}
                 </div>
-                <p style={{ fontSize: '0.84rem', maxWidth: '480px', margin: '0.35rem auto 1rem' }}>
-                  Clique no botão abaixo que a IA lê suas vendas reais, estoque atual e o que ficou da quinzena anterior para montar exatamente 5 missões simples!
+                <p style={{ fontSize: '0.84rem', maxWidth: '520px', margin: '0.35rem auto 1rem' }}>
+                  Clique no botão abaixo que a IA lê suas vendas reais, estoque atual e a quinzena anterior para montar os <strong>3 blocos (Daniel • Cintia • Bruno)</strong>!
                 </p>
                 <button
                   type="button"
@@ -1476,100 +1576,296 @@ export default function RadarMetas() {
                     cursor: generatingSprint ? 'wait' : 'pointer',
                   }}
                 >
-                  {generatingSprint ? '⏳ IA montando as 5 missões...' : `✨ Gerar Plano de ${activePeriodObj?.shortLabel} com IA`}
+                  {generatingSprint ? '⏳ IA montando os 3 blocos...' : `✨ Gerar Plano de ${activePeriodObj?.shortLabel} (3 Blocos) com IA`}
                 </button>
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-                {currentSprintMissions.map((m, idx) => {
-                  const st = config.missionStatus?.[m.id] || {};
-                  const done = Boolean(st.done);
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                {/* Filtro Rápido por Sócio + Placar Individual */}
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={() => setPartnerFilter('all')}
+                    style={{
+                      padding: '0.45rem 0.9rem',
+                      borderRadius: '99px',
+                      fontSize: '0.8rem',
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      border: partnerFilter === 'all' ? '2px solid #0f172a' : '1px solid var(--border-color)',
+                      background: partnerFilter === 'all' ? '#0f172a' : 'var(--bg-primary)',
+                      color: partnerFilter === 'all' ? '#fff' : 'var(--text-primary)',
+                    }}
+                  >
+                    👥 Todos os Blocos ({sprintDoneCount}/{currentSprintMissions.length})
+                  </button>
+                  {PARTNER_BLOCKS.map((p) => {
+                    const list = missionsByPartner[p.key] || [];
+                    const doneCnt = list.filter((m) => Boolean(config.missionStatus?.[m.id]?.done)).length;
+                    const active = partnerFilter === p.key;
+                    return (
+                      <button
+                        key={p.key}
+                        type="button"
+                        onClick={() => setPartnerFilter(p.key)}
+                        style={{
+                          padding: '0.45rem 0.9rem',
+                          borderRadius: '99px',
+                          fontSize: '0.8rem',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          border: active ? `2px solid ${p.accent}` : `1px solid ${p.border}`,
+                          background: active ? p.accent : p.bg,
+                          color: active ? '#fff' : p.accent,
+                        }}
+                      >
+                        {p.emoji} {p.name} ({doneCnt}/{list.length})
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 3 Blocos por Sócio (Daniel • Cintia • Bruno) */}
+                {PARTNER_BLOCKS.filter((p) => partnerFilter === 'all' || partnerFilter === p.key).map((partner) => {
+                  const list = missionsByPartner[partner.key] || [];
+                  const doneCnt = list.filter((m) => Boolean(config.missionStatus?.[m.id]?.done)).length;
+                  const pct = list.length > 0 ? Math.round((doneCnt / list.length) * 100) : 0;
+                  const isAddingHere = addingForPartner === partner.key;
+
                   return (
                     <div
-                      key={m.id}
+                      key={partner.key}
                       style={{
-                        padding: '0.85rem 1rem',
-                        borderRadius: '12px',
-                        background: done ? 'rgba(16,185,129,0.08)' : 'var(--bg-primary)',
-                        border: done ? '1.5px solid #10b981' : '1px solid var(--border-color)',
+                        padding: '1rem',
+                        borderRadius: '14px',
+                        background: partner.bg,
+                        border: `1.5px solid ${partner.border}`,
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: '0.5rem',
+                        gap: '0.7rem',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.8rem', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.65rem', flex: '1 1 380px' }}>
-                          <button
-                            type="button"
-                            onClick={() => toggleMissionDone(m.id)}
-                            style={{ background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', color: done ? '#059669' : 'var(--text-secondary)', marginTop: '1px' }}
-                            title="Marcar como concluída"
-                          >
-                            {done ? <CheckSquare size={22} /> : <Square size={22} />}
-                          </button>
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                              <span style={{ fontSize: '0.74rem', fontWeight: 900, padding: '1px 7px', borderRadius: '6px', background: '#0f172a', color: '#fff' }}>
-                                #{idx + 1}
-                              </span>
-                              <strong style={{ fontSize: '0.96rem', textDecoration: done ? 'line-through' : 'none', opacity: done ? 0.72 : 1 }}>
-                                {m.title}
-                              </strong>
-                              <span style={{ fontSize: '0.73rem', fontWeight: 700, padding: '2px 8px', borderRadius: '99px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed' }}>
-                                👤 {m.owner}
-                              </span>
-                              {m.estimatedTime && (
-                                <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                                  ⏱️ {m.estimatedTime}
-                                </span>
-                              )}
-                            </div>
-                            <p style={{ margin: '0.3rem 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                              {m.detail}
-                            </p>
+                      {/* Cabeçalho do Bloco do Sócio */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '1.08rem', fontWeight: 900, color: partner.accent }}>
+                              {partner.emoji} Bloco {partner.name}
+                            </span>
+                            <span style={{ fontSize: '0.74rem', fontWeight: 800, padding: '2px 9px', borderRadius: '99px', background: partner.accent, color: '#fff' }}>
+                              {doneCnt}/{list.length} concluídas ({pct}%)
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                            {partner.role}
                           </div>
                         </div>
 
-                        {m.actionRoute && (
-                          <button
-                            type="button"
-                            onClick={() => handleMissionAction(m.actionRoute)}
-                            style={{
-                              padding: '0.46rem 0.88rem',
-                              borderRadius: '9px',
-                              border: 'none',
-                              background: done ? '#64748b' : '#7c3aed',
-                              color: '#fff',
-                              fontWeight: 700,
-                              fontSize: '0.8rem',
-                              cursor: 'pointer',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {m.actionLabel || 'Executar →'}
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingForPartner(isAddingHere ? '' : partner.key);
+                            setNewMissionDraft({ title: '', detail: '', estimatedTime: '30 min' });
+                          }}
+                          style={{
+                            padding: '0.38rem 0.78rem',
+                            borderRadius: '8px',
+                            border: `1px solid ${partner.border}`,
+                            background: 'var(--bg-primary)',
+                            color: partner.accent,
+                            fontWeight: 800,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {isAddingHere ? '✕ Cancelar' : `+ Nova etapa p/ ${partner.name}`}
+                        </button>
                       </div>
 
-                      <div style={{ paddingLeft: '2rem' }}>
-                        <input
-                          type="text"
-                          placeholder="💬 Anotação rápida (opcional — ex.: 'contador pediu até dia 18' — a IA lê isso na próxima quinzena)"
-                          value={st.note || ''}
-                          onChange={(e) => updateMissionNote(m.id, e.target.value, false)}
-                          onBlur={(e) => updateMissionNote(m.id, e.target.value, true)}
-                          style={{
-                            width: '100%',
-                            padding: '0.36rem 0.65rem',
-                            borderRadius: '8px',
-                            border: '1px dashed var(--border-color)',
-                            background: 'transparent',
-                            color: 'var(--text-primary)',
-                            fontSize: '0.78rem',
-                            boxSizing: 'border-box',
-                          }}
-                        />
+                      {/* Mini barra de progresso do Sócio */}
+                      <div style={{ height: '6px', background: 'rgba(255,255,255,0.65)', borderRadius: '99px', overflow: 'hidden' }}>
+                        <div style={{ width: `${pct}%`, height: '100%', background: partner.accent, transition: 'width 0.25s' }} />
                       </div>
+
+                      {/* Formulário rápido para adicionar etapa personalizada neste bloco */}
+                      {isAddingHere && (
+                        <div
+                          style={{
+                            padding: '0.8rem',
+                            borderRadius: '10px',
+                            background: 'var(--bg-primary)',
+                            border: `1.5px dashed ${partner.accent}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '0.5rem',
+                          }}
+                        >
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: '0.5rem' }}>
+                            <input
+                              type="text"
+                              placeholder={`Título da nova etapa para ${partner.name}...`}
+                              value={newMissionDraft.title}
+                              onChange={(e) => setNewMissionDraft((p) => ({ ...p, title: e.target.value }))}
+                              style={inputStyle}
+                            />
+                            <input
+                              type="text"
+                              placeholder="Tempo (ex: 30m)"
+                              value={newMissionDraft.estimatedTime}
+                              onChange={(e) => setNewMissionDraft((p) => ({ ...p, estimatedTime: e.target.value }))}
+                              style={inputStyle}
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="Detalhes (opcional — o que precisa ser entregue)"
+                            value={newMissionDraft.detail}
+                            onChange={(e) => setNewMissionDraft((p) => ({ ...p, detail: e.target.value }))}
+                            style={inputStyle}
+                          />
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddCustomMission(partner.key)}
+                              style={{ padding: '0.45rem 0.95rem', borderRadius: '8px', border: 'none', background: partner.accent, color: '#fff', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer' }}
+                            >
+                              ✅ Salvar Etapa no Bloco {partner.name}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Lista de Etapas do Bloco */}
+                      {list.length === 0 ? (
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontStyle: 'italic', padding: '0.35rem 0.2rem' }}>
+                          Nenhuma etapa atribuída neste bloco ainda — clique em "+ Nova etapa" ou mova uma etapa de outro bloco.
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                          {list.map((m, idx) => {
+                            const st = config.missionStatus?.[m.id] || {};
+                            const done = Boolean(st.done);
+                            return (
+                              <div
+                                key={m.id}
+                                style={{
+                                  padding: '0.8rem 0.95rem',
+                                  borderRadius: '11px',
+                                  background: done ? 'rgba(16,185,129,0.1)' : 'var(--bg-primary)',
+                                  border: done ? '1.5px solid #10b981' : '1px solid var(--border-color)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '0.45rem',
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.6rem', flex: '1 1 360px' }}>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleMissionDone(m.id)}
+                                      style={{ background: 'transparent', border: 'none', padding: '2px', cursor: 'pointer', color: done ? '#059669' : 'var(--text-secondary)', marginTop: '1px' }}
+                                      title="Marcar como concluída"
+                                    >
+                                      {done ? <CheckSquare size={21} /> : <Square size={21} />}
+                                    </button>
+                                    <div>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                        <span style={{ fontSize: '0.71rem', fontWeight: 900, padding: '1px 7px', borderRadius: '6px', background: partner.accent, color: '#fff' }}>
+                                          {partner.name[0]}{idx + 1}
+                                        </span>
+                                        <strong style={{ fontSize: '0.93rem', textDecoration: done ? 'line-through' : 'none', opacity: done ? 0.72 : 1 }}>
+                                          {m.title}
+                                        </strong>
+                                        {m.estimatedTime && (
+                                          <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                                            ⏱️ {m.estimatedTime}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {m.detail && (
+                                        <p style={{ margin: '0.28rem 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                                          {m.detail}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                    {m.actionRoute && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleMissionAction(m.actionRoute)}
+                                        style={{
+                                          padding: '0.42rem 0.8rem',
+                                          borderRadius: '8px',
+                                          border: 'none',
+                                          background: done ? '#64748b' : partner.accent,
+                                          color: '#fff',
+                                          fontWeight: 700,
+                                          fontSize: '0.78rem',
+                                          cursor: 'pointer',
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                      >
+                                        {m.actionLabel || 'Executar →'}
+                                      </button>
+                                    )}
+                                    <select
+                                      title="Mover etapa para outro sócio"
+                                      value={partner.key}
+                                      onChange={(e) => handleReassignMissionOwner(m.id, e.target.value)}
+                                      style={{
+                                        padding: '0.32rem 0.45rem',
+                                        borderRadius: '7px',
+                                        border: '1px solid var(--border-color)',
+                                        background: 'var(--bg-secondary)',
+                                        color: 'var(--text-secondary)',
+                                        fontSize: '0.72rem',
+                                        fontWeight: 700,
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      {PARTNER_BLOCKS.map((opt) => (
+                                        <option key={opt.key} value={opt.key}>
+                                          {opt.emoji} {opt.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      title="Remover etapa"
+                                      onClick={() => handleDeleteMission(m.id)}
+                                      style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '3px' }}
+                                    >
+                                      <Trash2 size={14} />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div style={{ paddingLeft: '1.9rem' }}>
+                                  <input
+                                    type="text"
+                                    placeholder="💬 Anotação rápida (opcional — a IA lê isso ao planejar a próxima quinzena)"
+                                    value={st.note || ''}
+                                    onChange={(e) => updateMissionNote(m.id, e.target.value, false)}
+                                    onBlur={(e) => updateMissionNote(m.id, e.target.value, true)}
+                                    style={{
+                                      width: '100%',
+                                      padding: '0.32rem 0.6rem',
+                                      borderRadius: '7px',
+                                      border: '1px dashed var(--border-color)',
+                                      background: 'transparent',
+                                      color: 'var(--text-primary)',
+                                      fontSize: '0.76rem',
+                                      boxSizing: 'border-box',
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
