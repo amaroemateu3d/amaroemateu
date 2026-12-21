@@ -1,7 +1,11 @@
 // ============================================================================
 // GERADOR VISUAL DE FOTOS PARA MARKETPLACES (1200x1200 — 100% GRÁTIS VIA CANVAS)
-// - Foto Técnica Minimalista de Medidas Reais (linhas finas + losangos alinhados
-//   automaticamente ao contorno da peça + Logo A&M 3D + detalhes discretos)
+// - Foto Técnica Minimalista de Medidas Reais:
+//     • Detecta automaticamente o fundo claro (mesmo off-white / cinza claro)
+//       e limpa para branco puro (#FFFFFF) sem deixar borda quadrada!
+//     • Encontra a silhueta exata do PRODUTO (ponta a ponta) e alinha as linhas
+//       finas de cota (◆━━━━━◆) diretamente na peça, não no quadro da imagem!
+//     • Usa as cores padrão da marca A&M 3D (roxo/lavanda/grafite + Logo limpa).
 // - Normalizador 1200x1200 JPEG puro para upload seguro em ML / Shopee / Site
 // ============================================================================
 
@@ -38,7 +42,7 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-// Extrai { largura, altura, profundidade } a partir de strings como "22x24x6", "12 x 8 cm", etc.
+// Extrai { largura, altura, profundidade } a partir de strings como "22x24x6", "17 x 17 cm", etc.
 export function parseDimensionParts(raw = '') {
   const nums = String(raw || '')
     .replace(/,/g, '.')
@@ -55,135 +59,233 @@ export function parseDimensionParts(raw = '') {
   return { largura: nums[0], altura: nums[1], profundidade: nums[2] };
 }
 
-// Detecta o bounding box exato de um objeto sobre fundo branco/transparente
-function detectContentBoundingBox(img, whiteThreshold = 240, minCoverage = 0.003) {
-  try {
-    const maxScan = 360;
-    const scale = Math.min(1, maxScan / Math.max(img.width, img.height));
-    const sw = Math.max(16, Math.round(img.width * scale));
-    const sh = Math.max(16, Math.round(img.height * scale));
+// Analisa o fundo real da foto (amostrando as bordas/cantos), limpa fundo claro/off-white para #FFFFFF
+// e devolve um canvas limpo + o retângulo EXATO da silhueta do produto!
+function extractCleanStudioSubject(img, { subjectThreshold = 26, bleachThreshold = 22, minCoverage = 0.0025 } = {}) {
+  const maxWork = 1000;
+  const scale = Math.min(1, maxWork / Math.max(img.width, img.height));
+  const w = Math.max(32, Math.round(img.width * scale));
+  const h = Math.max(32, Math.round(img.height * scale));
 
-    const off = document.createElement('canvas');
-    off.width = sw;
-    off.height = sh;
-    const octx = off.getContext('2d', { willReadFrequently: true });
-    octx.fillStyle = '#ffffff';
-    octx.fillRect(0, 0, sw, sh);
-    octx.drawImage(img, 0, 0, sw, sh);
+  const work = document.createElement('canvas');
+  work.width = w;
+  work.height = h;
+  const wctx = work.getContext('2d', { willReadFrequently: true });
+  wctx.fillStyle = '#ffffff';
+  wctx.fillRect(0, 0, w, h);
+  wctx.drawImage(img, 0, 0, w, h);
 
-    const { data } = octx.getImageData(0, 0, sw, sh);
+  const imgData = wctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
 
-    const isContent = (idx) => {
-      const a = data[idx + 3];
-      if (a < 25) return false;
-      const r = data[idx];
-      const g = data[idx + 1];
-      const b = data[idx + 2];
-      return r < whiteThreshold || g < whiteThreshold || b < whiteThreshold;
-    };
-
-    // Verifica se as bordas da imagem são majoritariamente brancas (foto de estúdio/recortada)
-    let borderTotal = 0;
-    let borderNonWhite = 0;
-    for (let x = 0; x < sw; x += 2) {
-      borderTotal += 2;
-      if (isContent((0 * sw + x) * 4)) borderNonWhite++;
-      if (isContent(((sh - 1) * sw + x) * 4)) borderNonWhite++;
+  // 1. Amostra todos os pixels da moldura externa (3px de borda) para descobrir a cor real do fundo
+  const borderR = [];
+  const borderG = [];
+  const borderB = [];
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 140));
+  const pushPx = (x, y) => {
+    const i = (y * w + x) * 4;
+    if (data[i + 3] < 30) {
+      borderR.push(255);
+      borderG.push(255);
+      borderB.push(255);
+    } else {
+      borderR.push(data[i]);
+      borderG.push(data[i + 1]);
+      borderB.push(data[i + 2]);
     }
-    for (let y = 0; y < sh; y += 2) {
-      borderTotal += 2;
-      if (isContent((y * sw + 0) * 4)) borderNonWhite++;
-      if (isContent((y * sw + (sw - 1)) * 4)) borderNonWhite++;
-    }
-    const isWhiteBgPhoto = borderTotal > 0 && borderNonWhite / borderTotal < 0.32;
-    if (!isWhiteBgPhoto) {
-      return {
-        sx: 0,
-        sy: 0,
-        sw: img.width,
-        sh: img.height,
-        isWhiteBg: false,
-      };
-    }
-
-    const rowMinPixels = Math.max(2, Math.floor(sw * minCoverage));
-    const colMinPixels = Math.max(2, Math.floor(sh * minCoverage));
-
-    let minY = 0;
-    for (let y = 0; y < sh; y++) {
-      let hits = 0;
-      for (let x = 0; x < sw; x++) {
-        if (isContent((y * sw + x) * 4)) hits++;
-      }
-      if (hits >= rowMinPixels) {
-        minY = y;
-        break;
-      }
-    }
-
-    let maxY = sh - 1;
-    for (let y = sh - 1; y >= minY; y--) {
-      let hits = 0;
-      for (let x = 0; x < sw; x++) {
-        if (isContent((y * sw + x) * 4)) hits++;
-      }
-      if (hits >= rowMinPixels) {
-        maxY = y;
-        break;
-      }
-    }
-
-    let minX = 0;
-    for (let x = 0; x < sw; x++) {
-      let hits = 0;
-      for (let y = minY; y <= maxY; y++) {
-        if (isContent((y * sw + x) * 4)) hits++;
-      }
-      if (hits >= colMinPixels) {
-        minX = x;
-        break;
-      }
-    }
-
-    let maxX = sw - 1;
-    for (let x = sw - 1; x >= minX; x--) {
-      let hits = 0;
-      for (let y = minY; y <= maxY; y++) {
-        if (isContent((y * sw + x) * 4)) hits++;
-      }
-      if (hits >= colMinPixels) {
-        maxX = x;
-        break;
-      }
-    }
-
-    const bw = maxX - minX + 1;
-    const bh = maxY - minY + 1;
-    if (bw < sw * 0.12 || bh < sh * 0.12) {
-      return { sx: 0, sy: 0, sw: img.width, sh: img.height, isWhiteBg: true };
-    }
-
-    // Margem mínima de respiro (2px) para não cortar sombra suave de contato
-    const padX = Math.max(1, Math.round(sw * 0.008));
-    const padY = Math.max(1, Math.round(sh * 0.008));
-    const sx = Math.max(0, Math.floor(((minX - padX) / sw) * img.width));
-    const sy = Math.max(0, Math.floor(((minY - padY) / sh) * img.height));
-    const ex = Math.min(img.width, Math.ceil(((maxX + 1 + padX) / sw) * img.width));
-    const ey = Math.min(img.height, Math.ceil(((maxY + 1 + padY) / sh) * img.height));
-
-    return {
-      sx,
-      sy,
-      sw: Math.max(10, ex - sx),
-      sh: Math.max(10, ey - sy),
-      isWhiteBg: true,
-    };
-  } catch {
-    return { sx: 0, sy: 0, sw: img.width, sh: img.height, isWhiteBg: false };
+  };
+  for (let x = 0; x < w; x += step) {
+    pushPx(x, 1);
+    pushPx(x, h - 2);
   }
+  for (let y = 0; y < h; y += step) {
+    pushPx(1, y);
+    pushPx(w - 2, y);
+  }
+
+  const median = (arr) => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)] ?? 255;
+  };
+  const bgR = median(borderR);
+  const bgG = median(borderG);
+  const bgB = median(borderB);
+  const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+
+  // Checa quão uniforme é a borda (se >= 72% dos pixels da borda estão próximos da cor mediana e o fundo é claro)
+  let uniformCount = 0;
+  for (let i = 0; i < borderR.length; i++) {
+    const d = Math.abs(borderR[i] - bgR) + Math.abs(borderG[i] - bgG) + Math.abs(borderB[i] - bgB);
+    if (d <= 45) uniformCount++;
+  }
+  const borderUniformity = borderR.length ? uniformCount / borderR.length : 0;
+  const isStudioLightBg = bgLuma >= 195 && borderUniformity >= 0.72;
+
+  if (!isStudioLightBg) {
+    return {
+      canvas: work,
+      sx: 0,
+      sy: 0,
+      sw: w,
+      sh: h,
+      isStudioBg: false,
+    };
+  }
+
+  // Distância de cor de cada pixel em relação ao fundo amostrado (funciona tanto p/ branco puro quanto cinza claro #EFEFEF!)
+  const colorDist = (idx) => {
+    if (data[idx + 3] < 25) return 0;
+    const dr = data[idx] - bgR;
+    const dg = data[idx + 1] - bgG;
+    const db = data[idx + 2] - bgB;
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  };
+
+  // 2. Flood-fill rápido a partir das 4 bordas para identificar o fundo contínuo (sem apagar detalhes brancos DENTRO do produto!)
+  const totalPx = w * h;
+  const isBgMask = new Uint8Array(totalPx);
+  const queue = new Int32Array(totalPx);
+  let qHead = 0;
+  let qTail = 0;
+
+  const tryEnqueue = (px) => {
+    if (isBgMask[px]) return;
+    const d = colorDist(px * 4);
+    // Só marca como fundo se for parecido com a cor de fundo E claro/neutro
+    const i = px * 4;
+    const sat = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+    if (d <= bleachThreshold && sat <= 24) {
+      isBgMask[px] = 1;
+      queue[qTail++] = px;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    tryEnqueue(x);
+    tryEnqueue((h - 1) * w + x);
+  }
+  for (let y = 0; y < h; y++) {
+    tryEnqueue(y * w);
+    tryEnqueue(y * w + (w - 1));
+  }
+
+  while (qHead < qTail) {
+    const p = queue[qHead++];
+    const x = p % w;
+    const y = (p - x) / w;
+    if (x > 0) tryEnqueue(p - 1);
+    if (x < w - 1) tryEnqueue(p + 1);
+    if (y > 0) tryEnqueue(p - w);
+    if (y < h - 1) tryEnqueue(p + w);
+  }
+
+  // 3. Limpa o fundo conectado para branco puro #FFFFFF (eliminando 100% o quadrado acinzentado!)
+  //    e suaviza a borda imediata (anti-aliasing natural)
+  for (let p = 0; p < totalPx; p++) {
+    const i = p * 4;
+    if (isBgMask[p]) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+    } else {
+      // Se o pixel é uma sombra muito fraca quase branca fora do produto, clareia levemente para harmonizar com #FFFFFF
+      const d = colorDist(i);
+      const sat = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+      if (d < bleachThreshold * 1.15 && sat < 18 && data[i] > 215 && data[i + 1] > 215 && data[i + 2] > 215) {
+        const t = Math.max(0, Math.min(1, (d - bleachThreshold * 0.5) / (bleachThreshold * 0.65)));
+        data[i] = Math.round(255 - (255 - data[i]) * t);
+        data[i + 1] = Math.round(255 - (255 - data[i + 1]) * t);
+        data[i + 2] = Math.round(255 - (255 - data[i + 2]) * t);
+      }
+    }
+  }
+  wctx.putImageData(imgData, 0, 0);
+
+  // 4. Encontra a SILHUETA REAL DO PRODUTO (ignorando sombras muito clarinhas no chão!)
+  const isSolidProductPixel = (p) => {
+    if (isBgMask[p]) return false;
+    const i = p * 4;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    const distFromWhite = Math.sqrt((255 - r) ** 2 + (255 - g) ** 2 + (255 - b) ** 2);
+    // Produto real tem cor (saturação) OU contraste bem maior que sombra suave
+    return sat >= 20 || distFromWhite >= subjectThreshold * 1.45;
+  };
+
+  const rowMin = Math.max(2, Math.floor(w * minCoverage));
+  const colMin = Math.max(2, Math.floor(h * minCoverage));
+
+  let minY = 0;
+  for (let y = 0; y < h; y++) {
+    let hits = 0;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      if (isSolidProductPixel(rowOff + x)) hits++;
+    }
+    if (hits >= rowMin) {
+      minY = y;
+      break;
+    }
+  }
+
+  let maxY = h - 1;
+  for (let y = h - 1; y >= minY; y--) {
+    let hits = 0;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      if (isSolidProductPixel(rowOff + x)) hits++;
+    }
+    if (hits >= rowMin) {
+      maxY = y;
+      break;
+    }
+  }
+
+  let minX = 0;
+  for (let x = 0; x < w; x++) {
+    let hits = 0;
+    for (let y = minY; y <= maxY; y++) {
+      if (isSolidProductPixel(y * w + x)) hits++;
+    }
+    if (hits >= colMin) {
+      minX = x;
+      break;
+    }
+  }
+
+  let maxX = w - 1;
+  for (let x = w - 1; x >= minX; x--) {
+    let hits = 0;
+    for (let y = minY; y <= maxY; y++) {
+      if (isSolidProductPixel(y * w + x)) hits++;
+    }
+    if (hits >= colMin) {
+      maxX = x;
+      break;
+    }
+  }
+
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  if (bw < w * 0.1 || bh < h * 0.1) {
+    return { canvas: work, sx: 0, sy: 0, sw: w, sh: h, isStudioBg: true };
+  }
+
+  return {
+    canvas: work,
+    sx: minX,
+    sy: minY,
+    sw: bw,
+    sh: bh,
+    isStudioBg: true,
+  };
 }
 
-function drawDiamond(ctx, cx, cy, radius = 9, color = '#1f2937') {
+function drawDiamond(ctx, cx, cy, radius = 8.5, color = '#4c1d95') {
   ctx.save();
   ctx.fillStyle = color;
   ctx.beginPath();
@@ -207,28 +309,27 @@ function drawTwoToneMeasure(ctx, numStr, unitStr, x, y, { fontSize = 54, vertica
   ctx.translate(x, y);
   if (vertical) ctx.rotate(-Math.PI / 2);
 
-  const numFont = `400 ${fontSize}px "Segoe UI", "Helvetica Neue", Inter, Arial, sans-serif`;
-  const unitFont = `700 ${fontSize}px "Segoe UI", "Helvetica Neue", Inter, Arial, sans-serif`;
+  const numFont = `500 ${fontSize}px "Segoe UI", "Helvetica Neue", Inter, Arial, sans-serif`;
+  const unitFont = `800 ${fontSize}px "Segoe UI", "Helvetica Neue", Inter, Arial, sans-serif`;
 
   ctx.font = numFont;
   const numW = ctx.measureText(numStr).width;
   ctx.font = unitFont;
   const unitW = ctx.measureText(unitStr).width;
-  const totalW = numW + 4 + unitW;
+  const totalW = numW + 5 + unitW;
   const startX = -totalW / 2;
 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
 
-  // Número em tom bronze/taupe suave sofisticado (estilo catálogo editorial)
+  // Cores padrão A&M 3D: número em roxo assinatura (#7c3aed) + unidade "cm" em grafite-índigo escuro (#1e1b4b)
   ctx.font = numFont;
-  ctx.fillStyle = '#9c7c65';
+  ctx.fillStyle = '#7c3aed';
   ctx.fillText(numStr, startX, 0);
 
-  // Unidade "cm" em grafite escuro nítido
   ctx.font = unitFont;
-  ctx.fillStyle = '#262a33';
-  ctx.fillText(unitStr, startX + numW + 4, 0);
+  ctx.fillStyle = '#1e1b4b';
+  ctx.fillText(unitStr, startX + numW + 5, 0);
 
   ctx.restore();
 }
@@ -284,17 +385,16 @@ export async function generateDimensionsInfographic({
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  // 1. Fundo branco puro de estúdio (#FFFFFF) — ultra limpo e profissional
+  // 1. Fundo branco puro de estúdio (#FFFFFF)
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, W, H);
 
-  // Resolve medidas finais (prioriza campos explícitos; fallback para parse de medidasSemCaixa)
   const parsed = parseDimensionParts(medidasSemCaixa);
   const widthVal = formatCmNumber(larguraCm !== '' ? larguraCm : parsed.largura);
   const heightVal = formatCmNumber(alturaCm !== '' ? alturaCm : parsed.altura);
   const depthVal = formatCmNumber(profundidadeCm !== '' ? profundidadeCm : parsed.profundidade);
 
-  // 2. Cabeçalho minimalista (Logo A&M 3D sutil à esquerda + título discreto à direita)
+  // 2. Cabeçalho minimalista (Logo A&M 3D limpa sem borda à esquerda + título à direita)
   const hasHeader = Boolean(showLogo || productName);
   const headerBottomY = hasHeader ? 128 : 48;
 
@@ -302,20 +402,30 @@ export async function generateDimensionsInfographic({
     try {
       const logoImg = await loadImageCorsSafe(logoUrl);
       if (logoImg) {
-        const lBox = detectContentBoundingBox(logoImg, 244, 0.002);
-        const maxLogoW = 165;
-        const maxLogoH = 88;
-        const lScale = Math.min(maxLogoW / lBox.sw, maxLogoH / lBox.sh);
-        const ldw = Math.round(lBox.sw * lScale);
-        const ldh = Math.round(lBox.sh * lScale);
-        ctx.save();
-        ctx.globalCompositeOperation = 'multiply';
-        ctx.drawImage(logoImg, lBox.sx, lBox.sy, lBox.sw, lBox.sh, 54, Math.round(24 + (maxLogoH - ldh) / 2), ldw, ldh);
-        ctx.restore();
+        const cleanLogo = extractCleanStudioSubject(logoImg, {
+          subjectThreshold: 22,
+          bleachThreshold: 28,
+          minCoverage: 0.002,
+        });
+        const maxLogoW = 160;
+        const maxLogoH = 86;
+        const lScale = Math.min(maxLogoW / cleanLogo.sw, maxLogoH / cleanLogo.sh);
+        const ldw = Math.round(cleanLogo.sw * lScale);
+        const ldh = Math.round(cleanLogo.sh * lScale);
+        ctx.drawImage(
+          cleanLogo.canvas,
+          cleanLogo.sx,
+          cleanLogo.sy,
+          cleanLogo.sw,
+          cleanLogo.sh,
+          56,
+          Math.round(24 + (maxLogoH - ldh) / 2),
+          ldw,
+          ldh
+        );
       }
     } catch {
-      // fallback discreto de texto se a logo não carregar
-      ctx.fillStyle = '#334155';
+      ctx.fillStyle = '#5b21b6';
       ctx.font = '800 28px "Segoe UI", Inter, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
@@ -328,17 +438,17 @@ export async function generateDimensionsInfographic({
     const shortName = cleanName.length > 44 ? `${cleanName.slice(0, 41).trim()}...` : cleanName;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'top';
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#8b5cf6';
     ctx.font = '700 16px "Segoe UI", Inter, sans-serif';
-    ctx.fillText('DIMENSÕES APROXIMADAS', W - 56, 40);
+    ctx.fillText('DIMENSÕES APROXIMADAS', W - 56, 38);
     if (shortName) {
-      ctx.fillStyle = '#1e293b';
-      ctx.font = '600 25px "Segoe UI", Inter, sans-serif';
-      ctx.fillText(shortName, W - 56, 66);
+      ctx.fillStyle = '#1e1b4b';
+      ctx.font = '700 25px "Segoe UI", Inter, sans-serif';
+      ctx.fillText(shortName, W - 56, 65);
     }
 
-    // Linha divisória hairline quase invisível
-    ctx.strokeStyle = '#f1f5f9';
+    // Linha divisória hairline lavanda ultra suave
+    ctx.strokeStyle = '#ede9fe';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(56, 126);
@@ -346,14 +456,14 @@ export async function generateDimensionsInfographic({
     ctx.stroke();
   }
 
-  // 3. Zona principal da peça (com espaço generoso à direita para Altura e embaixo para Largura)
-  const footerReserve = showDetailsFooter ? 112 : 36;
-  const rightDimReserve = heightVal ? 215 : 80;
-  const bottomDimReserve = widthVal ? 150 : 60;
-  const leftPad = heightVal ? 110 : 80;
+  // 3. Zona principal da peça (recortada na silhueta exata sobre fundo branco puro!)
+  const footerReserve = showDetailsFooter ? 108 : 34;
+  const rightDimReserve = heightVal ? 225 : 85;
+  const bottomDimReserve = widthVal ? 155 : 65;
+  const leftPad = heightVal ? 115 : 85;
 
   const zoneLeft = leftPad;
-  const zoneTop = headerBottomY + 34;
+  const zoneTop = headerBottomY + 46;
   const zoneW = W - leftPad - rightDimReserve;
   const zoneH = H - zoneTop - bottomDimReserve - footerReserve;
 
@@ -364,19 +474,23 @@ export async function generateDimensionsInfographic({
 
   const img = await loadImageCorsSafe(photoUrl);
   if (img) {
-    const bbox = detectContentBoundingBox(img, 240, 0.003);
-    const scale = Math.min(zoneW / bbox.sw, zoneH / bbox.sh);
-    const dw = Math.round(bbox.sw * scale);
-    const dh = Math.round(bbox.sh * scale);
+    const subject = extractCleanStudioSubject(img, {
+      subjectThreshold: 26,
+      bleachThreshold: 24,
+      minCoverage: 0.0025,
+    });
+    const scale = Math.min(zoneW / subject.sw, zoneH / subject.sh);
+    const dw = Math.round(subject.sw * scale);
+    const dh = Math.round(subject.sh * scale);
     const dx = Math.round(zoneLeft + (zoneW - dw) / 2);
     const dy = Math.round(zoneTop + (zoneH - dh) / 2);
 
     ctx.save();
-    if (!bbox.isWhiteBg) {
+    if (!subject.isStudioBg) {
       drawRoundedRect(ctx, dx, dy, dw, dh, 20);
       ctx.clip();
     }
-    ctx.drawImage(img, bbox.sx, bbox.sy, bbox.sw, bbox.sh, dx, dy, dw, dh);
+    ctx.drawImage(subject.canvas, subject.sx, subject.sy, subject.sw, subject.sh, dx, dy, dw, dh);
     ctx.restore();
 
     prodLeft = dx;
@@ -385,33 +499,33 @@ export async function generateDimensionsInfographic({
     prodBottom = dy + dh;
   }
 
-  // 4. Linhas finas de cota com losangos (◆━━━━━━━◆) alinhadas no pixel exato da peça!
-  const lineColor = '#1f2937';
-  const guideColor = '#e2e8f0';
+  // 4. Linhas finas de cota com losangos (◆━━━━━━━◆) nas cores padrão A&M 3D, alinhadas à SILHUETA EXATA da peça!
+  const lineColor = '#4c1d95'; // Roxo escuro refinado (harmoniza com a logo A&M 3D!)
+  const guideColor = '#ddd6fe'; // Lavanda suave
 
-  // 4A. Cota VERTICAL à direita (ALTURA)
+  // 4A. Cota VERTICAL à direita (ALTURA exata do topo à base da peça)
   if (heightVal) {
-    const vLineX = Math.min(W - 148, prodRight + 54);
-    const y1 = prodTop + 6;
-    const y2 = prodBottom - 6;
+    const vLineX = Math.min(W - 146, prodRight + 56);
+    const y1 = prodTop;
+    const y2 = prodBottom;
 
-    // Guias pontilhadas ultra suaves ligando topo/base da peça à linha de cota
+    // Guias pontilhadas discretas conectando o topo e a base exatos da peça à linha de cota
     ctx.save();
     ctx.strokeStyle = guideColor;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.setLineDash([5, 6]);
     ctx.beginPath();
-    ctx.moveTo(prodRight + 10, y1);
-    ctx.lineTo(vLineX - 14, y1);
-    ctx.moveTo(prodRight + 10, y2);
-    ctx.lineTo(vLineX - 14, y2);
+    ctx.moveTo(prodRight + 8, y1);
+    ctx.lineTo(vLineX - 13, y1);
+    ctx.moveTo(prodRight + 8, y2);
+    ctx.lineTo(vLineX - 13, y2);
     ctx.stroke();
     ctx.restore();
 
     // Linha principal fina e nítida
     ctx.save();
     ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 3.5;
+    ctx.lineWidth = 3.2;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(vLineX, y1);
@@ -419,37 +533,36 @@ export async function generateDimensionsInfographic({
     ctx.stroke();
     ctx.restore();
 
-    drawDiamond(ctx, vLineX, y1, 9, lineColor);
-    drawDiamond(ctx, vLineX, y2, 9, lineColor);
+    drawDiamond(ctx, vLineX, y1, 8.5, lineColor);
+    drawDiamond(ctx, vLineX, y2, 8.5, lineColor);
 
-    // Texto rotacionado "-90°" igual ao estilo do print (25cm)
     drawTwoToneMeasure(ctx, heightVal, 'cm', vLineX + 54, (y1 + y2) / 2, {
       fontSize: 54,
       vertical: true,
     });
   }
 
-  // 4B. Cota HORIZONTAL embaixo (LARGURA)
+  // 4B. Cota HORIZONTAL embaixo (LARGURA exata da ponta esquerda à direita da peça)
   if (widthVal) {
-    const hLineY = Math.min(H - footerReserve - 86, prodBottom + 44);
-    const x1 = prodLeft + 6;
-    const x2 = prodRight - 6;
+    const hLineY = Math.min(H - footerReserve - 84, prodBottom + 48);
+    const x1 = prodLeft;
+    const x2 = prodRight;
 
     ctx.save();
     ctx.strokeStyle = guideColor;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.setLineDash([5, 6]);
     ctx.beginPath();
-    ctx.moveTo(x1, prodBottom + 10);
-    ctx.lineTo(x1, hLineY - 14);
-    ctx.moveTo(x2, prodBottom + 10);
-    ctx.lineTo(x2, hLineY - 14);
+    ctx.moveTo(x1, prodBottom + 8);
+    ctx.lineTo(x1, hLineY - 13);
+    ctx.moveTo(x2, prodBottom + 8);
+    ctx.lineTo(x2, hLineY - 13);
     ctx.stroke();
     ctx.restore();
 
     ctx.save();
     ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 3.5;
+    ctx.lineWidth = 3.2;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(x1, hLineY);
@@ -457,8 +570,8 @@ export async function generateDimensionsInfographic({
     ctx.stroke();
     ctx.restore();
 
-    drawDiamond(ctx, x1, hLineY, 9, lineColor);
-    drawDiamond(ctx, x2, hLineY, 9, lineColor);
+    drawDiamond(ctx, x1, hLineY, 8.5, lineColor);
+    drawDiamond(ctx, x2, hLineY, 8.5, lineColor);
 
     drawTwoToneMeasure(ctx, widthVal, 'cm', (x1 + x2) / 2, hLineY + 46, {
       fontSize: 54,
@@ -466,11 +579,11 @@ export async function generateDimensionsInfographic({
     });
   }
 
-  // 5. Rodapé editorial ultra-discreto com detalhes técnicos da peça
+  // 5. Rodapé editorial ultra-discreto nas cores A&M 3D
   if (showDetailsFooter) {
-    const lineY = H - 86;
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 1.5;
+    const lineY = H - 84;
+    ctx.strokeStyle = '#ede9fe';
+    ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(76, lineY);
     ctx.lineTo(W - 76, lineY);
@@ -492,7 +605,6 @@ export async function generateDimensionsInfographic({
       detailItems.push({ label: 'Fabricação', value: 'Impressão 3D de Precisão' });
     }
 
-    // Mede largura total para centralizar perfeitamente
     const sepGap = 28;
     const labelFont = '600 20px "Segoe UI", Inter, sans-serif';
     const valFont = '700 21px "Segoe UI", Inter, sans-serif';
@@ -507,10 +619,8 @@ export async function generateDimensionsInfographic({
 
     const totalRowW =
       measured.reduce((s, m) => s + m.total, 0) + Math.max(0, measured.length - 1) * (sepGap * 2 + 2);
-
-    // Se ficar largo demais, reduz levemente a fonte automaticamente
     const fitScale = totalRowW > W - 120 ? (W - 120) / totalRowW : 1;
-    const rowY = H - 44;
+    const rowY = H - 42;
 
     ctx.save();
     ctx.translate(W / 2, rowY);
@@ -521,19 +631,19 @@ export async function generateDimensionsInfographic({
 
     measured.forEach((m, idx) => {
       ctx.font = labelFont;
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = '#7c3aed';
       ctx.fillText(`${m.label}: `, cursorX, 0);
       cursorX += m.lw;
 
       ctx.font = valFont;
-      ctx.fillStyle = '#1e293b';
+      ctx.fillStyle = '#1e1b4b';
       ctx.fillText(m.value, cursorX, 0);
       cursorX += m.vw;
 
       if (idx < measured.length - 1) {
         cursorX += sepGap;
-        ctx.strokeStyle = '#cbd5e1';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#ddd6fe';
+        ctx.lineWidth = 1.8;
         ctx.beginPath();
         ctx.moveTo(cursorX, -11);
         ctx.lineTo(cursorX, 11);

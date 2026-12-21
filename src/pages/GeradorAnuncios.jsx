@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import { useAuth } from '../contexts/AuthContext';
-import { getResultados, parseNumber } from '../utils/financeCalculators';
+import { getResultados, parseNumber, parseTime, formatTime } from '../utils/financeCalculators';
 import { fetchLojaCategorias } from '../services/lojaAdmin';
 import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre';
 import {
@@ -40,6 +40,33 @@ const ML_COLOR_CATEGORY_SHORTCUTS = [
   { id: 'MLB182082', label: 'Organizadores de Maquiagem', note: 'Porta-batom, pincéis e beleza' },
 ];
 
+// Resolve quais fotos da galeria vão para uma variação de cor específica
+function getVariantPhotoIndices(variant, galleryPhotos = []) {
+  const total = galleryPhotos.length;
+  if (total === 0) return [];
+
+  if (Array.isArray(variant?.selectedPhotoIndices) && variant.selectedPhotoIndices.length > 0) {
+    const valid = variant.selectedPhotoIndices.filter((i) => i >= 0 && i < total);
+    if (valid.length > 0) return valid;
+  }
+
+  // Se existem fotos etiquetadas com cor, seleciona automaticamente as da MESMA cor + compartilhadas (ex: Medidas)!
+  const vColor = String(variant?.color || '').trim().toLowerCase();
+  const hasAnyTagged = galleryPhotos.some((g) => Boolean(String(g.variantColor || '').trim()));
+  if (vColor && hasAnyTagged) {
+    const matched = galleryPhotos
+      .map((g, idx) => ({ g, idx }))
+      .filter(({ g }) => {
+        const gc = String(g.variantColor || '').trim().toLowerCase();
+        return !gc || gc === vColor || g.mode === 'infographic';
+      })
+      .map(({ idx }) => idx);
+    if (matched.length > 0) return matched;
+  }
+
+  return galleryPhotos.map((_, idx) => idx);
+}
+
 function buildInitialColorVariants(ftId, variacoesEstoque = [], coresText = '', fallbackStock = 3) {
   const baseSku = String(ftId || '').replace('-', ' ').trim();
   if (Array.isArray(variacoesEstoque) && variacoesEstoque.length > 0) {
@@ -55,6 +82,7 @@ function buildInitialColorVariants(ftId, variacoesEstoque = [], coresText = '', 
           sku: String(v.sku || `${baseSku} ${v.nome}`).trim(),
           stock: String(st),
           coverPhotoIdx: idx,
+          selectedPhotoIndices: null,
           enabled: true,
         };
       });
@@ -71,6 +99,7 @@ function buildInitialColorVariants(ftId, variacoesEstoque = [], coresText = '', 
       sku: `${baseSku} ${cor.toUpperCase()}`.trim(),
       stock: String(Math.max(1, Number(fallbackStock) || 1)),
       coverPhotoIdx: idx,
+      selectedPhotoIndices: null,
       enabled: true,
     }));
   }
@@ -261,9 +290,16 @@ export default function GeradorAnuncios() {
   const [sceneSuggestions, setSceneSuggestions] = useState({}); // { [slotKey]: { ideas, cursor, loading } }
   const [generatingPhotos, setGeneratingPhotos] = useState(false);
   const [generatingPhotoStatus, setGeneratingPhotoStatus] = useState('');
-  const [finalPhotos, setFinalPhotos] = useState([]); // [{ id, label, dataUrl, blob, mode, isAi, prompt, publicUrl }]
+  const [finalPhotos, setFinalPhotos] = useState([]); // [{ id, label, dataUrl, blob, mode, isAi, prompt, publicUrl, variantColor }]
   const [refiningPhotoId, setRefiningPhotoId] = useState(null);
   const [refineInputs, setRefineInputs] = useState({});
+  // Passo 2B: Estúdio de Variações de Cor (gerar 1ª cor e clonar as mesmas cenas trocando só a cor!)
+  const [basePhotoColor, setBasePhotoColor] = useState('');
+  const [cloneTargetColor, setCloneTargetColor] = useState('');
+  const [cloneRefPhoto, setCloneRefPhoto] = useState(null); // { url, isLocal, label }
+  const [cloneSelectedIds, setCloneSelectedIds] = useState([]);
+  const [cloningColorPhotos, setCloningColorPhotos] = useState(false);
+  const [cloningColorStatus, setCloningColorStatus] = useState('');
 
   // Passo 3: Títulos SEO, Descrição & Ficha Técnica
   const [generatingCopy, setGeneratingCopy] = useState(false);
@@ -462,6 +498,34 @@ export default function GeradorAnuncios() {
     [ftsList, selectedFtId]
   );
 
+  // Cálculo unitário real quando a mesa da impressora imprime 2+ peças juntas (ex: 155g / 2 = 78g por peça!)
+  const unitMetrics = useMemo(() => {
+    const plateQty = Math.max(1, Math.round(parseNumber(ftForm.quantidade) || 1));
+    const totalPlateWeight = Math.max(0, parseNumber(ftForm.pesoGramas));
+    const unitWeightGrams = totalPlateWeight > 0 ? Math.round(totalPlateWeight / plateQty) : 0;
+    const totalHours = parseTime(ftForm.tempoImpressao);
+    const unitTimeStr = totalHours > 0 ? formatTime(totalHours / plateQty) : '';
+    return { plateQty, totalPlateWeight, unitWeightGrams, unitTimeStr };
+  }, [ftForm.quantidade, ftForm.pesoGramas, ftForm.tempoImpressao]);
+
+  // Lista de nomes de cores disponíveis da FT (para etiquetar e clonar fotos)
+  const availableColorNames = useMemo(() => {
+    const names = [];
+    const seen = new Set();
+    const push = (c) => {
+      const f = formatColorTitle(c);
+      if (f && !seen.has(f.toLowerCase())) {
+        seen.add(f.toLowerCase());
+        names.push(f);
+      }
+    };
+    mlColorVariants.forEach((v) => push(v.color));
+    String(ftForm.coresText || '')
+      .split(/[,;/]|(?:\s+ou\s+)/i)
+      .forEach((c) => push(c));
+    return names;
+  }, [mlColorVariants, ftForm.coresText]);
+
   // Sobe imediatamente um blob gerado para o Supabase Storage (backup automático na nuvem!)
   const uploadSinglePhotoToCloud = async (blob, ftIdArg, suffix = 'ia') => {
     try {
@@ -587,6 +651,10 @@ export default function GeradorAnuncios() {
     const initVars = buildInitialColorVariants(ftObj.id, d.variacoesEstoque, varsNames, ftObj.estoque || 3);
     setMlColorVariants(initVars);
     setMlUseColorFamily(initVars.length >= 2);
+    setBasePhotoColor(initVars.length >= 2 ? initVars[0].color : '');
+    setCloneTargetColor(initVars.length >= 2 ? initVars[1].color : '');
+    setCloneRefPhoto(null);
+    setCloneSelectedIds([]);
 
     // Preenche textos iniciais
     const baseName = d.nomePeca || ftObj.name || '';
@@ -950,13 +1018,15 @@ export default function GeradorAnuncios() {
           throw new Error(data.error || `Falha ao gerar ${slot.label}`);
         }
         const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
-        const cloudUrl = await uploadSinglePhotoToCloud(squareBlob, selectedFtId || ftForm.indiceFt, slot.key);
+        const colorSlug = basePhotoColor ? `_${basePhotoColor.toLowerCase().replace(/[^a-z0-9]+/g, '')}` : '';
+        const cloudUrl = await uploadSinglePhotoToCloud(squareBlob, selectedFtId || ftForm.indiceFt, `${slot.key}${colorSlug}`);
         created.push({
-          id: `gen_${slot.key}_${Date.now()}`,
-          label: slot.label,
+          id: `gen_${slot.key}_${Date.now()}_${i}`,
+          label: `${slot.label}${basePhotoColor ? ` (${basePhotoColor})` : ''}`,
           mode: slot.key,
           isAi: true,
           prompt: aiSlotPrompts[slot.key] || '',
+          variantColor: basePhotoColor || '',
           dataUrl: cloudUrl || URL.createObjectURL(squareBlob),
           blob: squareBlob,
           publicUrl: cloudUrl,
@@ -974,7 +1044,7 @@ export default function GeradorAnuncios() {
           larguraCm: dimPhotoOpts.larguraCm,
           alturaCm: dimPhotoOpts.alturaCm,
           profundidadeCm: dimPhotoOpts.profundidadeCm,
-          pesoGramas: ftForm.pesoGramas,
+          pesoGramas: unitMetrics.unitWeightGrams ? String(unitMetrics.unitWeightGrams) : ftForm.pesoGramas,
           material: ftForm.material,
           cor: ftForm.coresText,
           extraDetail: dimPhotoOpts.extraDetail,
@@ -988,6 +1058,7 @@ export default function GeradorAnuncios() {
           mode: 'infographic',
           isAi: false,
           prompt: '',
+          variantColor: '', // compartilhada entre todas as variações
           dataUrl: infoCloudUrl || info.dataUrl,
           blob: info.blob,
           publicUrl: infoCloudUrl,
@@ -995,6 +1066,8 @@ export default function GeradorAnuncios() {
       }
 
       setFinalPhotos((prev) => [...created, ...prev.filter((p) => p.mode === 'original')]);
+      // Pré-seleciona automaticamente as fotos IA geradas para o clonador de nova cor!
+      setCloneSelectedIds(created.filter((c) => c.isAi).map((c) => c.id));
     } catch (err) {
       alert('Erro ao gerar fotos: ' + (err?.message || String(err)));
     } finally {
@@ -1020,7 +1093,7 @@ export default function GeradorAnuncios() {
         larguraCm: dimPhotoOpts.larguraCm,
         alturaCm: dimPhotoOpts.alturaCm,
         profundidadeCm: dimPhotoOpts.profundidadeCm,
-        pesoGramas: ftForm.pesoGramas,
+        pesoGramas: unitMetrics.unitWeightGrams ? String(unitMetrics.unitWeightGrams) : ftForm.pesoGramas,
         material: ftForm.material,
         cor: ftForm.coresText,
         extraDetail: dimPhotoOpts.extraDetail,
@@ -1034,6 +1107,7 @@ export default function GeradorAnuncios() {
         mode: 'infographic',
         isAi: false,
         prompt: '',
+        variantColor: '',
         dataUrl: infoCloudUrl || info.dataUrl,
         blob: info.blob,
         publicUrl: infoCloudUrl,
@@ -1046,6 +1120,115 @@ export default function GeradorAnuncios() {
       alert('Erro ao gerar foto de medidas: ' + (err?.message || String(err)));
     } finally {
       setGeneratingDimOnly(false);
+    }
+  };
+
+  // Upload de foto real da NOVA COR para o clonador de cenários IA
+  const handleSelectCloneRefFile = (file) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setCloneRefPhoto({
+        url: String(reader.result || ''),
+        isLocal: true,
+        label: file.name,
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Clona TODAS as fotos selecionadas trocando APENAS a cor da peça (mantendo cenário/ângulo/luz idênticos!)
+  const handleClonePhotosForNewColor = async () => {
+    const cleanTargetColor = formatColorTitle(cloneTargetColor);
+    if (!cleanTargetColor && !cloneRefPhoto) {
+      return alert('Informe o nome da nova cor (ex.: Amarelo) e/ou suba 1 foto real da nova variação!');
+    }
+    if (!geminiApiKey) {
+      return alert('Chave Gemini API não configurada. Cole sua chave em Marketing & Insta IA → Tráfego & Conexão.');
+    }
+
+    const candidates = finalPhotos.filter((p) => p.mode !== 'infographic');
+    const chosenPhotos = cloneSelectedIds.length > 0
+      ? candidates.filter((p) => cloneSelectedIds.includes(p.id))
+      : candidates.filter((p) => p.isAi);
+
+    if (chosenPhotos.length === 0) {
+      return alert('Selecione pelo menos 1 foto pronta acima para clonar na nova cor!');
+    }
+
+    setCloningColorPhotos(true);
+    const cloned = [];
+    try {
+      for (let i = 0; i < chosenPhotos.length; i++) {
+        const srcPh = chosenPhotos[i];
+        setCloningColorStatus(`Clonando foto ${i + 1}/${chosenPhotos.length} para ${cleanTargetColor || 'nova cor'}...`);
+
+        const sceneSrc = srcPh.publicUrl || srcPh.dataUrl;
+        const isSceneDataUrl = String(sceneSrc || '').startsWith('data:');
+        const resp = await fetch('/api/listing-generator', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'recolor_marketplace_photo',
+            product: { nome: ftForm.nomePeca },
+            sceneImageUrl: !isSceneDataUrl ? sceneSrc : '',
+            sceneImageDataUrl: isSceneDataUrl ? sceneSrc : '',
+            variantImageUrl: cloneRefPhoto && !cloneRefPhoto.isLocal ? cloneRefPhoto.url : '',
+            variantImageDataUrl: cloneRefPhoto && cloneRefPhoto.isLocal ? cloneRefPhoto.url : '',
+            newColorName: cleanTargetColor,
+            photoMode: srcPh.mode || 'lifestyle',
+            geminiApiKey,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok || !data.dataUrl) {
+          throw new Error(data.error || `Falha ao clonar foto ${i + 1}`);
+        }
+        const squareBlob = await normalizeToSquareMarketplaceBlob(data.dataUrl, 1200, 0.92);
+        const slug = (cleanTargetColor || 'cor').toLowerCase().replace(/[^a-z0-9]+/g, '');
+        const cloudUrl = await uploadSinglePhotoToCloud(squareBlob, selectedFtId || ftForm.indiceFt, `var_${slug}_${srcPh.mode || 'foto'}`);
+        const baseLabel = String(srcPh.label || 'Foto').replace(/\s*\([^)]*\)\s*$/, '').trim();
+        cloned.push({
+          id: `clone_${slug}_${Date.now()}_${i}`,
+          label: `${baseLabel} (${cleanTargetColor || 'Nova Cor'})`,
+          mode: srcPh.mode || 'lifestyle',
+          isAi: true,
+          prompt: `Mesmo cenário trocando cor para ${cleanTargetColor}`,
+          variantColor: cleanTargetColor,
+          dataUrl: cloudUrl || URL.createObjectURL(squareBlob),
+          blob: squareBlob,
+          publicUrl: cloudUrl,
+        });
+      }
+
+      setFinalPhotos((prev) => [...prev, ...cloned]);
+      // Garante que essa cor exista no bloco de variações ML do Passo 5!
+      if (cleanTargetColor) {
+        setMlColorVariants((prev) => {
+          const exists = prev.some((v) => String(v.color || '').trim().toLowerCase() === cleanTargetColor.toLowerCase());
+          if (exists) return prev;
+          const baseSku = String(selectedFtId || ftForm.indiceFt || '').replace('-', ' ').trim();
+          return [
+            ...prev,
+            {
+              id: `cv_${Date.now()}`,
+              varId: '',
+              color: cleanTargetColor,
+              sku: `${baseSku} ${cleanTargetColor.toUpperCase()}`.trim(),
+              stock: '2',
+              coverPhotoIdx: 0,
+              selectedPhotoIndices: null,
+              enabled: true,
+            },
+          ];
+        });
+      }
+      alert(`🎨 ${cloned.length} foto(s) clonadas com o mesmo cenário para a cor "${cleanTargetColor}"! Elas já foram vinculadas automaticamente à variação no Passo 5.`);
+    } catch (err) {
+      alert('Erro ao clonar fotos para nova cor: ' + (err?.message || String(err)));
+    } finally {
+      setCloningColorPhotos(false);
+      setCloningColorStatus('');
     }
   };
 
@@ -1158,7 +1341,7 @@ export default function GeradorAnuncios() {
           product: {
             nome: ftForm.nomePeca,
             medidas: ftForm.medidaSemCaixa,
-            peso: ftForm.pesoGramas,
+            peso: unitMetrics.unitWeightGrams ? String(unitMetrics.unitWeightGrams) : ftForm.pesoGramas,
             material: ftForm.material,
             cores: ftForm.coresText.split(',').map((c) => c.trim()).filter(Boolean),
           },
@@ -1438,20 +1621,24 @@ export default function GeradorAnuncios() {
         .filter(([, v]) => String(v || '').trim())
         .map(([id, value_name]) => ({ id, value_name: String(value_name).trim() }));
 
-      // Para cada cor da Família, coloca a foto-capa escolhida em 1º lugar e mantém o restante da galeria!
+      // Para cada cor da Família, usa APENAS as fotos selecionadas para aquela cor (com a Capa escolhida em 1º lugar!)
+      const galleryMeta = finalPhotos.length > 0
+        ? finalPhotos.map((p, idx) => ({ idx, variantColor: p.variantColor || '', mode: p.mode || '' }))
+        : sourcePhotos.map((p, idx) => ({ idx, variantColor: '', mode: 'original' }));
+
       const colorVariantsPayload = isMultiColor
         ? activeVariants.map((v) => {
-            const cIdx = Number(v.coverPhotoIdx) || 0;
-            const validIdx = cIdx >= 0 && cIdx < publicUrls.length ? cIdx : 0;
-            const orderedPics = [
-              publicUrls[validIdx],
-              ...publicUrls.filter((_, i) => i !== validIdx),
-            ];
+            const selectedIdxs = getVariantPhotoIndices(v, galleryMeta).filter((i) => i >= 0 && i < publicUrls.length);
+            const fallbackIdxs = selectedIdxs.length > 0 ? selectedIdxs : publicUrls.map((_, i) => i);
+            const cIdx = Number(v.coverPhotoIdx);
+            const coverIdx = fallbackIdxs.includes(cIdx) ? cIdx : fallbackIdxs[0];
+            const orderedIdxs = [coverIdx, ...fallbackIdxs.filter((i) => i !== coverIdx)];
+            const orderedPics = orderedIdxs.map((i) => publicUrls[i]).filter(Boolean);
             return {
               color: v.color,
               sku: v.sku,
               availableQuantity: v.stockNum,
-              pictureUrls: orderedPics,
+              pictureUrls: orderedPics.length > 0 ? orderedPics : publicUrls,
               varId: v.varId || '',
             };
           })
@@ -1481,7 +1668,7 @@ export default function GeradorAnuncios() {
             medidaComCaixa: ftForm.medidaComCaixa,
             medidaSemCaixa: ftForm.medidaSemCaixa,
             pesoComCaixa: ftForm.pesoComCaixa,
-            pesoGramas: ftForm.pesoGramas,
+            pesoGramas: unitMetrics.unitWeightGrams ? String(unitMetrics.unitWeightGrams) : ftForm.pesoGramas,
           },
           extraAttributes: extraAttrsArr,
           publishPaused: mlPublishPaused,
@@ -1696,6 +1883,7 @@ export default function GeradorAnuncios() {
           mode: p.mode,
           isAi: Boolean(p.isAi),
           prompt: p.prompt || '',
+          variantColor: p.variantColor || '',
           dataUrl: p.publicUrl,
           blob: null,
           publicUrl: p.publicUrl,
@@ -2004,13 +2192,26 @@ export default function GeradorAnuncios() {
                       <input type="text" value={ftForm.pesoComCaixa} onChange={(e) => setFtForm((p) => ({ ...p, pesoComCaixa: e.target.value }))} placeholder="Ex.: 180" style={inputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Peso Filamento (g)</label>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>🔢 Qtd na Mesa (un)</label>
+                      <input type="number" min="1" value={ftForm.quantidade} onChange={(e) => setFtForm((p) => ({ ...p, quantidade: e.target.value }))} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
+                        Peso Filamento {unitMetrics.plateQty > 1 ? `Mesa (${unitMetrics.plateQty} un)` : '(g)'}
+                      </label>
                       <input type="text" value={ftForm.pesoGramas} onChange={(e) => setFtForm((p) => ({ ...p, pesoGramas: e.target.value }))} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Tempo Impressão (HH:MM)</label>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>
+                        Tempo Impressão {unitMetrics.plateQty > 1 ? `Mesa (${unitMetrics.plateQty} un)` : '(HH:MM)'}
+                      </label>
                       <input type="text" value={ftForm.tempoImpressao} onChange={(e) => setFtForm((p) => ({ ...p, tempoImpressao: e.target.value }))} placeholder="02:30" style={inputStyle} />
                     </div>
+                    {unitMetrics.plateQty > 1 && (
+                      <div style={{ gridColumn: '1 / -1', padding: '8px 12px', borderRadius: '10px', background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.35)', color: '#047857', fontSize: '0.82rem', fontWeight: 800 }}>
+                        ⚖️ Mesa fatiada com {unitMetrics.plateQty} peças — cálculo unitário automático aplicado em todo o anúncio (Medidas, Descrição e Frete): <strong>~{unitMetrics.unitWeightGrams} g/peça</strong>{unitMetrics.unitTimeStr ? ` • ${unitMetrics.unitTimeStr}/peça` : ''}!
+                      </div>
+                    )}
                     <div>
                       <label style={{ fontSize: '0.82rem', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Estoque Inicial (un)</label>
                       <input type="number" min="0" value={ftForm.estoqueInicial} onChange={(e) => setFtForm((p) => ({ ...p, estoqueInicial: e.target.value }))} style={inputStyle} />
@@ -2069,6 +2270,53 @@ export default function GeradorAnuncios() {
                     <input type="file" accept="image/*" multiple onChange={(e) => { handleAddLocalPhotos(e.target.files); e.target.value = ''; }} style={{ display: 'none' }} />
                   </label>
                 </div>
+
+                {availableColorNames.length >= 2 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '9px 12px', borderRadius: '10px', background: 'rgba(124,58,237,0.06)', border: '1px solid rgba(124,58,237,0.25)' }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 800, color: '#5b21b6' }}>🎨 Qual variação de cor está na foto base acima?</span>
+                    {availableColorNames.map((cName) => {
+                      const active = basePhotoColor.toLowerCase() === cName.toLowerCase();
+                      return (
+                        <button
+                          key={cName}
+                          type="button"
+                          onClick={() => setBasePhotoColor(cName)}
+                          style={{
+                            padding: '4px 11px',
+                            borderRadius: '99px',
+                            fontSize: '0.76rem',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            border: active ? '2px solid #7c3aed' : '1px solid var(--border-color)',
+                            background: active ? '#7c3aed' : 'var(--bg-primary)',
+                            color: active ? '#fff' : 'var(--text-primary)',
+                          }}
+                        >
+                          {active ? '✓ ' : ''}{cName}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => setBasePhotoColor('')}
+                      style={{
+                        padding: '4px 10px',
+                        borderRadius: '99px',
+                        fontSize: '0.74rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        border: !basePhotoColor ? '2px solid #475569' : '1px solid var(--border-color)',
+                        background: !basePhotoColor ? '#475569' : 'var(--bg-primary)',
+                        color: !basePhotoColor ? '#fff' : 'var(--text-secondary)',
+                      }}
+                    >
+                      Geral / Todas
+                    </button>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                      (Gere primeiro esta cor; depois clone as mesmas fotos para a próxima cor logo abaixo!)
+                    </span>
+                  </div>
+                )}
 
                 {sourcePhotos.length === 0 ? (
                   <div style={{ padding: '2rem', borderRadius: '12px', border: '2px dashed var(--border-color)', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
@@ -2341,7 +2589,36 @@ export default function GeradorAnuncios() {
                           </span>
                         </div>
 
-                        <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>{ph.label}</div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                          <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>{ph.label}</div>
+                          {availableColorNames.length >= 2 && (
+                            <select
+                              title="Vincular esta foto a uma variação de cor"
+                              value={ph.variantColor || ''}
+                              onChange={(e) => {
+                                const nextCol = e.target.value;
+                                setFinalPhotos((prev) =>
+                                  prev.map((item) => (item.id === ph.id ? { ...item, variantColor: nextCol } : item))
+                                );
+                              }}
+                              style={{
+                                padding: '2px 6px',
+                                borderRadius: '99px',
+                                fontSize: '0.7rem',
+                                fontWeight: 800,
+                                border: ph.variantColor ? '1px solid #7c3aed' : '1px solid var(--border-color)',
+                                background: ph.variantColor ? 'rgba(124,58,237,0.12)' : 'var(--bg-primary)',
+                                color: ph.variantColor ? '#6d28d9' : 'var(--text-secondary)',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <option value="">🌐 Todas</option>
+                              {availableColorNames.map((cn) => (
+                                <option key={cn} value={cn}>🎨 {cn}</option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
 
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                           <div style={{ display: 'flex', gap: '4px' }}>
@@ -2376,6 +2653,184 @@ export default function GeradorAnuncios() {
                         )}
                       </div>
                     ))}
+                  </div>
+                </div>
+              )}
+
+              {/* PASSO 2B: CLONAR MESMO KIT DE FOTOS PARA OUTRA VARIAÇÃO DE COR (IA TROCA SÓ A COR!) */}
+              {finalPhotos.filter((p) => p.mode !== 'infographic').length > 0 && (
+                <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(124,58,237,0.35)', background: 'rgba(124,58,237,0.03)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#6d28d9', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      🎨 3. Clonar Fotos Iguais para Outra Cor / Variação (IA troca só a cor!)
+                    </h3>
+                    <p style={{ margin: '3px 0 0', fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
+                      Já aprovou as fotos da primeira cor? Escolha a nova variação, suba <strong>1 foto real da nova cor</strong> (ex.: Estrela Amarela) e a IA recria exatamente os <strong>mesmos cenários, ângulos e luz</strong> trocando apenas a cor da peça!
+                    </p>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px', alignItems: 'start' }}>
+                    {/* Nome da Nova Cor + Atalhos das cores da FT */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.8rem', fontWeight: 800 }}>Nova Cor / Variação:</label>
+                      <input
+                        type="text"
+                        placeholder="Ex.: Amarelo, Azul, Lilás..."
+                        value={cloneTargetColor}
+                        onChange={(e) => setCloneTargetColor(e.target.value)}
+                        style={{ ...inputStyle, fontWeight: 700 }}
+                      />
+                      {availableColorNames.length > 0 && (
+                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                          {availableColorNames.map((cn) => (
+                            <button
+                              key={cn}
+                              type="button"
+                              onClick={() => setCloneTargetColor(cn)}
+                              style={{
+                                padding: '3px 9px',
+                                borderRadius: '99px',
+                                fontSize: '0.73rem',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                                border: cloneTargetColor.toLowerCase() === cn.toLowerCase() ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                                background: cloneTargetColor.toLowerCase() === cn.toLowerCase() ? '#7c3aed' : 'var(--bg-primary)',
+                                color: cloneTargetColor.toLowerCase() === cn.toLowerCase() ? '#fff' : 'var(--text-primary)',
+                              }}
+                            >
+                              {cn}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Upload da foto real da nova cor */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.8rem', fontWeight: 800 }}>Foto real da nova cor (recomendado p/ fidelidade 100%):</label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            padding: '8px 14px',
+                            borderRadius: '10px',
+                            background: '#7c3aed',
+                            color: '#fff',
+                            fontWeight: 800,
+                            fontSize: '0.82rem',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <UploadCloud size={16} /> {cloneRefPhoto ? 'Trocar Foto Real' : 'Subir Foto da Nova Cor'}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => {
+                              handleSelectCloneRefFile(e.target.files?.[0]);
+                              e.target.value = '';
+                            }}
+                            style={{ display: 'none' }}
+                          />
+                        </label>
+                        {cloneRefPhoto && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <img
+                              src={cloneRefPhoto.url}
+                              alt="Nova cor"
+                              style={{ width: '54px', height: '54px', borderRadius: '9px', objectFit: 'cover', border: '2px solid #7c3aed' }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setCloneRefPhoto(null)}
+                              style={{ background: 'transparent', border: 'none', color: '#dc2626', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
+                            >
+                              Remover
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Miniaturas clicáveis para escolher quais fotos prontas clonar */}
+                  <div>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 800, marginBottom: '6px' }}>
+                      Clique nas fotos prontas que deseja clonar para <strong>{cloneTargetColor || 'a nova cor'}</strong>:
+                    </div>
+                    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                      {finalPhotos
+                        .filter((p) => p.mode !== 'infographic')
+                        .map((ph) => {
+                          const isChecked = cloneSelectedIds.includes(ph.id);
+                          return (
+                            <button
+                              key={ph.id}
+                              type="button"
+                              onClick={() =>
+                                setCloneSelectedIds((prev) =>
+                                  prev.includes(ph.id) ? prev.filter((id) => id !== ph.id) : [...prev, ph.id]
+                                )
+                              }
+                              style={{
+                                position: 'relative',
+                                padding: 0,
+                                width: '86px',
+                                height: '86px',
+                                borderRadius: '10px',
+                                overflow: 'hidden',
+                                border: isChecked ? '3px solid #7c3aed' : '2px solid var(--border-color)',
+                                opacity: isChecked ? 1 : 0.55,
+                                cursor: 'pointer',
+                                background: '#fff',
+                              }}
+                              title={ph.label}
+                            >
+                              <img src={ph.publicUrl || ph.dataUrl} alt={ph.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                              <span
+                                style={{
+                                  position: 'absolute',
+                                  top: '4px',
+                                  left: '4px',
+                                  width: '20px',
+                                  height: '20px',
+                                  borderRadius: '50%',
+                                  background: isChecked ? '#7c3aed' : 'rgba(15,23,42,0.55)',
+                                  color: '#fff',
+                                  fontSize: '0.7rem',
+                                  fontWeight: 900,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                {isChecked ? '✓' : '+'}
+                              </span>
+                              {ph.variantColor && (
+                                <span style={{ position: 'absolute', bottom: '2px', left: '2px', right: '2px', background: 'rgba(15,23,42,0.75)', color: '#fff', fontSize: '0.62rem', fontWeight: 800, padding: '1px 3px', borderRadius: '4px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {ph.variantColor}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={cloningColorPhotos || (!cloneTargetColor.trim() && !cloneRefPhoto)}
+                      onClick={handleClonePhotosForNewColor}
+                      style={{ background: 'linear-gradient(135deg, #7c3aed, #ec4899)', border: 'none', padding: '0.75rem 1.4rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                    >
+                      <Sparkles size={17} />
+                      {cloningColorPhotos
+                        ? cloningColorStatus || 'Clonando cenas na nova cor...'
+                        : `🎨 Gerar ${cloneSelectedIds.length || ''} Foto(s) Iguais na Cor ${cloneTargetColor || 'Nova'} (IA)`}
+                    </button>
                   </div>
                 </div>
               )}
@@ -3024,8 +3479,8 @@ export default function GeradorAnuncios() {
                   {/* BLOCO DE VARIAÇÕES DE COR (MODELO FAMÍLIA USER PRODUCTS ML) */}
                   {(() => {
                     const galleryPhotos = finalPhotos.length > 0
-                      ? finalPhotos.map((p, idx) => ({ idx, url: p.publicUrl || p.dataUrl, label: p.label || `Foto ${idx + 1}` }))
-                      : sourcePhotos.map((p, idx) => ({ idx, url: p.url, label: p.label || `Foto ${idx + 1}` }));
+                      ? finalPhotos.map((p, idx) => ({ idx, url: p.publicUrl || p.dataUrl, label: p.label || `Foto ${idx + 1}`, variantColor: p.variantColor || '', mode: p.mode || '' }))
+                      : sourcePhotos.map((p, idx) => ({ idx, url: p.url, label: p.label || `Foto ${idx + 1}`, variantColor: '', mode: 'original' }));
                     const activeCount = mlColorVariants.filter((v) => v.enabled !== false && String(v.color || '').trim()).length;
 
                     return (
@@ -3053,11 +3508,11 @@ export default function GeradorAnuncios() {
                                   const seeded = mlColorVariants.length === 1
                                     ? [
                                         ...mlColorVariants,
-                                        { id: `cv_${Date.now()}`, varId: '', color: '', sku: `${baseSku} `, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), enabled: true },
+                                        { id: `cv_${Date.now()}`, varId: '', color: '', sku: `${baseSku} `, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), selectedPhotoIndices: null, enabled: true },
                                       ]
                                     : [
-                                        { id: `cv_${Date.now()}_1`, varId: '', color: copyForm.color || 'Preto', sku: `${baseSku} PRETO`, stock: pricingForm.stockQty || '2', coverPhotoIdx: 0, enabled: true },
-                                        { id: `cv_${Date.now()}_2`, varId: '', color: 'Branco', sku: `${baseSku} BRANCO`, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), enabled: true },
+                                        { id: `cv_${Date.now()}_1`, varId: '', color: copyForm.color || 'Preto', sku: `${baseSku} PRETO`, stock: pricingForm.stockQty || '2', coverPhotoIdx: 0, selectedPhotoIndices: null, enabled: true },
+                                        { id: `cv_${Date.now()}_2`, varId: '', color: 'Branco', sku: `${baseSku} BRANCO`, stock: '2', coverPhotoIdx: Math.min(1, Math.max(0, galleryPhotos.length - 1)), selectedPhotoIndices: null, enabled: true },
                                       ];
                                   setMlColorVariants(seeded);
                                 }
@@ -3075,103 +3530,227 @@ export default function GeradorAnuncios() {
                         {mlUseColorFamily && (
                           <>
                             <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                              No modelo novo do ML, criamos <strong>1 MLB por cor</strong> compartilhando o mesmo <code>family_name</code> — o próprio ML junta tudo numa única página com os quadradinhos clicáveis de cor!
+                              Clique nas miniaturas de cada cor para escolher <strong>exatamente quais fotos entram naquela variação</strong> e clique em <strong>⭐ Capa</strong> para definir a foto principal!
                             </div>
 
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                               {mlColorVariants.map((v, idx) => {
-                                const coverObj = galleryPhotos[v.coverPhotoIdx] || galleryPhotos[0];
+                                const selIndices = getVariantPhotoIndices(v, galleryPhotos);
+                                const activeCoverIdx = selIndices.includes(Number(v.coverPhotoIdx))
+                                  ? Number(v.coverPhotoIdx)
+                                  : (selIndices[0] ?? 0);
+
+                                const togglePhotoForVar = (photoIdx) => {
+                                  setMlColorVariants((prev) =>
+                                    prev.map((item, i) => {
+                                      if (i !== idx) return item;
+                                      const cur = getVariantPhotoIndices(item, galleryPhotos);
+                                      let next;
+                                      if (cur.includes(photoIdx)) {
+                                        if (cur.length <= 1) return item; // mantém pelo menos 1 foto
+                                        next = cur.filter((x) => x !== photoIdx);
+                                      } else {
+                                        next = [...cur, photoIdx].sort((a, b) => a - b);
+                                      }
+                                      const nextCover = next.includes(Number(item.coverPhotoIdx)) ? Number(item.coverPhotoIdx) : next[0];
+                                      return { ...item, selectedPhotoIndices: next, coverPhotoIdx: nextCover };
+                                    })
+                                  );
+                                };
+
+                                const setCoverForVar = (photoIdx) => {
+                                  setMlColorVariants((prev) =>
+                                    prev.map((item, i) => {
+                                      if (i !== idx) return item;
+                                      const cur = getVariantPhotoIndices(item, galleryPhotos);
+                                      const next = cur.includes(photoIdx) ? cur : [photoIdx, ...cur];
+                                      return { ...item, selectedPhotoIndices: next, coverPhotoIdx: photoIdx };
+                                    })
+                                  );
+                                };
+
                                 return (
                                   <div
                                     key={v.id || idx}
                                     style={{
-                                      padding: '8px',
-                                      borderRadius: '9px',
+                                      padding: '10px',
+                                      borderRadius: '10px',
                                       background: 'var(--bg-primary)',
-                                      border: '1px solid var(--border-color)',
+                                      border: '1.5px solid var(--border-color)',
                                       display: 'flex',
                                       flexDirection: 'column',
-                                      gap: '6px',
+                                      gap: '8px',
                                     }}
                                   >
-                                    <div style={{ display: 'grid', gridTemplateColumns: '40px 1fr 1fr 56px 26px', gap: '6px', alignItems: 'center' }}>
-                                      {coverObj?.url ? (
-                                        <img
-                                          src={coverObj.url}
-                                          alt={v.color}
-                                          style={{ width: '38px', height: '38px', borderRadius: '7px', objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                                    {/* Linha 1: Cor + SKU + Estoque + Remover */}
+                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 64px 28px', gap: '6px', alignItems: 'center' }}>
+                                      <div>
+                                        <span style={{ fontSize: '0.65rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>Cor</span>
+                                        <input
+                                          type="text"
+                                          placeholder="Ex: Rosa"
+                                          value={v.color}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            setMlColorVariants((prev) =>
+                                              prev.map((item, i) => (i === idx ? { ...item, color: val } : item))
+                                            );
+                                          }}
+                                          style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.8rem', fontWeight: 800 }}
                                         />
-                                      ) : (
-                                        <div style={{ width: '38px', height: '38px', borderRadius: '7px', background: 'var(--bg-secondary)' }} />
-                                      )}
-                                      <input
-                                        type="text"
-                                        placeholder="Cor (ex: Rosa)"
-                                        value={v.color}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setMlColorVariants((prev) =>
-                                            prev.map((item, i) => (i === idx ? { ...item, color: val } : item))
-                                          );
-                                        }}
-                                        style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.78rem', fontWeight: 700 }}
-                                      />
-                                      <input
-                                        type="text"
-                                        placeholder="SKU"
-                                        value={v.sku}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setMlColorVariants((prev) =>
-                                            prev.map((item, i) => (i === idx ? { ...item, sku: val } : item))
-                                          );
-                                        }}
-                                        style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.74rem' }}
-                                      />
-                                      <input
-                                        type="number"
-                                        min="1"
-                                        title="Estoque desta cor"
-                                        value={v.stock}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setMlColorVariants((prev) =>
-                                            prev.map((item, i) => (i === idx ? { ...item, stock: val } : item))
-                                          );
-                                        }}
-                                        style={{ ...inputStyle, padding: '0.35rem 0.4rem', fontSize: '0.78rem', textAlign: 'center', fontWeight: 800 }}
-                                      />
+                                      </div>
+                                      <div>
+                                        <span style={{ fontSize: '0.65rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>SKU</span>
+                                        <input
+                                          type="text"
+                                          placeholder="SKU"
+                                          value={v.sku}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            setMlColorVariants((prev) =>
+                                              prev.map((item, i) => (i === idx ? { ...item, sku: val } : item))
+                                            );
+                                          }}
+                                          style={{ ...inputStyle, padding: '0.35rem 0.5rem', fontSize: '0.76rem' }}
+                                        />
+                                      </div>
+                                      <div>
+                                        <span style={{ fontSize: '0.65rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'block', marginBottom: '2px' }}>Estoque</span>
+                                        <input
+                                          type="number"
+                                          min="1"
+                                          title="Estoque desta cor"
+                                          value={v.stock}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            setMlColorVariants((prev) =>
+                                              prev.map((item, i) => (i === idx ? { ...item, stock: val } : item))
+                                            );
+                                          }}
+                                          style={{ ...inputStyle, padding: '0.35rem 0.35rem', fontSize: '0.8rem', textAlign: 'center', fontWeight: 800 }}
+                                        />
+                                      </div>
                                       <button
                                         type="button"
                                         title="Remover cor"
                                         onClick={() =>
                                           setMlColorVariants((prev) => prev.filter((_, i) => i !== idx))
                                         }
-                                        style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', padding: '2px' }}
+                                        style={{ background: 'transparent', border: 'none', color: '#dc2626', cursor: 'pointer', padding: '4px', marginTop: '14px' }}
                                       >
-                                        <Trash2 size={14} />
+                                        <Trash2 size={15} />
                                       </button>
                                     </div>
 
-                                    {galleryPhotos.length > 1 && (
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                        <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>Foto capa:</span>
-                                        <select
-                                          value={v.coverPhotoIdx ?? 0}
-                                          onChange={(e) => {
-                                            const nextIdx = Number(e.target.value) || 0;
-                                            setMlColorVariants((prev) =>
-                                              prev.map((item, i) => (i === idx ? { ...item, coverPhotoIdx: nextIdx } : item))
+                                    {/* Linha 2: Seletor Visual de Miniaturas (ver e escolher quais fotos vão nesta variação!) */}
+                                    {galleryPhotos.length > 0 && (
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '4px', borderTop: '1px dashed var(--border-color)' }}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.71rem', color: 'var(--text-secondary)' }}>
+                                          <span>🖼️ Fotos de <strong>{v.color || 'esta cor'}</strong> ({selIndices.length} selecionadas):</span>
+                                          <span>⭐ Capa: #{activeCoverIdx + 1}</span>
+                                        </div>
+                                        <div style={{ display: 'flex', gap: '7px', flexWrap: 'wrap' }}>
+                                          {galleryPhotos.map((gp) => {
+                                            const isSelected = selIndices.includes(gp.idx);
+                                            const isCover = isSelected && activeCoverIdx === gp.idx;
+                                            return (
+                                              <div
+                                                key={gp.idx}
+                                                style={{
+                                                  position: 'relative',
+                                                  width: '68px',
+                                                  display: 'flex',
+                                                  flexDirection: 'column',
+                                                  alignItems: 'center',
+                                                  gap: '3px',
+                                                }}
+                                              >
+                                                <button
+                                                  type="button"
+                                                  onClick={() => togglePhotoForVar(gp.idx)}
+                                                  title={`Clique para ${isSelected ? 'remover' : 'incluir'} foto #${gp.idx + 1} (${gp.label})`}
+                                                  style={{
+                                                    position: 'relative',
+                                                    width: '68px',
+                                                    height: '68px',
+                                                    padding: 0,
+                                                    borderRadius: '9px',
+                                                    overflow: 'hidden',
+                                                    border: isCover
+                                                      ? '2.5px solid #059669'
+                                                      : isSelected
+                                                      ? '2.5px solid #7c3aed'
+                                                      : '1.5px solid var(--border-color)',
+                                                    opacity: isSelected ? 1 : 0.38,
+                                                    cursor: 'pointer',
+                                                    background: '#fff',
+                                                  }}
+                                                >
+                                                  <img src={gp.url} alt={gp.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                                  <span
+                                                    style={{
+                                                      position: 'absolute',
+                                                      top: '3px',
+                                                      left: '3px',
+                                                      width: '17px',
+                                                      height: '17px',
+                                                      borderRadius: '50%',
+                                                      background: isCover ? '#059669' : isSelected ? '#7c3aed' : 'rgba(15,23,42,0.55)',
+                                                      color: '#fff',
+                                                      fontSize: '0.62rem',
+                                                      fontWeight: 900,
+                                                      display: 'flex',
+                                                      alignItems: 'center',
+                                                      justifyContent: 'center',
+                                                    }}
+                                                  >
+                                                    {isSelected ? '✓' : ''}
+                                                  </span>
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setLightbox({ url: gp.url, label: `#${gp.idx + 1} — ${gp.label}` })}
+                                                  title="Ampliar foto"
+                                                  style={{
+                                                    position: 'absolute',
+                                                    top: '3px',
+                                                    right: '3px',
+                                                    width: '18px',
+                                                    height: '18px',
+                                                    borderRadius: '5px',
+                                                    border: 'none',
+                                                    background: 'rgba(15,23,42,0.72)',
+                                                    color: '#fff',
+                                                    cursor: 'pointer',
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    justifyContent: 'center',
+                                                    padding: 0,
+                                                  }}
+                                                >
+                                                  <ZoomIn size={10} />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setCoverForVar(gp.idx)}
+                                                  style={{
+                                                    width: '100%',
+                                                    padding: '2px 3px',
+                                                    borderRadius: '5px',
+                                                    border: isCover ? '1px solid #059669' : '1px solid var(--border-color)',
+                                                    background: isCover ? '#ecfdf5' : 'var(--bg-secondary)',
+                                                    color: isCover ? '#047857' : 'var(--text-secondary)',
+                                                    fontSize: '0.62rem',
+                                                    fontWeight: 800,
+                                                    cursor: 'pointer',
+                                                  }}
+                                                >
+                                                  {isCover ? '⭐ Capa' : 'Usar capa'}
+                                                </button>
+                                              </div>
                                             );
-                                          }}
-                                          style={{ ...inputStyle, padding: '0.25rem 0.45rem', fontSize: '0.73rem' }}
-                                        >
-                                          {galleryPhotos.map((gp) => (
-                                            <option key={gp.idx} value={gp.idx}>
-                                              #{gp.idx + 1} — {gp.label}
-                                            </option>
-                                          ))}
-                                        </select>
+                                          })}
+                                        </div>
                                       </div>
                                     )}
                                   </div>
@@ -3193,6 +3772,7 @@ export default function GeradorAnuncios() {
                                     sku: `${baseSku} `,
                                     stock: '2',
                                     coverPhotoIdx: Math.min(prev.length, Math.max(0, galleryPhotos.length - 1)),
+                                    selectedPhotoIndices: null,
                                     enabled: true,
                                   },
                                 ]);

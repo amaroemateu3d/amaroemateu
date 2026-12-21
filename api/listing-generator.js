@@ -2,6 +2,7 @@
 // GERADOR DE ANÚNCIOS COM IA (MERCADO LIVRE, SHOPEE & SITE OFICIAL — AM3D)
 // Ações suportadas via POST /api/listing-generator:
 //   - generate_marketplace_photo : cria foto 1:1 (Capa Fundo Branco ML, Ambientada, Close, Presente) via Gemini Image / Nano Banana
+//   - recolor_marketplace_photo  : clona 1 foto pronta mantendo 100% do cenário/ângulo/luz e trocando APENAS a cor da peça p/ nova variação!
 //   - suggest_photo_scenes       : gera 5 sugestões rotativas de cena de marketplace com base na foto + FT
 //   - generate_listing_copy      : gera 3 títulos ML (<=60), 2 títulos Shopee (<=120), título Site, descrição e ficha técnica
 //   - predict_ml_category        : consulta o Preditor Oficial do ML + verifica suporte a variação de cor + atributos obrigatórios
@@ -274,6 +275,132 @@ ${customPrompt ? `- Instrução específica do lojista (obedeça fielmente mante
         return res.status(502).json({
           ok: false,
           error: `Não foi possível gerar a foto IA: ${lastErr || 'tente novamente em instantes.'}`,
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        model: usedModel,
+        dataUrl: `data:${generatedMime};base64,${generatedBase64}`,
+      });
+    }
+
+    // =========================================================================
+    // 1B. CLONAR FOTO PRONTA PARA NOVA VARIAÇÃO DE COR (MESMO CENÁRIO, SÓ TROCA A COR!)
+    // =========================================================================
+    if (action === 'recolor_marketplace_photo') {
+      const {
+        product = {},
+        sceneImageUrl = '',
+        sceneImageDataUrl = '',
+        variantImageUrl = '',
+        variantImageDataUrl = '',
+        newColorName = '',
+        photoMode = 'lifestyle',
+        geminiApiKey = '',
+      } = body;
+
+      const apiKey = String(geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Chave Gemini API não configurada. Cole sua chave em Marketing & Insta IA → Tráfego & Conexão.',
+        });
+      }
+
+      const scenePart = await resolveInlineImagePart({ imageUrl: sceneImageUrl, imageDataUrl: sceneImageDataUrl });
+      if (!scenePart) {
+        return res.status(400).json({ ok: false, error: 'Foto base do cenário não informada.' });
+      }
+
+      let variantPart = null;
+      if (variantImageUrl || variantImageDataUrl) {
+        variantPart = await resolveInlineImagePart({ imageUrl: variantImageUrl, imageDataUrl: variantImageDataUrl });
+      }
+
+      const nome = String(product.nome || 'Peça em Impressão 3D').trim();
+      const targetColor = String(newColorName || '').trim();
+      if (!targetColor && !variantPart) {
+        return res.status(400).json({ ok: false, error: 'Informe o nome da nova cor ou envie uma foto real da nova variação.' });
+      }
+
+      const bgLockRule =
+        photoMode === 'white_bg'
+          ? 'Mantenha o fundo 100% BRANCO PURO (#FFFFFF) uniforme de estúdio e a sombra suave exatamente na mesma posição da IMAGEM 1.'
+          : 'Mantenha 100% IDÊNTICO todo o cenário, mesa, parede, objetos decorativos, iluminação, profundidade de campo, ângulo de câmera e enquadramento da IMAGEM 1.';
+
+      const colorTransferPrompt = variantPart
+        ? `Você é retocador e fotógrafo comercial sênior de e-commerce para a marca A&M 3D.
+Você recebeu DUAS imagens do mesmo modelo de produto ("${nome}"):
+- IMAGEM 1 (primeira foto anexada): foto comercial pronta em cenário/estúdio que deve ser preservada como molde.
+- IMAGEM 2 (segunda foto anexada): foto real da NOVA VARIAÇÃO DE COR${targetColor ? ` ("${targetColor}")` : ''}.
+
+TAREFA OBRIGATÓRIA — TROCA CIRÚRGICA APENAS DA COR DO PRODUTO:
+1. ${bgLockRule}
+2. Preserve EXATAMENTE o formato, pose, posição, escala e textura 3D da peça da IMAGEM 1 — NÃO mude o ângulo, NÃO mova a peça, NÃO altere o cenário nem adicione/remova objetos.
+3. Substitua APENAS a cor/paleta/acabamento do produto principal da IMAGEM 1 para ficar 100% fiel às cores e detalhes reais da variação mostrada na IMAGEM 2${targetColor ? ` (variação: ${targetColor})` : ''}, mantendo olhos, encaixes e detalhes preservados naturalmente.
+4. PROIBIDO adicionar qualquer texto, selo, borda, logo ou marca d'água. Entregue SOMENTE UMA fotografia quadrada 1:1 limpa e idêntica em composição à IMAGEM 1.`
+        : `Você é retocador e fotógrafo comercial sênior de e-commerce para a marca A&M 3D.
+A imagem anexada é uma foto comercial pronta do produto "${nome}".
+
+TAREFA OBRIGATÓRIA — TROCA CIRÚRGICA APENAS DA COR DO PRODUTO:
+1. ${bgLockRule}
+2. Preserve EXATAMENTE o formato, pose, posição, escala e textura 3D da peça — NÃO mude o ângulo, NÃO mova a peça, NÃO altere o cenário nem adicione/remova objetos.
+3. Altere APENAS a cor principal do produto para: "${targetColor}", mantendo aparência realista de filamento PLA 3D com iluminação e sombras naturais idênticas às da foto original. Preserve detalhes secundários como olhinhos ou acessórios intactos.
+4. PROIBIDO adicionar qualquer texto, selo, borda, logo ou marca d'água. Entregue SOMENTE UMA fotografia quadrada 1:1 limpa.`;
+
+      const requestParts = variantPart
+        ? [{ inlineData: scenePart }, { inlineData: variantPart }, { text: colorTransferPrompt }]
+        : [{ inlineData: scenePart }, { text: colorTransferPrompt }];
+
+      const modelCandidates = [
+        'gemini-3.1-flash-image',
+        'gemini-3.1-flash-lite-image',
+        'gemini-nano-banana-3',
+        'gemini-2.5-flash-image',
+      ];
+
+      let generatedBase64 = null;
+      let generatedMime = 'image/png';
+      let usedModel = '';
+      let lastErr = '';
+
+      for (const modelName of modelCandidates) {
+        try {
+          const gemResp = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              body: JSON.stringify({
+                contents: [{ parts: requestParts }],
+                generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+              }),
+            }
+          );
+          const gemJson = await gemResp.json().catch(() => ({}));
+          if (!gemResp.ok) {
+            lastErr = gemJson?.error?.message || `HTTP ${gemResp.status} (${modelName})`;
+            continue;
+          }
+          const parts = gemJson?.candidates?.[0]?.content?.parts || [];
+          const foundImg = parts.find((p) => p?.inlineData?.data);
+          if (foundImg?.inlineData?.data) {
+            generatedBase64 = foundImg.inlineData.data;
+            generatedMime = foundImg.inlineData.mimeType || 'image/png';
+            usedModel = modelName;
+            break;
+          }
+          lastErr = `Modelo ${modelName} não retornou imagem.`;
+        } catch (err) {
+          lastErr = err?.message || String(err);
+        }
+      }
+
+      if (!generatedBase64) {
+        return res.status(502).json({
+          ok: false,
+          error: `Não foi possível clonar a foto na nova cor: ${lastErr || 'tente novamente em instantes.'}`,
         });
       }
 
