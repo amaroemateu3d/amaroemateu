@@ -610,7 +610,7 @@ Dados técnicos da Ficha Técnica:
 ${extraNotes ? `- Observações do vendedor: ${extraNotes}` : ''}
 
 Regras OBRIGATÓRIAS:
-1. "ml_titles": array com EXATAMENTE 3 opções de título SEO para Mercado Livre. CADA título deve ter entre 45 e 60 CARACTERES (NUNCA passe de 60 caracteres!), sem palavras promocionais proibidas ("oferta", "frete grátis", "promoção", "barato"), sem ALL CAPS, com palavras-chave reais que o cliente digita na busca do ML.
+1. "ml_titles": array com EXATAMENTE 3 opções de título SEO para Mercado Livre. CADA título deve ter entre 45 e 60 CARACTERES (NUNCA passe de 60 caracteres!), sem palavras promocionais proibidas ("oferta", "frete grátis", "promoção", "barato"), sem ALL CAPS, com palavras-chave reais que o cliente digita na busca do ML. IMPORTANTE: se o produto tiver 2 ou mais cores/variações ou for peça articulada/decorativa 3D, EVITE palavras como "Brinquedo", "Fidget Toy" ou "Infantil" no título ML (prefira "Decorativo 3D", "Enfeite de Mesa", "Estatueta Articulada", "Colecionável") para o robô do ML aceitar categorias de Decoração com variação de cor e sem exigir INMETRO!
 2. "shopee_titles": array com EXATAMENTE 2 opções de título SEO para Shopee (entre 80 e 118 caracteres, NUNCA passe de 120!).
 3. "site_title": título limpo, elegante e direto para a loja própria aem3d.com.br.
 4. "description": descrição completa em TEXTO PURO (sem markdown com ** ou ## — pois Mercado Livre e Shopee exibem texto puro!), muito bem organizada com quebras de linha, benefícios claros, especificações técnicas com as medidas reais da FT, conteúdo da embalagem, cuidados com PLA e 2-3 perguntas frequentes curtas.

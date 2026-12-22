@@ -11,6 +11,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { getResultados, parseNumber, parseTime, formatTime } from '../utils/financeCalculators';
 import { fetchLojaCategorias } from '../services/lojaAdmin';
 import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre';
+import { detectTrademarkRisk } from '../utils/radarHelpers';
 import {
   generateDimensionsInfographic,
   normalizeToSquareMarketplaceBlob,
@@ -39,6 +40,115 @@ const ML_COLOR_CATEGORY_SHORTCUTS = [
   { id: 'MLB186818', label: 'Enfeites e Decoração > Outros', note: 'Geral de decoração e mesa' },
   { id: 'MLB182082', label: 'Organizadores de Maquiagem', note: 'Porta-batom, pincéis e beleza' },
 ];
+
+const ML_DECOR_CAT_IDS = new Set(['MLB455181', 'MLB186814', 'MLB186818', 'MLB1637']);
+const ML_TOY_DOMAIN_TRIGGERS = [
+  { label: 'Fidget Toy', re: /\bfidget\s*toys?\b/gi },
+  { label: 'Fidget', re: /\bfidgets?\b/gi },
+  { label: 'Brinquedo', re: /\bbrinquedos?\b/gi },
+  { label: 'Anti-stress / Antiestresse', re: /\banti[\s-]*stress(?:e)?\b/gi },
+  { label: 'Boneco / Boneca', re: /\bbonec[oa]s?\b/gi },
+  { label: 'Infantil', re: /\binfantil(?:is)?\b/gi },
+  { label: 'Criança(s)', re: /\bcrian[çc]as?\b/gi },
+];
+const ML_PROMO_TITLE_TRIGGERS = [
+  { label: 'Promoção', re: /\bpromo[çc][ãa]o\b/gi },
+  { label: 'Oferta', re: /\boferta\b/gi },
+  { label: 'Frete Grátis', re: /\bfrete\s*gr[áa]tis\b/gi },
+  { label: 'Barato', re: /\bbarat[oa]\b/gi },
+  { label: 'Desconto', re: /\bdesconto\b/gi },
+  { label: 'Liquidação', re: /\bliquida[çc][ãa]o\b/gi },
+  { label: 'Pronta Entrega', re: /\bpronta\s*entrega\b/gi },
+  { label: 'Envio Imediato', re: /\benvio\s*imediato\b/gi },
+  { label: 'Lançamento', re: /\blan[çc]amento\b/gi },
+];
+
+function analyzeMlModerationRisks({ title = '', description = '', categoryId = '', categoryPath = '' }) {
+  const cleanTitle = String(title || '').trim();
+  const cleanDesc = String(description || '').trim();
+  const cid = String(categoryId || '').trim().toUpperCase();
+  const pathLow = String(categoryPath || '').toLowerCase();
+
+  const isDecorCategory =
+    ML_DECOR_CAT_IDS.has(cid) ||
+    /casa,?\s*m[óo]veis|enfeites|figuras\s+decorativas|estatuetas|decora[çc][ãa]o/i.test(pathLow);
+
+  const domainTitleHits = [];
+  const domainDescHits = [];
+  if (isDecorCategory) {
+    ML_TOY_DOMAIN_TRIGGERS.forEach((tr) => {
+      if (new RegExp(tr.re.source, tr.re.flags).test(cleanTitle)) domainTitleHits.push(tr.label);
+      if (new RegExp(tr.re.source, tr.re.flags).test(cleanDesc)) domainDescHits.push(tr.label);
+    });
+  }
+
+  const promoTitleHits = [];
+  ML_PROMO_TITLE_TRIGGERS.forEach((tr) => {
+    if (new RegExp(tr.re.source, tr.re.flags).test(cleanTitle)) promoTitleHits.push(tr.label);
+  });
+
+  const trademarkRisk = detectTrademarkRisk(cleanTitle);
+  const hasDomainConflict = domainTitleHits.length > 0;
+  const hasHighRisk = hasDomainConflict || trademarkRisk.level === 'blocked';
+  const hasAnyWarning =
+    hasHighRisk || domainDescHits.length > 0 || promoTitleHits.length > 0 || trademarkRisk.level === 'warning';
+
+  return {
+    isDecorCategory,
+    domainTitleHits,
+    domainDescHits,
+    promoTitleHits,
+    trademarkRisk,
+    hasDomainConflict,
+    hasHighRisk,
+    hasAnyWarning,
+  };
+}
+
+function sanitizeListingForMlDecor({ title = '', description = '', stripToyWords = true }) {
+  let nextTitle = String(title || '').trim();
+  let nextDesc = String(description || '');
+
+  ML_PROMO_TITLE_TRIGGERS.forEach((tr) => {
+    nextTitle = nextTitle.replace(new RegExp(tr.re.source, tr.re.flags), ' ');
+  });
+
+  if (stripToyWords) {
+    ML_TOY_DOMAIN_TRIGGERS.forEach((tr) => {
+      nextTitle = nextTitle.replace(new RegExp(tr.re.source, tr.re.flags), ' ');
+    });
+    nextTitle = nextTitle.replace(/\bsensorial\b/gi, ' ');
+    nextTitle = nextTitle.replace(/\s+/g, ' ').replace(/^[\s\-–—,+:|/]+|[\s\-–—,+:|/]+$/g, '').trim();
+
+    if (!/decorativ|enfeite|estatueta|miniatura/i.test(nextTitle)) {
+      const candidate = `${nextTitle} Decorativo 3D Enfeite Mesa`.trim();
+      nextTitle = candidate.length <= 60 ? candidate : `${nextTitle} Decorativo 3D`.slice(0, 60).trim();
+    } else if (!/\b3d\b/i.test(nextTitle) && nextTitle.length + 3 <= 60) {
+      nextTitle = `${nextTitle} 3D`;
+    }
+
+    // Limpa também a descrição para o robô de moderação do ML não sinalizar domínio de brinquedo
+    nextDesc = nextDesc
+      .replace(/\bdivertido\s+fidget\s*toys?\b/gi, 'item decorativo articulado')
+      .replace(/\bfidget\s*toys?\b/gi, 'peça decorativa articulada')
+      .replace(/\bfidgets?\b/gi, 'articulado decorativo')
+      .replace(/\bbrinquedos?\b/gi, 'peça decorativa')
+      .replace(/\banti[\s-]*stress(?:e)?\b/gi, 'relaxante para mesa')
+      .replace(/\bquartos?\s+infantil(?:is)?\b/gi, 'estantes, mesas e quartos')
+      .replace(/\binfantil(?:is)?\b/gi, 'criativo')
+      .replace(/\bpara\s+crian[çc]as?\b/gi, 'para colecionadores e decoração')
+      .replace(/\bcrian[çc]as?\b/gi, 'colecionadores');
+  }
+
+  nextTitle = nextTitle.replace(/\s+/g, ' ').trim();
+  if (nextTitle.length > 60) {
+    const cut = nextTitle.slice(0, 60);
+    const sp = cut.lastIndexOf(' ');
+    nextTitle = (sp > 35 ? cut.slice(0, sp) : cut).trim();
+  }
+
+  return { title: nextTitle, description: nextDesc };
+}
 
 // Resolve quais fotos da galeria vão para uma variação de cor específica
 function getVariantPhotoIndices(variant, galleryPhotos = []) {
@@ -1654,6 +1764,23 @@ export default function GeradorAnuncios() {
       );
     }
 
+    // Escudo Anti-Bloqueio ML: alerta forte antes de enviar se houver gatilho de moderação de domínio ou marca registrada!
+    if (mlShield.hasHighRisk) {
+      const reasons = [];
+      if (mlShield.domainTitleHits.length > 0) {
+        reasons.push(
+          `• CONFLITO DE CATEGORIA (Robô ML finaliza o anúncio!): O título contém "${mlShield.domainTitleHits.join(', ')}" mas a categoria é de Decoração (${selectedMlCatId}).`
+        );
+      }
+      if (mlShield.trademarkRisk.level === 'blocked') {
+        reasons.push(`• MARCA REGISTRADA (BPP): ${mlShield.trademarkRisk.tip}`);
+      }
+      const proceedDespiteRisk = window.confirm(
+        `🛡️ ALERTA DO ESCUDO ANTI-BLOQUEIO ML!\n\n${reasons.join('\n')}\n\nRecomendado: clique em CANCELAR e use o botão "✨ Adaptar Título & Descrição Automaticamente" acima para evitar bloqueio do ML.\n\nDeseja publicar mesmo assumindo o risco de moderação?`
+      );
+      if (!proceedDespiteRisk) return;
+    }
+
     const modeMsg = mlPublishPaused
       ? '⏸️ PAUSADO (para você revisar no Mercado Livre antes de ativar)'
       : '🟢 JÁ ATIVO AO VIVO (disponível para venda imediatamente!)';
@@ -1941,6 +2068,35 @@ export default function GeradorAnuncios() {
       }
       return nextAll;
     });
+  };
+
+  // Escudo Anti-Bloqueio de Moderação ML (ao vivo no Passo 5!)
+  const mlShield = useMemo(
+    () =>
+      analyzeMlModerationRisks({
+        title: copyForm.mlTitle,
+        description: copyForm.description,
+        categoryId: selectedMlCatId,
+        categoryPath: mlCatPath,
+      }),
+    [copyForm.mlTitle, copyForm.description, selectedMlCatId, mlCatPath]
+  );
+
+  const handleApplyAntiBlockFix = () => {
+    const fixed = sanitizeListingForMlDecor({
+      title: copyForm.mlTitle,
+      description: copyForm.description,
+      stripToyWords: mlShield.isDecorCategory,
+    });
+    setCopyForm((prev) => ({
+      ...prev,
+      mlTitle: fixed.title || prev.mlTitle,
+      description: fixed.description,
+    }));
+    if (fixed.title) {
+      setMlCategoryQuery(fixed.title);
+      handlePredictMlCategory(fixed.title);
+    }
   };
 
   // Cálculos ao vivo para o Passo 4 (com detalhamento transparente das taxas de venda!)
@@ -3968,6 +4124,91 @@ export default function GeradorAnuncios() {
                       </button>
                     </div>
                   </div>
+
+                  {/* ESCUDO ANTI-BLOQUEIO ML (PREVINE MODERAÇÃO DE DOMÍNIO, PROMO PROIBIDA E MARCA BPP!) */}
+                  {selectedMlCatId && (
+                    <div
+                      style={{
+                        padding: '10px 11px',
+                        borderRadius: '10px',
+                        background: mlShield.hasHighRisk
+                          ? 'rgba(239,68,68,0.11)'
+                          : mlShield.hasAnyWarning
+                          ? 'rgba(245,158,11,0.12)'
+                          : 'rgba(16,185,129,0.09)',
+                        border: `1.5px solid ${
+                          mlShield.hasHighRisk
+                            ? 'rgba(239,68,68,0.5)'
+                            : mlShield.hasAnyWarning
+                            ? 'rgba(245,158,11,0.45)'
+                            : 'rgba(16,185,129,0.35)'
+                        }`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px',
+                        fontSize: '0.75rem',
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontWeight: 800,
+                          color: mlShield.hasHighRisk ? '#b91c1c' : mlShield.hasAnyWarning ? '#92400e' : '#047857',
+                        }}
+                      >
+                        {mlShield.hasHighRisk
+                          ? '🛡️ ESCUDO ANTI-BLOQUEIO ML — Risco ALTO de moderação!'
+                          : mlShield.hasAnyWarning
+                          ? '🛡️ Escudo Anti-Bloqueio ML — Atenção recomendada:'
+                          : '🛡️ Escudo Anti-Bloqueio ML — Título e categoria harmonizados!'}
+                      </div>
+
+                      {mlShield.domainTitleHits.length > 0 && (
+                        <div style={{ color: '#991b1b', lineHeight: 1.4 }}>
+                          🚫 <strong>Conflito de Domínio no Título:</strong> as palavras{' '}
+                          <strong>{mlShield.domainTitleHits.join(', ')}</strong> fazem o robô do ML finalizar anúncios em{' '}
+                          <em>Decoração ({selectedMlCatId})</em> como "categoria incorreta"!
+                        </div>
+                      )}
+                      {mlShield.domainDescHits.length > 0 && (
+                        <div style={{ color: '#92400e', lineHeight: 1.4 }}>
+                          ⚠️ <strong>Descrição com gatilhos de Brinquedo:</strong> encontrado{' '}
+                          <strong>{mlShield.domainDescHits.join(', ')}</strong> na descrição (recomendado adaptar p/ Decoração).
+                        </div>
+                      )}
+                      {mlShield.promoTitleHits.length > 0 && (
+                        <div style={{ color: '#92400e', lineHeight: 1.4 }}>
+                          ⚠️ <strong>Palavras promocionais no título:</strong>{' '}
+                          <strong>{mlShield.promoTitleHits.join(', ')}</strong> podem sofrer moderação no ML.
+                        </div>
+                      )}
+                      {mlShield.trademarkRisk.level !== 'none' && (
+                        <div style={{ color: '#991b1b', lineHeight: 1.4 }}>
+                          🚫 <strong>Risco de Marca Registrada (BPP):</strong> {mlShield.trademarkRisk.tip}
+                        </div>
+                      )}
+
+                      {(mlShield.domainTitleHits.length > 0 || mlShield.domainDescHits.length > 0 || mlShield.promoTitleHits.length > 0) && (
+                        <button
+                          type="button"
+                          onClick={handleApplyAntiBlockFix}
+                          style={{
+                            marginTop: '2px',
+                            padding: '7px 10px',
+                            borderRadius: '8px',
+                            border: 'none',
+                            background: 'linear-gradient(135deg, #7c3aed, #2563eb)',
+                            color: '#fff',
+                            fontWeight: 800,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer',
+                            textAlign: 'center',
+                          }}
+                        >
+                          ✨ Adaptar Título &amp; Descrição p/ Decoração (Remover Gatilhos)
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {(() => {
                     const activeVarCount = mlUseColorFamily
