@@ -610,6 +610,11 @@ export default function AutopilotModal({
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '3px' }}>
                         {t.description}
                       </div>
+                      {t.howToFix && (
+                        <div style={{ fontSize: '0.76rem', color: '#1e3a8a', background: 'rgba(37,99,235,0.08)', border: '1px solid rgba(37,99,235,0.22)', borderRadius: '7px', padding: '5px 8px', marginTop: '6px', lineHeight: 1.4 }}>
+                          💡 <strong>{t.howToFix}</strong>
+                        </div>
+                      )}
                     </div>
                     <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                       {t.actionUrl && (
@@ -793,7 +798,37 @@ export default function AutopilotModal({
                                 ? '✅ Aplicado'
                                 : '⚠️ Bloqueado'}
                             </td>
-                            <td style={{ padding: '7px 8px' }}>{h.reason}</td>
+                            <td style={{ padding: '7px 8px' }}>
+                              <div>{h.reason}</div>
+                              {h.status === 'blocked_manual' && (h.actionUrl || h.mlItemId) && (
+                                <a
+                                  href={
+                                    h.actionUrl ||
+                                    (h.channel === 'shopee'
+                                      ? `https://seller.shopee.com.br/portal/product/${encodeURIComponent(h.mlItemId)}`
+                                      : `https://www.mercadolivre.com.br/anuncios/lista/promos?search=${encodeURIComponent(h.mlItemId)}`)
+                                  }
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    marginTop: '4px',
+                                    padding: '2px 8px',
+                                    borderRadius: '6px',
+                                    background: '#eff6ff',
+                                    border: '1px solid #93c5fd',
+                                    color: '#1d4ed8',
+                                    fontWeight: 800,
+                                    fontSize: '0.7rem',
+                                    textDecoration: 'none',
+                                  }}
+                                >
+                                  Abrir direto no {h.channel === 'shopee' ? 'Shopee' : 'ML'} p/ resolver <ExternalLink size={10} />
+                                </a>
+                              )}
+                            </td>
                           </tr>
                         ))}
                       </tbody>

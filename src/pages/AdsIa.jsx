@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import AutopilotModal, { DEFAULT_AUTOPILOT_CONFIG } from '../components/ads/AutopilotModal';
+import MlQualityModal from '../components/ads/MlQualityModal';
 import { getResultados, parseNumber } from '../utils/financeCalculators';
 import {
   fetchStoredMlListings,
@@ -178,6 +179,16 @@ export default function AdsIa() {
     manualTasks: [],
   });
   const [runningAutopilot, setRunningAutopilot] = useState(false);
+  const [showMlQualityModal, setShowMlQualityModal] = useState(false);
+  const [loadingMlQuality, setLoadingMlQuality] = useState(false);
+  const [mlQualityData, setMlQualityData] = useState(() => {
+    try {
+      const raw = localStorage.getItem('am3d_ml_quality_cache_v1');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
   const [showShopeeBoostModal, setShowShopeeBoostModal] = useState(false);
   const [shopeeBoostConfig, setShopeeBoostConfig] = useState({
     enabled: true,
@@ -306,6 +317,58 @@ export default function AdsIa() {
       t.id === taskId ? { ...t, done: !t.done } : t
     );
     await persistAutopilotStore({ ...autopilotStore, manualTasks: nextTasks });
+  };
+
+  const handleFetchMlQuality = async () => {
+    setLoadingMlQuality(true);
+    try {
+      const tokObj = await getValidMlToken(profile?.empresa_id);
+      if (!tokObj?.access_token) {
+        throw new Error('Mercado Livre não conectado.');
+      }
+      const activeMl = (mlListings || []).filter(
+        (l) => l?.ml_item_id && /^MLB/i.test(String(l.ml_item_id)) && (l.status === 'active' || l.status === 'paused')
+      );
+      if (activeMl.length === 0) {
+        throw new Error('Nenhum anúncio do Mercado Livre sincronizado ainda.');
+      }
+      const resp = await fetch('/api/ml-quality', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accessToken: tokObj.access_token,
+          items: activeMl.map((l) => ({
+            ml_item_id: l.ml_item_id,
+            ft_id: l.ft_id || '',
+            title: l.title || l.ml_item_id,
+            thumbnail_url: l.thumbnail_url || '',
+            permalink: l.permalink || '',
+            price: Number(l.price || 0),
+            price_promo: Number(l.price_promo || 0),
+            stock_ml: Number(l.stock_ml || 0),
+          })),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || 'Falha ao consultar qualidade dos anúncios no ML.');
+      }
+      setMlQualityData(data);
+      try {
+        localStorage.setItem('am3d_ml_quality_cache_v1', JSON.stringify(data));
+      } catch {}
+    } catch (err) {
+      alert('Erro ao mapear Qualidade ML: ' + (err?.message || String(err)));
+    } finally {
+      setLoadingMlQuality(false);
+    }
+  };
+
+  const handleOpenMlQualityModal = () => {
+    setShowMlQualityModal(true);
+    if (!mlQualityData || !Array.isArray(mlQualityData.items) || mlQualityData.items.length === 0) {
+      handleFetchMlQuality();
+    }
   };
 
   const handleRunAutopilotCycle = async (modeStr = 'autopilot_simulate') => {
@@ -2400,6 +2463,41 @@ export default function AdsIa() {
               </button>
             );
           })()}
+
+          <button
+            type="button"
+            onClick={handleOpenMlQualityModal}
+            style={{
+              padding: '0.52rem 0.95rem',
+              borderRadius: '8px',
+              border: '1.5px solid #D97706',
+              background: 'rgba(245, 158, 11, 0.12)',
+              color: '#B45309',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontWeight: 800,
+              fontSize: '0.84rem',
+              cursor: 'pointer',
+            }}
+            title="Mapear a nota de Qualidade & Ranking (0–100) de todos os anúncios ML com explicação e link direto de cada ajuste"
+          >
+            🎯 Qualidade ML
+            {mlQualityData?.summary?.avgScore > 0 && (
+              <span
+                style={{
+                  background: mlQualityData.summary.avgScore >= 80 ? '#059669' : '#D97706',
+                  color: '#fff',
+                  borderRadius: '999px',
+                  padding: '1px 7px',
+                  fontSize: '0.72rem',
+                  fontWeight: 800,
+                }}
+              >
+                {mlQualityData.summary.avgScore}/100
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -5996,6 +6094,15 @@ export default function AdsIa() {
           savedFts={savedFts}
         />
       )}
+
+      {/* Modal do Mapeador de Qualidade & Ranking ML (0–100 + Explicação + Links Diretos) */}
+      <MlQualityModal
+        isOpen={showMlQualityModal}
+        onClose={() => setShowMlQualityModal(false)}
+        data={mlQualityData}
+        loading={loadingMlQuality}
+        onRefresh={handleFetchMlQuality}
+      />
     </div>
   );
 }

@@ -2191,10 +2191,12 @@ async function runAutopilotCycle({
     if (effectiveMode === 'auto') {
       try {
         if (ch === 'ml' && mlToken?.access_token) {
-          const brNow = getBrazilNow();
-          const brEnd = new Date(brNow.getTime() + 14 * 24 * 60 * 60 * 1000);
-          const startDate = `${brNow.toISOString().slice(0, 10)}T00:00:00`;
-          const finishDate = `${brEnd.toISOString().slice(0, 10)}T23:59:59`;
+          const nowUtc = new Date();
+          const startUtc = new Date(nowUtc.getTime() + 2 * 60 * 1000); // +2 min p/ evitar rejeição de start_date no passado
+          const endUtc = new Date(nowUtc.getTime() + 14 * 24 * 60 * 60 * 1000);
+          const fmtBrIso = (d) => new Date(d.getTime() - 3 * 3600 * 1000).toISOString().slice(0, 19);
+          const startDate = fmtBrIso(startUtc);
+          const finishDate = fmtBrIso(endUtc);
           const mlHeaders = {
             Authorization: `Bearer ${mlToken.access_token}`,
             'Content-Type': 'application/json'
@@ -2202,13 +2204,26 @@ async function runAutopilotCycle({
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
           const itemUrlEnc = encodeURIComponent(listing.ml_item_id);
 
-          // 1. Consulta estado atual das promoções ANTES de qualquer alteração
-          const prResp = await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?app_version=v2`, { headers: mlHeaders });
+          // 1. Consulta estado REAL do item (original_price / base_price) + promoções ANTES de qualquer alteração
+          const [itemResp, prResp] = await Promise.all([
+            fetch(`${ML_API_BASE}/items/${itemUrlEnc}?attributes=price,original_price,base_price,status`, { headers: mlHeaders }),
+            fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?app_version=v2`, { headers: mlHeaders })
+          ]);
+          const liveItemData = itemResp.ok ? await itemResp.json().catch(() => ({})) : {};
           const prData = prResp.ok ? await prResp.json().catch(() => []) : [];
           const promos = Array.isArray(prData) ? prData : (prData?.results || []);
           liveActiveMlPromo = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started');
           liveCandMlPromo = promos.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate');
-          const origPrice = Number(liveActiveMlPromo?.original_price || liveOrigPrice || currentPrice || 0);
+
+          // Resolve o VERDADEIRO preço cheio "De" (antes estava caindo em currentPrice e acusando falsamente desconto de 5.0%!)
+          const origPrice = Math.max(
+            Number(liveItemData?.original_price || 0),
+            Number(liveItemData?.base_price || 0),
+            Number(liveActiveMlPromo?.original_price || 0),
+            Number(liveCandMlPromo?.original_price || 0),
+            Number(liveOrigPrice || 0),
+            Number(currentPrice || 0)
+          );
           const discOffOrigPerc = origPrice > 0 ? ((origPrice - proposedPrice) / origPrice) * 100 : 0;
 
           const postPriceDiscount = async (dealPrice) =>
@@ -2217,15 +2232,15 @@ async function runAutopilotCycle({
               headers: mlHeaders,
               body: JSON.stringify({
                 promotion_type: 'PRICE_DISCOUNT',
-                deal_price: dealPrice,
+                deal_price: Number(Number(dealPrice).toFixed(2)),
                 start_date: startDate,
                 finish_date: finishDate
               })
             });
 
           if (!liveActiveMlPromo) {
-            // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 5.5% (ou subindo preço), altera preço normal direto via PUT /items/{id}
-            if (!liveCandMlPromo || discOffOrigPerc < 5.5 || (liveCandMlPromo.max_discounted_price && proposedPrice > Number(liveCandMlPromo.max_discounted_price) + 0.01)) {
+            // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 5.2% (ou subindo preço), altera preço normal direto via PUT /items/{id}
+            if (!liveCandMlPromo || discOffOrigPerc < 5.2 || (liveCandMlPromo.max_discounted_price && proposedPrice > Number(liveCandMlPromo.max_discounted_price) + 0.01)) {
               const putResp = await fetch(`${ML_API_BASE}/items/${itemUrlEnc}`, {
                 method: 'PUT',
                 headers: mlHeaders,
@@ -2249,26 +2264,30 @@ async function runAutopilotCycle({
               await syncListingPriceInDb('ml', listing.ml_item_id, { price: origPrice, price_promo: proposedPrice });
             }
           } else {
-            // Já existe PRICE_DISCOUNT ativa: só substitui se desconto >= 5.5% e com ROLLBACK automático se falhar
-            const prevPromoPrice = Number(liveActiveMlPromo.price || currentPrice || 0);
-            if (discOffOrigPerc < 5.5) {
+            // Já existe PRICE_DISCOUNT ativa: valida contra o VERDADEIRO origPrice
+            const prevPromoPrice = Number(liveActiveMlPromo.price || liveItemData?.price || currentPrice || 0);
+            if (discOffOrigPerc < 5.1) {
+              const suggestedBase = Number((proposedPrice / 0.72).toFixed(2));
               throw new Error(
-                `Desconto resultante (${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML para manter o preço riscado.`
+                `Desconto sobre o preço cheio real (De R$ ${origPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)} = ${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML. Solução: suba o preço cheio "De" para ~R$ ${suggestedBase.toFixed(2)} no ML para manter o preço riscado.`
               );
             }
 
-            await fetch(
-              `${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?promotion_type=PRICE_DISCOUNT&app_version=v2`,
-              { method: 'DELETE', headers: mlHeaders }
-            );
-            await sleep(2500);
+            const delQs = new URLSearchParams({ promotion_type: 'PRICE_DISCOUNT', app_version: 'v2' });
+            const activeOfferId = liveActiveMlPromo.ref_id || liveActiveMlPromo.offer_id || null;
+            if (activeOfferId) delQs.set('offer_id', activeOfferId);
+            await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?${delQs.toString()}`, {
+              method: 'DELETE',
+              headers: mlHeaders
+            });
+            await sleep(3200);
 
             let postResp = await postPriceDiscount(proposedPrice);
             let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
 
-            // Retry 1x se o ML ainda não liberou o candidate após o DELETE
-            if (!postResp.ok && /no candidates found/i.test(errTxt)) {
-              await sleep(2500);
+            // Retry até 2x se o ML ainda estiver reindexando o anúncio após o DELETE
+            for (let retryN = 1; retryN <= 2 && !postResp.ok && /no candidates found|invalid|conflict|locked/i.test(errTxt); retryN++) {
+              await sleep(3200);
               postResp = await postPriceDiscount(proposedPrice);
               errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
             }
@@ -2276,10 +2295,12 @@ async function runAutopilotCycle({
             if (!postResp.ok) {
               // ROLLBACK DE SEGURANÇA: restaura o preço promocional anterior para NUNCA deixar o anúncio sem promoção!
               if (prevPromoPrice > 0) {
-                await sleep(1500);
+                await sleep(1800);
                 await postPriceDiscount(prevPromoPrice).catch(() => {});
               }
-              throw new Error(`ML recusou promoção (${postResp.status}, promo anterior restaurada): ${errTxt.slice(0, 160)}`);
+              throw new Error(
+                `ML não liberou nova promoção após atualizar (promo anterior R$ ${prevPromoPrice.toFixed(2)} restaurada — detalhe: ${errTxt.slice(0, 120)}).`
+              );
             }
             listing.price = origPrice;
             listing.price_promo = proposedPrice;
@@ -2338,6 +2359,30 @@ async function runAutopilotCycle({
       } catch (applyErr) {
         status = 'blocked_manual';
         errorNote = applyErr?.message || String(applyErr);
+
+        // Monta link DIRETO do item/promo + explicação passo a passo em português do que fazer manualmente!
+        const isPromoIssue = /promo|desconto|candidates|campanha|riscado/i.test(errorNote);
+        const directUrl =
+          ch === 'ml'
+            ? isPromoIssue
+              ? `https://www.mercadolivre.com.br/anuncios/lista/promos?search=${encodeURIComponent(listing.ml_item_id)}`
+              : `https://www.mercadolivre.com.br/anuncios/lista?filters=OMNI_ACTIVE&search=${encodeURIComponent(listing.ml_item_id)}`
+            : `https://seller.shopee.com.br/portal/product/${encodeURIComponent(listing.ml_item_id)}`;
+
+        let howToFix = '';
+        if (ch === 'ml') {
+          if (/abaixo do mínimo de 5%|preço riscado/i.test(errorNote)) {
+            const sugDe = Number((proposedPrice / 0.72).toFixed(2));
+            howToFix = `O que fazer no ML: 1) Clique no link ao lado; 2) Aumente o preço cheio "De" para ~R$ ${sugDe.toFixed(2)} (ou ajuste o preço direto para R$ ${proposedPrice.toFixed(2)} sem promoção); 3) Depois aplique a promoção caindo para R$ ${proposedPrice.toFixed(2)}.`;
+          } else if (/no candidates found|não liberou nova promoção/i.test(errorNote)) {
+            howToFix = `O que fazer no ML: 1) Clique no link ao lado (Central de Promoções já filtrada em ${listing.ml_item_id}); 2) Verifique se o anúncio tem campanha bloqueando alteração ou edite o valor promocional manualmente para R$ ${proposedPrice.toFixed(2)}.`;
+          } else {
+            howToFix = `O que fazer no ML: 1) Clique no link ao lado para abrir o anúncio ${listing.ml_item_id}; 2) Ajuste o preço de R$ ${currentPrice.toFixed(2)} para R$ ${proposedPrice.toFixed(2)} manualmente.`;
+          }
+        } else {
+          howToFix = `O que fazer na Shopee: 1) Abra o produto pelo link ao lado; 2) Verifique se o preço de cadastro é maior que R$ ${proposedPrice.toFixed(2)} e atualize a promoção manualmente para R$ ${proposedPrice.toFixed(2)}.`;
+        }
+
         addManualTask({
           id: `blocked_${ch}_${historySuffix}`,
           channel: ch,
@@ -2347,10 +2392,20 @@ async function runAutopilotCycle({
           type: 'price_blocked',
           severity: actionType === 'protect_floor' ? 'high' : 'medium',
           description: `Piloto Automático tentou ajustar de R$ ${currentPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)}, mas a plataforma recusou: ${errorNote}`,
-          actionUrl: ch === 'ml' ? 'https://www.mercadolivre.com.br/anuncios/lista' : 'https://seller.shopee.com.br/portal/product/list/all'
+          howToFix,
+          actionUrl: directUrl
         });
       }
     }
+
+    const historyActionUrl =
+      status === 'blocked_manual'
+        ? ch === 'ml'
+          ? /promo|desconto|candidates|riscado/i.test(errorNote || '')
+            ? `https://www.mercadolivre.com.br/anuncios/lista/promos?search=${encodeURIComponent(listing.ml_item_id)}`
+            : `https://www.mercadolivre.com.br/anuncios/lista?filters=OMNI_ACTIVE&search=${encodeURIComponent(listing.ml_item_id)}`
+          : `https://seller.shopee.com.br/portal/product/${encodeURIComponent(listing.ml_item_id)}`
+        : null;
 
     newActions.push({
       id: `${nowMs}_${ch}_${historySuffix}`,
@@ -2367,6 +2422,7 @@ async function runAutopilotCycle({
       marginBefore: metrics.marginPerc,
       marginAfter: afterMetrics?.marginPerc ?? metrics.marginPerc,
       reason: errorNote ? `${reason} • ⚠️ ${errorNote}` : reason,
+      actionUrl: historyActionUrl,
       status
     });
     actionsByChannel[ch]++;
