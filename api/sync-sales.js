@@ -1951,31 +1951,38 @@ async function runAutopilotCycle({
     (l) => l && (!l.status || l.status === 'active') && l.ml_item_id
   );
 
-  // 2.1. Consulta preços AO VIVO do Mercado Livre em lote (20 por chamada) para NUNCA decidir com cache velho do banco!
+  // 2.1. Consulta preços AO VIVO do Mercado Livre em paralelo (GET /items/{id}, pois /items?ids= foi desligado pelo ML com 410 Gone!)
   const liveMlItemMap = new Map();
   if (cfg.channels.ml && mlToken?.access_token) {
-    const mlIds = activeListings
-      .filter((l) => l.platform !== 'shopee' && l.ml_item_id)
-      .map((l) => String(l.ml_item_id));
+    const mlIds = Array.from(
+      new Set(
+        activeListings
+          .filter((l) => l.platform !== 'shopee' && l.ml_item_id && /^MLB/i.test(String(l.ml_item_id)))
+          .map((l) => String(l.ml_item_id))
+      )
+    );
     const mlHeadersLive = { Authorization: `Bearer ${mlToken.access_token}` };
-    for (let i = 0; i < mlIds.length; i += 20) {
-      const batch = mlIds.slice(i, i + 20);
-      try {
-        const resp = await fetch(
-          `${ML_API_BASE}/items?ids=${encodeURIComponent(batch.join(','))}&attributes=id,price,original_price,status,available_quantity`,
-          { headers: mlHeadersLive }
-        );
-        if (resp.ok) {
-          const arr = await resp.json().catch(() => []);
-          (Array.isArray(arr) ? arr : []).forEach((entry) => {
-            if (entry?.code === 200 && entry?.body?.id) {
-              liveMlItemMap.set(String(entry.body.id), entry.body);
+    const chunkSize = 10;
+    for (let i = 0; i < mlIds.length; i += chunkSize) {
+      const batch = mlIds.slice(i, i + chunkSize);
+      await Promise.all(
+        batch.map(async (itemId) => {
+          try {
+            const resp = await fetch(
+              `${ML_API_BASE}/items/${encodeURIComponent(itemId)}?attributes=id,price,original_price,base_price,status,available_quantity`,
+              { headers: mlHeadersLive }
+            );
+            if (resp.ok) {
+              const body = await resp.json().catch(() => null);
+              if (body?.id) {
+                liveMlItemMap.set(String(body.id), body);
+              }
             }
-          });
-        }
-      } catch {
-        // ignora erro de lote pontual
-      }
+          } catch {
+            // ignora erro pontual de rede
+          }
+        })
+      );
     }
   }
 
@@ -2074,7 +2081,7 @@ async function runAutopilotCycle({
       if (!liveItem) continue; // Sem leitura ao vivo: NUNCA agir em cima de cache antigo!
       if (liveItem.status && liveItem.status !== 'active') continue;
       const mlLivePrice = Number(liveItem.price || 0);
-      const mlLiveOrig = Number(liveItem.original_price || mlLivePrice || 0);
+      const mlLiveOrig = Math.max(Number(liveItem.original_price || 0), Number(liveItem.base_price || 0), mlLivePrice);
       if (!(mlLivePrice > 0)) continue;
 
       currentPrice = mlLivePrice;
