@@ -2246,8 +2246,8 @@ async function runAutopilotCycle({
             });
 
           if (!liveActiveMlPromo) {
-            // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 5.2% (ou subindo preço), altera preço normal direto via PUT /items/{id}
-            if (!liveCandMlPromo || discOffOrigPerc < 5.2 || (liveCandMlPromo.max_discounted_price && proposedPrice > Number(liveCandMlPromo.max_discounted_price) + 0.01)) {
+            // Sem promoção PRICE_DISCOUNT ativa: se desconto sobre preço cheio for < 4.95% (ou subindo preço), altera preço normal direto via PUT /items/{id}
+            if (!liveCandMlPromo || discOffOrigPerc < 4.95 || (liveCandMlPromo.max_discounted_price && proposedPrice > Number(liveCandMlPromo.max_discounted_price) + 0.02)) {
               const putResp = await fetch(`${ML_API_BASE}/items/${itemUrlEnc}`, {
                 method: 'PUT',
                 headers: mlHeaders,
@@ -2273,45 +2273,72 @@ async function runAutopilotCycle({
           } else {
             // Já existe PRICE_DISCOUNT ativa: valida contra o VERDADEIRO origPrice
             const prevPromoPrice = Number(liveActiveMlPromo.price || liveItemData?.price || currentPrice || 0);
-            if (discOffOrigPerc < 5.1) {
-              const suggestedBase = Number((proposedPrice / 0.72).toFixed(2));
-              throw new Error(
-                `Desconto sobre o preço cheio real (De R$ ${origPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)} = ${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML. Solução: suba o preço cheio "De" para ~R$ ${suggestedBase.toFixed(2)} no ML para manter o preço riscado.`
-              );
-            }
-
             const delQs = new URLSearchParams({ promotion_type: 'PRICE_DISCOUNT', app_version: 'v2' });
             const activeOfferId = liveActiveMlPromo.ref_id || liveActiveMlPromo.offer_id || null;
             if (activeOfferId) delQs.set('offer_id', activeOfferId);
-            await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?${delQs.toString()}`, {
-              method: 'DELETE',
-              headers: mlHeaders
-            });
-            await sleep(3200);
 
-            let postResp = await postPriceDiscount(proposedPrice);
-            let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
-
-            // Retry até 2x se o ML ainda estiver reindexando o anúncio após o DELETE
-            for (let retryN = 1; retryN <= 2 && !postResp.ok && /no candidates found|invalid|conflict|locked/i.test(errTxt); retryN++) {
-              await sleep(3200);
-              postResp = await postPriceDiscount(proposedPrice);
-              errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
-            }
-
-            if (!postResp.ok) {
-              // ROLLBACK DE SEGURANÇA: restaura o preço promocional anterior para NUNCA deixar o anúncio sem promoção!
-              if (prevPromoPrice > 0) {
-                await sleep(1800);
-                await postPriceDiscount(prevPromoPrice).catch(() => {});
+            // Se está SUBINDO preço para um valor acima de 95% do preço cheio "De" (ex: FT-197 subindo p/ R$ 41,75 com base R$ 40,50):
+            // remove a promo antiga e atualiza o preço direto via PUT /items/{id} sem travar!
+            if (proposedPrice > prevPromoPrice && discOffOrigPerc < 4.95) {
+              await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?${delQs.toString()}`, {
+                method: 'DELETE',
+                headers: mlHeaders
+              });
+              await sleep(2500);
+              const putResp = await fetch(`${ML_API_BASE}/items/${itemUrlEnc}`, {
+                method: 'PUT',
+                headers: mlHeaders,
+                body: JSON.stringify({ price: proposedPrice })
+              });
+              if (!putResp.ok) {
+                const errTxt = await putResp.text().catch(() => '');
+                throw new Error(`ML recusou atualizar preço direto após remover promo (${putResp.status}): ${errTxt.slice(0, 140)}`);
               }
-              throw new Error(
-                `ML não liberou nova promoção após atualizar (promo anterior R$ ${prevPromoPrice.toFixed(2)} restaurada — detalhe: ${errTxt.slice(0, 120)}).`
-              );
+              listing.price = proposedPrice;
+              listing.price_promo = null;
+              await syncListingPriceInDb('ml', listing.ml_item_id, { price: proposedPrice, price_promo: null });
+            } else {
+              // Se está baixando ou ajustando dentro da faixa promocional: garante pelo menos 5.0% de desconto (ML aceita exato 5.0%!)
+              if (discOffOrigPerc < 4.95) {
+                const suggestedBase = Number((proposedPrice / 0.72).toFixed(2));
+                throw new Error(
+                  `Desconto sobre o preço cheio real (De R$ ${origPrice.toFixed(2)} → R$ ${proposedPrice.toFixed(2)} = ${discOffOrigPerc.toFixed(1)}%) ficaria abaixo do mínimo de 5% exigido pelo ML. Solução: suba o preço cheio "De" para ~R$ ${suggestedBase.toFixed(2)} no ML para manter o preço riscado.`
+                );
+              }
+
+              // Evita cair em 4.99% por arredondamento de centavo (garante <= origPrice * 0.95)
+              const safeDealPrice = Math.min(proposedPrice, Number((origPrice * 0.95).toFixed(2)));
+
+              await fetch(`${ML_API_BASE}/seller-promotions/items/${itemUrlEnc}?${delQs.toString()}`, {
+                method: 'DELETE',
+                headers: mlHeaders
+              });
+              await sleep(3500);
+
+              let postResp = await postPriceDiscount(safeDealPrice);
+              let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+
+              // Retry até 3x aguardando o ML reindexar o anúncio como candidate após o DELETE
+              for (let retryN = 1; retryN <= 3 && !postResp.ok && /no candidates found|invalid|conflict|locked/i.test(errTxt); retryN++) {
+                await sleep(3500);
+                postResp = await postPriceDiscount(safeDealPrice);
+                errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+              }
+
+              if (!postResp.ok) {
+                // ROLLBACK DE SEGURANÇA: tenta restaurar o preço promocional anterior para NUNCA deixar o anúncio sem promoção!
+                if (prevPromoPrice > 0) {
+                  await sleep(2500);
+                  await postPriceDiscount(prevPromoPrice).catch(() => {});
+                }
+                throw new Error(
+                  `ML não liberou nova promoção após atualizar (tente aplicar R$ ${safeDealPrice.toFixed(2)} na Central de Promoções — detalhe: ${errTxt.slice(0, 120)}).`
+                );
+              }
+              listing.price = origPrice;
+              listing.price_promo = safeDealPrice;
+              await syncListingPriceInDb('ml', listing.ml_item_id, { price: origPrice, price_promo: safeDealPrice });
             }
-            listing.price = origPrice;
-            listing.price_promo = proposedPrice;
-            await syncListingPriceInDb('ml', listing.ml_item_id, { price: origPrice, price_promo: proposedPrice });
           }
         } else if (ch === 'shopee' && shopeeToken?.access_token) {
           if (!activeShopeeDiscountId) {
