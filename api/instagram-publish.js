@@ -107,18 +107,20 @@ async function graphFetch(path, { method = 'GET', params = {} } = {}) {
 
 async function waitContainerReady(containerId, accessToken, maxWaitMs = 20000) {
   const started = Date.now();
+  let lastStatus = '';
   while (Date.now() - started < maxWaitMs) {
     const st = await graphFetch(`/${containerId}`, {
       method: 'GET',
       params: { fields: 'status_code,status', access_token: accessToken },
     });
-    if (st.status_code === 'FINISHED' || !st.status_code) return true;
+    lastStatus = st.status_code || '';
+    if (st.status_code === 'FINISHED' || !st.status_code) return { ready: true, statusCode: lastStatus };
     if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED') {
       throw new Error(`Instagram rejeitou a mídia (${st.status_code}): ${st.status || 'verifique formato/URL pública da imagem ou vídeo'}`);
     }
-    await new Promise((r) => setTimeout(r, 2500));
+    await new Promise((r) => setTimeout(r, 3000));
   }
-  return true;
+  return { ready: false, statusCode: lastStatus || 'IN_PROGRESS' };
 }
 
 export async function publishToInstagram({ igAccountId, igAccessToken, postType = 'feed', caption = '', mediaUrls = [] }) {
@@ -136,20 +138,26 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
   let creationId = null;
 
   if (postType === 'reels') {
+    const videoUrl = urls.find((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u)) || '';
+    if (!videoUrl) {
+      throw new Error(
+        'Este post está marcado como REELS, mas contém apenas fotos (.jpg/.png) e nenhum vídeo (.mp4). Clique em Editar para anexar o vídeo do Reels ou mude o formato para Carrossel / Feed.'
+      );
+    }
     const container = await graphFetch(`/${accountId}/media`, {
       method: 'POST',
       params: {
         media_type: 'REELS',
-        video_url: urls[0],
+        video_url: videoUrl,
         caption,
         share_to_feed: 'true',
         access_token: token,
       },
     });
     creationId = container.id;
-    await waitContainerReady(creationId, token, 25000);
+    await waitContainerReady(creationId, token, 45000);
   } else if (postType === 'story') {
-    const isVideo = /\.(mp4|mov|webm)(\?|$)/i.test(urls[0]);
+    const isVideo = /\.(mp4|mov|m4v|webm)(\?|$)/i.test(urls[0]);
     const container = await graphFetch(`/${accountId}/media`, {
       method: 'POST',
       params: {
@@ -159,7 +167,7 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
       },
     });
     creationId = container.id;
-    await waitContainerReady(creationId, token, isVideo ? 25000 : 12000);
+    await waitContainerReady(creationId, token, isVideo ? 40000 : 12000);
   } else if ((postType === 'carousel' || postType === 'feed') && urls.length >= 2) {
     const childIds = [];
     for (const imgUrl of urls.slice(0, 10)) {
@@ -171,7 +179,7 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
           access_token: token,
         },
       });
-      await waitContainerReady(child.id, token, 12000);
+      await waitContainerReady(child.id, token, 15000);
       childIds.push(child.id);
     }
     const parent = await graphFetch(`/${accountId}/media`, {
@@ -184,7 +192,7 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
       },
     });
     creationId = parent.id;
-    await waitContainerReady(creationId, token, 15000);
+    await waitContainerReady(creationId, token, 20000);
   } else {
     const container = await graphFetch(`/${accountId}/media`, {
       method: 'POST',
@@ -195,16 +203,31 @@ export async function publishToInstagram({ igAccountId, igAccessToken, postType 
       },
     });
     creationId = container.id;
-    await waitContainerReady(creationId, token, 12000);
+    await waitContainerReady(creationId, token, 15000);
   }
 
-  const published = await graphFetch(`/${accountId}/media_publish`, {
-    method: 'POST',
-    params: {
-      creation_id: creationId,
-      access_token: token,
-    },
-  });
+  let published = null;
+  let lastPubErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      published = await graphFetch(`/${accountId}/media_publish`, {
+        method: 'POST',
+        params: {
+          creation_id: creationId,
+          access_token: token,
+        },
+      });
+      break;
+    } catch (pubErr) {
+      lastPubErr = pubErr;
+      if (attempt < 3 && /not ready|n[ãa]o est[áa] pronta|aguarde|wait/i.test(pubErr?.message || '')) {
+        await new Promise((r) => setTimeout(r, 4000));
+        continue;
+      }
+      throw pubErr;
+    }
+  }
+  if (!published) throw lastPubErr || new Error('Falha ao finalizar publicação no Instagram.');
 
   let permalink = null;
   try {
