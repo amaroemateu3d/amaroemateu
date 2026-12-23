@@ -1,4 +1,5 @@
 import { useState, useEffect, Fragment } from 'react';
+import { Link } from 'react-router-dom';
 import { getResultados, parseNumber, getCustoUnitario, getUnitProductionTime, formatTime } from '../utils/financeCalculators';
 import { Settings, Save, X, Printer, CheckCircle2, RefreshCw, Loader, ShoppingBag, Link2 } from 'lucide-react';
 import { fetchMlPaidOrdersForMonth, parseFtTargetKey, fetchStoredMlListings, syncListingsFromML } from '../services/mercadolivre';
@@ -2416,7 +2417,7 @@ export default function Vendas() {
                               {hasVars && (
                                 <button
                                   type="button"
-                                  onClick={() => toggleFtVars(baseFt.indiceFt)}
+                                  onClick={(e) => { e.stopPropagation(); toggleFtVars(baseFt.indiceFt); }}
                                   style={{
                                     fontSize: '0.68rem',
                                     padding: '1px 7px',
@@ -2435,6 +2436,26 @@ export default function Vendas() {
                                   🎨 {variacoes.length} var. {varsExpanded ? '▴' : '▾'}
                                 </button>
                               )}
+                              <Link
+                                to={`/gerador-anuncios?mode=edit&ft=${encodeURIComponent(baseFt.indiceFt)}`}
+                                onClick={(e) => e.stopPropagation()}
+                                style={{
+                                  fontSize: '0.66rem',
+                                  padding: '1px 7px',
+                                  borderRadius: '999px',
+                                  border: '1px solid rgba(16, 185, 129, 0.42)',
+                                  background: 'rgba(16, 185, 129, 0.12)',
+                                  color: '#047857',
+                                  fontWeight: 800,
+                                  textDecoration: 'none',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '3px',
+                                }}
+                                title="Editar fotos com IA, foto de medidas, título e descrição deste produto (ML, Shopee e Site)"
+                              >
+                                ✏️ Editar Fotos/Anúncio
+                              </Link>
                             </div>
                             {activeChannel === 'site' && (
                               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '2px' }}>

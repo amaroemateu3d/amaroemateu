@@ -1,5 +1,7 @@
+import crypto from 'crypto';
+
 // ============================================================================
-// GERADOR DE ANÚNCIOS COM IA (MERCADO LIVRE, SHOPEE & SITE OFICIAL — AM3D)
+// GERADOR & EDITOR DE ANÚNCIOS COM IA (MERCADO LIVRE, SHOPEE & SITE OFICIAL — AM3D)
 // Ações suportadas via POST /api/listing-generator:
 //   - generate_marketplace_photo : cria foto 1:1 (Capa Fundo Branco ML, Ambientada, Close, Presente) via Gemini Image / Nano Banana
 //   - recolor_marketplace_photo  : clona 1 foto pronta mantendo 100% do cenário/ângulo/luz e trocando APENAS a cor da peça p/ nova variação!
@@ -8,6 +10,11 @@
 //   - predict_ml_category        : consulta o Preditor Oficial do ML + verifica suporte a variação de cor + atributos obrigatórios
 //   - get_ml_category_meta       : consulta caminho, suporte a variação de cor e atributos obrigatórios de uma categoria específica
 //   - publish_ml_item            : cria anúncio no Mercado Livre (simples OU Família multi-cor no modelo user_product_seller) + vincula na FT
+//   - apply_ml_discount          : aplica PRICE_DISCOUNT em MLBs recém-criados
+//   - fetch_ml_item_details      : lê fotos, título, descrição, atributos, vendas e trava de título de 1 ou mais MLBs ao vivo
+//   - update_ml_item             : edita ao vivo fotos, descrição, título (se liberado) e atributos em 1 ou mais MLBs
+//   - fetch_shopee_item_details  : lê fotos (image_id + url), título, descrição e variações de itens na Shopee ao vivo
+//   - update_shopee_item         : sobe novas fotos (media_space/upload_image) e edita fotos, título e descrição na Shopee ao vivo
 // ============================================================================
 
 const ALLOWED_IMG_HOSTS = [
@@ -1207,6 +1214,525 @@ Retorne EXCLUSIVAMENTE JSON válido:
         ok: true,
         appliedCount: results.filter((r) => r.applied).length,
         results,
+      });
+    }
+
+    // =========================================================================
+    // HELPER INTERNO SHOPEE API v2 (HMAC-SHA256 + MULTIPART UPLOAD)
+    // =========================================================================
+    const buildShopeeSignedUrl = ({ apiPath, accessToken, shopId, partnerId, partnerKey, isTest = false, query = {}, publicSign = false }) => {
+      const pid = String(partnerId || process.env.VITE_SHOPEE_PARTNER_ID || process.env.SHOPEE_PARTNER_ID || '2053326').trim();
+      const pkey = String(partnerKey || process.env.VITE_SHOPEE_PARTNER_KEY || process.env.SHOPEE_PARTNER_KEY || '').trim();
+      if (!pid || !pkey) throw new Error('Credenciais Partner ID / Key da Shopee não configuradas.');
+      const host = isTest ? 'partner.test-stable.shopeemobile.com' : 'partner.shopeemobile.com';
+      const ts = Math.floor(Date.now() / 1000);
+      const cleanPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+      const baseString = publicSign
+        ? `${pid}${cleanPath}${ts}`
+        : `${pid}${cleanPath}${ts}${accessToken || ''}${shopId || ''}`;
+      const sign = crypto.createHmac('sha256', pkey).update(baseString).digest('hex');
+      const u = new URL(`https://${host}${cleanPath}`);
+      u.searchParams.set('partner_id', pid);
+      u.searchParams.set('timestamp', String(ts));
+      u.searchParams.set('sign', sign);
+      if (!publicSign && accessToken) u.searchParams.set('access_token', String(accessToken));
+      if (!publicSign && shopId) u.searchParams.set('shop_id', String(shopId));
+      Object.entries(query || {}).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) u.searchParams.set(k, String(v));
+      });
+      return u.toString();
+    };
+
+    const callShopeeJson = async ({ apiPath, method = 'GET', query = {}, payload = null, accessToken, shopId, partnerId, partnerKey, isTest = false }) => {
+      const url = buildShopeeSignedUrl({ apiPath, accessToken, shopId, partnerId, partnerKey, isTest, query });
+      const opts = {
+        method,
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      };
+      if (payload && method !== 'GET') opts.body = JSON.stringify(payload);
+      const r = await fetch(url, opts);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || (d?.error && d.error !== '')) {
+        throw new Error(d?.message || d?.error || `Erro Shopee HTTP ${r.status}`);
+      }
+      return d;
+    };
+
+    const uploadImageUrlToShopee = async ({ imageUrl, accessToken, shopId, partnerId, partnerKey, isTest = false }) => {
+      const u = new URL(imageUrl);
+      if (!isAllowedHost(u.hostname)) {
+        throw new Error(`Domínio de imagem não permitido para upload Shopee: ${u.hostname}`);
+      }
+      const imgResp = await fetch(imageUrl);
+      if (!imgResp.ok) throw new Error(`Falha ao baixar imagem (${imgResp.status}) para subir na Shopee.`);
+      const mime = (imgResp.headers.get('content-type') || 'image/jpeg').split(';')[0].toLowerCase();
+      const safeMime = ['image/jpeg', 'image/png', 'image/webp'].includes(mime) ? mime : 'image/jpeg';
+      const ext = safeMime.includes('png') ? 'png' : safeMime.includes('webp') ? 'webp' : 'jpg';
+      const imgBuf = Buffer.from(await imgResp.arrayBuffer());
+
+      const attemptUpload = async (usePublicSign) => {
+        const upUrl = buildShopeeSignedUrl({
+          apiPath: '/api/v2/media_space/upload_image',
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+          publicSign: usePublicSign,
+        });
+        const form = new FormData();
+        form.append('image', new Blob([imgBuf], { type: safeMime }), `am3d_${Date.now()}.${ext}`);
+        form.append('scene', 'normal');
+        const r = await fetch(upUrl, { method: 'POST', body: form });
+        const d = await r.json().catch(() => ({}));
+        return { ok: r.ok && (!d?.error || d.error === ''), status: r.status, data: d };
+      };
+
+      let resUp = await attemptUpload(false);
+      if (!resUp.ok && String(resUp.data?.error || '').toLowerCase().includes('sign')) {
+        resUp = await attemptUpload(true);
+      }
+      const imageId = resUp.data?.response?.image_info?.image_id || '';
+      if (!resUp.ok || !imageId) {
+        throw new Error(resUp.data?.message || resUp.data?.error || `Falha ao enviar foto para a Shopee (HTTP ${resUp.status}).`);
+      }
+      return {
+        imageId,
+        imageUrl: resUp.data?.response?.image_info?.image_url_list?.[0]?.image_url || imageUrl,
+      };
+    };
+
+    // =========================================================================
+    // 7. LER DADOS AO VIVO DE 1 OU MAIS ANÚNCIOS EXISTENTES NO MERCADO LIVRE
+    // =========================================================================
+    if (action === 'fetch_ml_item_details') {
+      const { accessToken = '', itemIds = [] } = body;
+      if (!accessToken) return res.status(400).json({ ok: false, error: 'Token do Mercado Livre não informado.' });
+      const ids = (Array.isArray(itemIds) ? itemIds : []).map((x) => String(x || '').trim()).filter(Boolean);
+      if (ids.length === 0) return res.status(400).json({ ok: false, error: 'Informe ao menos 1 MLB para carregar.' });
+
+      const mlHeaders = { Authorization: `Bearer ${accessToken}` };
+
+      const items = await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const [itemResp, descResp] = await Promise.all([
+              fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(id)}`, { headers: mlHeaders }),
+              fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(id)}/description`, { headers: mlHeaders }),
+            ]);
+            const item = await itemResp.json().catch(() => ({}));
+            const desc = descResp.ok ? await descResp.json().catch(() => ({})) : {};
+            if (!itemResp.ok || !item?.id) {
+              return { ok: false, id, error: item?.message || `HTTP ${itemResp.status}` };
+            }
+            const attrs = Array.isArray(item.attributes) ? item.attributes : [];
+            const getAttr = (attrId) => attrs.find((a) => a?.id === attrId)?.value_name || '';
+            const color = formatColorName(getAttr('COLOR') || getAttr('MAIN_COLOR') || '');
+            const soldQty = Number(item.sold_quantity || 0);
+            const isCatalog = Boolean(item.catalog_listing);
+            const pictures = (Array.isArray(item.pictures) ? item.pictures : []).map((p) => ({
+              id: p.id || '',
+              url: p.secure_url || p.url || '',
+              size: p.size || '',
+            })).filter((p) => Boolean(p.url));
+
+            return {
+              ok: true,
+              id: item.id,
+              title: item.title || '',
+              family_name: item.family_name || '',
+              family_id: item.family_id || null,
+              status: item.status || '',
+              category_id: item.category_id || '',
+              price: Number(item.price || 0),
+              original_price: Number(item.original_price || 0),
+              available_quantity: Number(item.available_quantity || 0),
+              sold_quantity: soldQty,
+              catalog_listing: isCatalog,
+              canEditTitle: soldQty === 0 && !isCatalog,
+              listing_type_id: item.listing_type_id || 'gold_special',
+              permalink: item.permalink || `https://produto.mercadolivre.com.br/${item.id}`,
+              description: desc?.plain_text || '',
+              color,
+              sku: getAttr('SELLER_SKU') || item.seller_custom_field || '',
+              pictures,
+              attributes: {
+                brand: getAttr('BRAND') || 'A&M 3D',
+                model: getAttr('MODEL') || '',
+                material: getAttr('MATERIAL') || 'PLA',
+                color,
+              },
+            };
+          } catch (err) {
+            return { ok: false, id, error: err?.message || String(err) };
+          }
+        })
+      );
+
+      const firstOk = items.find((x) => x.ok);
+      const categoryMeta = firstOk?.category_id
+        ? await fetchMlCategoryMeta(firstOk.category_id, mlHeaders)
+        : null;
+
+      return res.status(200).json({ ok: true, items, categoryMeta });
+    }
+
+    // =========================================================================
+    // 8. ATUALIZAR ANÚNCIOS EXISTENTES NO MERCADO LIVRE (FOTOS, DESCRIÇÃO, TÍTULO, ATRIBUTOS)
+    // =========================================================================
+    if (action === 'update_ml_item') {
+      const { accessToken = '', updates = [] } = body;
+      if (!accessToken) return res.status(400).json({ ok: false, error: 'Token do Mercado Livre não informado.' });
+      const list = Array.isArray(updates) ? updates : [];
+      if (list.length === 0) return res.status(400).json({ ok: false, error: 'Nenhum anúncio informado para atualizar.' });
+
+      const mlHeaders = {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      };
+
+      const results = [];
+      for (const u of list) {
+        const itemId = String(u?.itemId || '').trim();
+        if (!itemId) continue;
+        const warnings = [];
+        const updatedFields = [];
+
+        try {
+          // Consulta estado ao vivo para garantir trava segura de título/catálogo
+          const curResp = await fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(itemId)}`, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          });
+          const curItem = curResp.ok ? await curResp.json().catch(() => ({})) : {};
+          const soldQty = Number(curItem?.sold_quantity || 0);
+          const isCatalog = Boolean(curItem?.catalog_listing);
+
+          const putPayload = {};
+
+          if (u.updatePhotos && Array.isArray(u.pictures) && u.pictures.length > 0) {
+            putPayload.pictures = u.pictures
+              .slice(0, 10)
+              .map((p) => {
+                if (typeof p === 'string') return { source: p.trim() };
+                if (p?.mlPicId) return { id: String(p.mlPicId).trim() };
+                if (p?.url || p?.source) return { source: String(p.url || p.source).trim() };
+                return null;
+              })
+              .filter(Boolean);
+          }
+
+          if (u.updateTitle && String(u.title || '').trim()) {
+            if (soldQty > 0 || isCatalog) {
+              warnings.push(
+                isCatalog
+                  ? 'Título mantido (anúncio de Catálogo não permite mudar título).'
+                  : `Título mantido (travado pelo ML pois o anúncio já possui ${soldQty} venda(s)).`
+              );
+            } else {
+              putPayload.title = clampTitle(u.title, 60);
+            }
+          }
+
+          if (u.updateAttributes && u.attributes && typeof u.attributes === 'object') {
+            const safeAttrs = [];
+            if (u.attributes.brand) safeAttrs.push({ id: 'BRAND', value_name: String(u.attributes.brand).trim() });
+            if (u.attributes.model) safeAttrs.push({ id: 'MODEL', value_name: String(u.attributes.model).trim() });
+            if (u.attributes.material) safeAttrs.push({ id: 'MATERIAL', value_name: String(u.attributes.material).trim() });
+            if (safeAttrs.length > 0) putPayload.attributes = safeAttrs;
+          }
+
+          let latestThumb = curItem?.secure_thumbnail || curItem?.thumbnail || '';
+
+          if (Object.keys(putPayload).length > 0) {
+            let putResp = await fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(itemId)}`, {
+              method: 'PUT',
+              headers: mlHeaders,
+              body: JSON.stringify(putPayload),
+            });
+            let putData = await putResp.json().catch(() => ({}));
+
+            // Se o ML recusar title (ex.: User Products / family_name ou trava de título), tenta salvar as fotos/atributos sem perder a operação!
+            if (!putResp.ok && putPayload.title) {
+              const errStr = JSON.stringify(putData || {}).toLowerCase();
+              if (errStr.includes('title') || errStr.includes('family_name') || errStr.includes('not_modifiable')) {
+                const retryPayload = { ...putPayload };
+                delete retryPayload.title;
+                warnings.push('Título mantido pelo ML (modelo Família/User Products ou regra do anúncio); demais campos atualizados.');
+                if (Object.keys(retryPayload).length > 0) {
+                  putResp = await fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(itemId)}`, {
+                    method: 'PUT',
+                    headers: mlHeaders,
+                    body: JSON.stringify(retryPayload),
+                  });
+                  putData = await putResp.json().catch(() => ({}));
+                } else {
+                  putResp = { ok: true };
+                }
+              }
+            }
+
+            if (!putResp.ok) {
+              const causes = Array.isArray(putData?.cause)
+                ? putData.cause.map((c) => c.message || c.code).filter(Boolean).join(' | ')
+                : '';
+              throw new Error(`${putData?.message || `HTTP ${putResp.status}`}${causes ? ` — ${causes}` : ''}`);
+            }
+
+            if (putPayload.pictures) updatedFields.push(`fotos (${putPayload.pictures.length})`);
+            if (putPayload.title && !warnings.some((w) => w.includes('Título mantido'))) updatedFields.push('título');
+            if (putPayload.attributes) updatedFields.push('atributos');
+            if (putData?.secure_thumbnail || putData?.thumbnail) {
+              latestThumb = putData.secure_thumbnail || putData.thumbnail;
+            }
+          }
+
+          if (u.updateDescription && String(u.description || '').trim()) {
+            const descResp = await fetch(`https://api.mercadolibre.com/items/${encodeURIComponent(itemId)}/description`, {
+              method: 'PUT',
+              headers: mlHeaders,
+              body: JSON.stringify({ plain_text: String(u.description).trim() }),
+            });
+            if (!descResp.ok) {
+              const descErr = await descResp.json().catch(() => ({}));
+              warnings.push(`Descrição não atualizada: ${descErr?.message || `HTTP ${descResp.status}`}`);
+            } else {
+              updatedFields.push('descrição');
+            }
+          }
+
+          results.push({
+            ok: true,
+            itemId,
+            updatedFields,
+            warnings,
+            thumbnail: latestThumb,
+          });
+        } catch (err) {
+          results.push({
+            ok: false,
+            itemId,
+            updatedFields,
+            warnings,
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      return res.status(200).json({
+        ok: results.some((r) => r.ok),
+        updatedCount: results.filter((r) => r.ok).length,
+        results,
+      });
+    }
+
+    // =========================================================================
+    // 9. LER DADOS AO VIVO DE ANÚNCIOS EXISTENTES NA SHOPEE
+    // =========================================================================
+    if (action === 'fetch_shopee_item_details') {
+      const { accessToken = '', shopId = '', partnerId = '', partnerKey = '', isTest = false, itemIds = [] } = body;
+      if (!accessToken || !shopId) {
+        return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
+      }
+      const ids = (Array.isArray(itemIds) ? itemIds : [])
+        .map((x) => String(x || '').replace(/\D/g, ''))
+        .filter(Boolean);
+      if (ids.length === 0) return res.status(400).json({ ok: false, error: 'Informe ao menos 1 item_id da Shopee.' });
+
+      const baseInfo = await callShopeeJson({
+        apiPath: '/api/v2/product/get_item_base_info',
+        method: 'GET',
+        query: {
+          item_id_list: ids.join(','),
+          need_tax_info: 'false',
+          need_complaint_policy: 'false',
+        },
+        accessToken,
+        shopId,
+        partnerId,
+        partnerKey,
+        isTest,
+      });
+
+      const rawList = Array.isArray(baseInfo?.response?.item_list) ? baseInfo.response.item_list : [];
+      const items = await Promise.all(
+        rawList.map(async (it) => {
+          const imgIds = Array.isArray(it?.image?.image_id_list) ? it.image.image_id_list : [];
+          const imgUrls = Array.isArray(it?.image?.image_url_list) ? it.image.image_url_list : [];
+          const pictures = imgUrls.map((url, idx) => ({
+            id: imgIds[idx] || '',
+            url,
+          })).filter((p) => Boolean(p.url));
+
+          let descText = String(it?.description || '').trim();
+          if (!descText && Array.isArray(it?.description_info?.extended_description?.field_list)) {
+            descText = it.description_info.extended_description.field_list
+              .filter((f) => f?.field_type === 'text' && f?.text)
+              .map((f) => String(f.text).trim())
+              .join('\n\n');
+          }
+
+          let tierVariations = [];
+          try {
+            const modRes = await callShopeeJson({
+              apiPath: '/api/v2/product/get_model_list',
+              method: 'GET',
+              query: { item_id: String(it.item_id) },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            });
+            tierVariations = Array.isArray(modRes?.response?.tier_variation) ? modRes.response.tier_variation : [];
+          } catch {
+            // item simples sem variações
+          }
+
+          return {
+            ok: true,
+            item_id: String(it.item_id),
+            item_name: it.item_name || '',
+            description: descText,
+            description_type: it.description_type || 'normal',
+            item_status: it.item_status || '',
+            category_id: it.category_id || '',
+            pictures,
+            tierVariations,
+          };
+        })
+      );
+
+      return res.status(200).json({ ok: true, items });
+    }
+
+    // =========================================================================
+    // 10. ATUALIZAR ANÚNCIO EXISTENTE NA SHOPEE (UPLOAD DE FOTOS + UPDATE_ITEM)
+    // =========================================================================
+    if (action === 'update_shopee_item') {
+      const {
+        accessToken = '',
+        shopId = '',
+        partnerId = '',
+        partnerKey = '',
+        isTest = false,
+        itemId = '',
+        title = '',
+        description = '',
+        descriptionType = 'normal',
+        pictures = [], // [{ shopeeImageId?, url }]
+        updatePhotos = false,
+        updateTitle = false,
+        updateDescription = false,
+      } = body;
+
+      if (!accessToken || !shopId) {
+        return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
+      }
+      const numItemId = Number(String(itemId || '').replace(/\D/g, ''));
+      if (!numItemId) return res.status(400).json({ ok: false, error: 'ID do anúncio Shopee inválido.' });
+
+      const updatedFields = [];
+      const payload = { item_id: numItemId };
+      let uploadedFirstUrl = '';
+
+      if (updatePhotos && Array.isArray(pictures) && pictures.length > 0) {
+        const finalImageIds = [];
+        for (const p of pictures.slice(0, 9)) {
+          if (p?.shopeeImageId) {
+            finalImageIds.push(String(p.shopeeImageId).trim());
+            if (!uploadedFirstUrl && p.url) uploadedFirstUrl = p.url;
+          } else if (p?.url) {
+            const up = await uploadImageUrlToShopee({
+              imageUrl: String(p.url).trim(),
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            });
+            finalImageIds.push(up.imageId);
+            if (!uploadedFirstUrl) uploadedFirstUrl = up.imageUrl || p.url;
+          }
+        }
+        if (finalImageIds.length === 0) {
+          return res.status(400).json({ ok: false, error: 'Nenhuma foto válida para enviar à Shopee.' });
+        }
+        payload.image = { image_id_list: finalImageIds };
+        updatedFields.push(`fotos (${finalImageIds.length})`);
+      }
+
+      if (updateTitle && String(title || '').trim()) {
+        payload.item_name = clampTitle(title, 120);
+        updatedFields.push('título');
+      }
+
+      const cleanDesc = String(description || '').trim();
+      if (updateDescription && cleanDesc) {
+        if (descriptionType === 'extended') {
+          payload.description_type = 'extended';
+          payload.description_info = {
+            extended_description: {
+              field_list: [{ field_type: 'text', text: cleanDesc }],
+            },
+          };
+        } else {
+          payload.description = cleanDesc;
+        }
+        updatedFields.push('descrição');
+      }
+
+      if (updatedFields.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Selecione ao menos 1 campo (fotos, título ou descrição) para atualizar na Shopee.' });
+      }
+
+      try {
+        await callShopeeJson({
+          apiPath: '/api/v2/product/update_item',
+          method: 'POST',
+          payload,
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        });
+      } catch (err) {
+        // Fallback se Shopee exigir formato extended/normal oposto para descrição
+        if (updateDescription && String(err?.message || '').toLowerCase().includes('description')) {
+          const retryPayload = { ...payload };
+          if (retryPayload.description_type === 'extended') {
+            delete retryPayload.description_type;
+            delete retryPayload.description_info;
+            retryPayload.description = cleanDesc;
+          } else {
+            delete retryPayload.description;
+            retryPayload.description_type = 'extended';
+            retryPayload.description_info = {
+              extended_description: {
+                field_list: [{ field_type: 'text', text: cleanDesc }],
+              },
+            };
+          }
+          await callShopeeJson({
+            apiPath: '/api/v2/product/update_item',
+            method: 'POST',
+            payload: retryPayload,
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      return res.status(200).json({
+        ok: true,
+        itemId: String(numItemId),
+        updatedFields,
+        thumbnail: uploadedFirstUrl,
       });
     }
 

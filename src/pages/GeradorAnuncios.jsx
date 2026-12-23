@@ -4,14 +4,16 @@ import {
   Sparkles, Package, Image as ImageIcon, FileText, DollarSign, Rocket,
   Search, Plus, Check, ChevronLeft, ChevronRight, ZoomIn, X, Download,
   Copy, Trash2, UploadCloud, ExternalLink, AlertCircle, CheckCircle2,
-  PauseCircle, PlayCircle, RefreshCw, Megaphone
+  PauseCircle, PlayCircle, RefreshCw, Megaphone, Edit3, Star, Lock
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import { useAuth } from '../contexts/AuthContext';
 import { getResultados, parseNumber, parseTime, formatTime } from '../utils/financeCalculators';
 import { fetchLojaCategorias } from '../services/lojaAdmin';
 import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre';
+import { getValidShopeeToken, getShopeeAppCredentials } from '../services/shopee';
 import { detectTrademarkRisk } from '../utils/radarHelpers';
+import ListingEditApplyPanel from '../components/ads/ListingEditApplyPanel';
 import {
   generateDimensionsInfographic,
   normalizeToSquareMarketplaceBlob,
@@ -339,9 +341,23 @@ export default function GeradorAnuncios() {
   const empresaId = profile?.empresa_id || DEFAULT_EMPRESA_ID;
 
   const [loading, setLoading] = useState(true);
-  const [step, setStep] = useState(1); // 1..5
+  const [editorMode, setEditorMode] = useState(() => (searchParams.get('mode') === 'edit' ? 'edit' : 'create')); // 'create' | 'edit'
+  const [step, setStep] = useState(1); // 1..5 (no modo edit: 1, 2, 3, 5)
   const [lightbox, setLightbox] = useState(null);
   const [recoveredBanner, setRecoveredBanner] = useState('');
+
+  // Modo Editar Anúncio Existente (estado ao vivo ML + Shopee + Site)
+  const [editChannelFilter, setEditChannelFilter] = useState('announced'); // 'announced' | 'ml' | 'shopee' | 'site'
+  const [loadingLiveListings, setLoadingLiveListings] = useState(false);
+  const [liveLoadWarning, setLiveLoadWarning] = useState('');
+  const [liveMlItems, setLiveMlItems] = useState([]);
+  const [liveShopeeItems, setLiveShopeeItems] = useState([]);
+  const [liveInitialSnapshot, setLiveInitialSnapshot] = useState(null);
+  const [editTargets, setEditTargets] = useState({ ml: true, shopee: true, site: true });
+  const [editFields, setEditFields] = useState({ photos: true, title: false, description: false, attributes: false });
+  const [applyingEdits, setApplyingEdits] = useState(false);
+  const [editApplyProgress, setEditApplyProgress] = useState('');
+  const [editApplyResults, setEditApplyResults] = useState([]);
 
   // Dados carregados do Supabase
   const [ftsList, setFtsList] = useState([]);
@@ -497,7 +513,7 @@ export default function GeradorAnuncios() {
           .order('id', { ascending: true }),
         supabase
           .from('marketplace_listings')
-          .select('platform, ml_item_id, ft_id, status, thumbnail_url, variations')
+          .select('platform, ml_item_id, ft_id, status, title, price, permalink, thumbnail_url, variations')
           .eq('empresa_id', empresaId),
         supabase.from('ecommerce_overrides').select('channel_id, ft_id, settings'),
         supabase.from('ecommerce_channel_defaults').select('channel_id, settings'),
@@ -537,12 +553,40 @@ export default function GeradorAnuncios() {
       setChannelDefaults(defs);
       setGeminiApiKey(String(defs.marketing_config?.geminiApiKey || '').trim());
 
-      // Se veio ?ft=FT-XXX pela URL (ou existe último rascunho ativo), já restaura automaticamente!
-      const urlFt = searchParams.get('ft') || localStorage.getItem('am3d_gerador_last_ft') || '';
-      if (urlFt) {
+      // Se veio ?mode=edit&ft=FT-XXX (ou ?mode=edit&ml=MLB... / &shopee=...) pela URL, abre direto o Editor Ao Vivo!
+      const urlMode = searchParams.get('mode') || '';
+      const urlMl = searchParams.get('ml') || '';
+      const urlShopee = searchParams.get('shopee') || '';
+      const rawListings = listRes.data || [];
+
+      let urlFt = searchParams.get('ft') || '';
+      if (!urlFt && (urlMl || urlShopee)) {
+        const targetId = String(urlMl || urlShopee).trim();
+        const hit = rawListings.find((l) => String(l.ml_item_id || '').trim() === targetId);
+        if (hit) {
+          const baseFt = String(hit.ft_id || '').split('__var__')[0].trim()
+            || (Array.isArray(hit.variations) ? String(hit.variations.find((v) => v?.ft_id)?.ft_id || '').split('__var__')[0].trim() : '');
+          if (baseFt) urlFt = baseFt;
+        }
+      }
+
+      if (urlMode === 'edit' && urlFt) {
+        setEditorMode('edit');
         const found = fts.find((f) => f.id === urlFt);
         if (found) {
-          hydrateFromFt(found, ovMap, listRes.data || [], defs);
+          setLoading(false);
+          handleLoadLiveListingsForEdit(found, ovMap, rawListings, defs, urlMl || urlShopee);
+          return;
+        }
+      } else if (urlMode === 'edit') {
+        setEditorMode('edit');
+      } else {
+        const lastFt = urlFt || localStorage.getItem('am3d_gerador_last_ft') || '';
+        if (lastFt) {
+          const found = fts.find((f) => f.id === lastFt);
+          if (found) {
+            hydrateFromFt(found, ovMap, rawListings, defs);
+          }
         }
       }
     } catch (err) {
@@ -556,24 +600,44 @@ export default function GeradorAnuncios() {
     loadInitialData();
   }, [empresaId]);
 
-  // Mapeia em quais canais cada FT já está anunciada
+  // Mapeia em quais canais cada FT já está anunciada (incluindo listas de IDs ML & Shopee para edição ao vivo!)
   const channelPresenceByFt = useMemo(() => {
     const map = {};
     const ensure = (id) => {
-      if (!map[id]) map[id] = { site: false, ml: false, shopee: false };
+      if (!map[id]) map[id] = { site: false, ml: false, shopee: false, mlIds: [], shopeeIds: [], thumb: '' };
       return map[id];
     };
     Object.entries(overridesMap.site || {}).forEach(([ftId, st]) => {
-      if (st?.cadastrado) ensure(ftId).site = true;
+      if (st?.cadastrado) {
+        const entry = ensure(ftId);
+        entry.site = true;
+        if (!entry.thumb && Array.isArray(st.fotosLoja) && st.fotosLoja[0]) entry.thumb = st.fotosLoja[0];
+      }
     });
     listingsList.forEach((l) => {
-      if (l.status !== 'active' && l.status !== 'NORMAL') return;
+      const st = String(l.status || '');
+      const isLiveOrPaused = ['active', 'paused', 'under_review', 'NORMAL', 'UNLIST'].includes(st);
+      if (!isLiveOrPaused) return;
+      const isShp = l.platform === 'shopee';
+      const itemId = String(l.ml_item_id || '').trim();
+      const register = (ftKey) => {
+        if (!ftKey) return;
+        const entry = ensure(ftKey);
+        if (st === 'active' || st === 'NORMAL') {
+          entry[isShp ? 'shopee' : 'ml'] = true;
+        }
+        if (itemId) {
+          const arr = isShp ? entry.shopeeIds : entry.mlIds;
+          if (!arr.includes(itemId)) arr.push(itemId);
+          if (!entry.thumb && l.thumbnail_url) entry.thumb = l.thumbnail_url;
+        }
+      };
       const base = String(l.ft_id || '').split('__var__')[0].trim();
-      if (base) ensure(base)[l.platform === 'shopee' ? 'shopee' : 'ml'] = true;
+      register(base);
       if (Array.isArray(l.variations)) {
         l.variations.forEach((v) => {
           const vf = String(v?.ft_id || '').split('__var__')[0].trim();
-          if (vf) ensure(vf)[l.platform === 'shopee' ? 'shopee' : 'ml'] = true;
+          register(vf);
         });
       }
     });
@@ -583,26 +647,50 @@ export default function GeradorAnuncios() {
   const ftCounts = useMemo(() => {
     let unannounced = 0;
     let noSite = 0;
+    let announced = 0;
+    let withMl = 0;
+    let withShopee = 0;
+    let withSite = 0;
     ftsList.forEach((f) => {
       const p = channelPresenceByFt[f.id] || {};
+      const hasMl = (p.mlIds?.length || 0) > 0;
+      const hasShp = (p.shopeeIds?.length || 0) > 0;
       if (!p.ml && !p.shopee) unannounced++;
       if (!p.site) noSite++;
+      if (hasMl || hasShp || p.site) announced++;
+      if (hasMl) withMl++;
+      if (hasShp) withShopee++;
+      if (p.site) withSite++;
     });
-    return { total: ftsList.length, unannounced, noSite };
+    return { total: ftsList.length, unannounced, noSite, announced, withMl, withShopee, withSite };
   }, [ftsList, channelPresenceByFt]);
 
   const filteredFts = useMemo(() => {
     const q = ftSearch.trim().toLowerCase();
     return ftsList.filter((f) => {
       const p = channelPresenceByFt[f.id] || {};
-      if (ftFilter === 'unannounced' && (p.ml || p.shopee)) return false;
-      if (ftFilter === 'no_site' && p.site) return false;
+      const hasMl = (p.mlIds?.length || 0) > 0;
+      const hasShp = (p.shopeeIds?.length || 0) > 0;
+      if (editorMode === 'edit') {
+        if (editChannelFilter === 'announced' && !hasMl && !hasShp && !p.site) return false;
+        if (editChannelFilter === 'ml' && !hasMl) return false;
+        if (editChannelFilter === 'shopee' && !hasShp) return false;
+        if (editChannelFilter === 'site' && !p.site) return false;
+      } else {
+        if (ftFilter === 'unannounced' && (p.ml || p.shopee)) return false;
+        if (ftFilter === 'no_site' && p.site) return false;
+      }
       if (q) {
-        return f.id.toLowerCase().includes(q) || f.name.toLowerCase().includes(q);
+        const matchId =
+          f.id.toLowerCase().includes(q) ||
+          f.name.toLowerCase().includes(q) ||
+          (p.mlIds || []).some((id) => id.toLowerCase().includes(q)) ||
+          (p.shopeeIds || []).some((id) => id.toLowerCase().includes(q));
+        return matchId;
       }
       return true;
     });
-  }, [ftsList, channelPresenceByFt, ftFilter, ftSearch]);
+  }, [ftsList, channelPresenceByFt, editorMode, editChannelFilter, ftFilter, ftSearch]);
 
   const selectedFtObj = useMemo(
     () => ftsList.find((f) => f.id === selectedFtId) || null,
@@ -701,7 +789,7 @@ export default function GeradorAnuncios() {
     setRecoveredBanner('');
   };
 
-  const hydrateFromFt = (ftObj, ovMapArg = overridesMap, listingsArg = listingsList, defsArg = channelDefaults) => {
+  const hydrateFromFt = (ftObj, ovMapArg = overridesMap, listingsArg = listingsList, defsArg = channelDefaults, opts = {}) => {
     if (!ftObj) return;
     setCreatingNewFt(false);
     setSelectedFtId(ftObj.id);
@@ -814,47 +902,658 @@ export default function GeradorAnuncios() {
     };
     setPricingForm(defaultPricing);
 
-    // 1) Restaura rascunho automático salvo no navegador para esta FT (se existir!)
+    // 1) Restaura rascunho automático salvo no navegador para esta FT (apenas no modo Criar Novo!)
     let restoredPhotos = [];
-    try {
-      const rawDraft = localStorage.getItem(`am3d_gerador_draft_${ftObj.id}`);
-      if (rawDraft) {
-        const draft = JSON.parse(rawDraft);
-        if (draft?.copyForm) setCopyForm((prev) => ({ ...prev, ...draft.copyForm }));
-        if (Array.isArray(draft?.mlTitleOptions)) setMlTitleOptions(draft.mlTitleOptions);
-        if (Array.isArray(draft?.shopeeTitleOptions)) setShopeeTitleOptions(draft.shopeeTitleOptions);
-        if (draft?.channelFees) setChannelFees(draft.channelFees);
-        if (draft?.pricingForm) setPricingForm((prev) => ({ ...prev, ...draft.pricingForm }));
-        if (draft?.mlCategoryQuery) setMlCategoryQuery(draft.mlCategoryQuery);
-        if (draft?.selectedMlCatId) setSelectedMlCatId(draft.selectedMlCatId);
-        if (typeof draft?.mlUseColorFamily === 'boolean') setMlUseColorFamily(draft.mlUseColorFamily);
-        if (Array.isArray(draft?.mlColorVariants) && draft.mlColorVariants.length > 0) {
-          setMlColorVariants(draft.mlColorVariants);
+    if (!opts?.skipLocalDraft) {
+      try {
+        const rawDraft = localStorage.getItem(`am3d_gerador_draft_${ftObj.id}`);
+        if (rawDraft) {
+          const draft = JSON.parse(rawDraft);
+          if (draft?.copyForm) setCopyForm((prev) => ({ ...prev, ...draft.copyForm }));
+          if (Array.isArray(draft?.mlTitleOptions)) setMlTitleOptions(draft.mlTitleOptions);
+          if (Array.isArray(draft?.shopeeTitleOptions)) setShopeeTitleOptions(draft.shopeeTitleOptions);
+          if (draft?.channelFees) setChannelFees(draft.channelFees);
+          if (draft?.pricingForm) setPricingForm((prev) => ({ ...prev, ...draft.pricingForm }));
+          if (draft?.mlCategoryQuery) setMlCategoryQuery(draft.mlCategoryQuery);
+          if (draft?.selectedMlCatId) setSelectedMlCatId(draft.selectedMlCatId);
+          if (typeof draft?.mlUseColorFamily === 'boolean') setMlUseColorFamily(draft.mlUseColorFamily);
+          if (Array.isArray(draft?.mlColorVariants) && draft.mlColorVariants.length > 0) {
+            setMlColorVariants(draft.mlColorVariants);
+          }
+          if (Array.isArray(draft?.finalPhotos) && draft.finalPhotos.length > 0) {
+            restoredPhotos = draft.finalPhotos.filter((p) => p?.publicUrl);
+            setFinalPhotos(restoredPhotos);
+          }
+          if (draft?.step && draft.step >= 2 && draft.step <= 5) {
+            setStep(draft.step);
+          }
+          setRecoveredBanner(`💾 Rascunho de ${ftObj.id} restaurado automaticamente onde você parou!`);
         }
-        if (Array.isArray(draft?.finalPhotos) && draft.finalPhotos.length > 0) {
-          restoredPhotos = draft.finalPhotos.filter((p) => p?.publicUrl);
-          setFinalPhotos(restoredPhotos);
-        }
-        if (draft?.step && draft.step >= 2 && draft.step <= 5) {
-          setStep(draft.step);
-        }
-        setRecoveredBanner(`💾 Rascunho de ${ftObj.id} restaurado automaticamente onde você parou!`);
-      }
-    } catch {}
+      } catch {}
 
-    // 2) Busca também fotos já salvas no Supabase Storage (nuvem) para esta FT!
-    fetchCloudPhotosForFt(ftObj.id).then((cloudPhotos) => {
-      if (!cloudPhotos.length) return;
-      setFinalPhotos((prev) => {
-        const seen = new Set(prev.map((p) => p.publicUrl).filter(Boolean));
-        const missing = cloudPhotos.filter((cp) => !seen.has(cp.publicUrl));
-        if (!missing.length) return prev;
-        setRecoveredBanner(
-          `☁️ ${cloudPhotos.length} foto(s) IA de ${ftObj.id} recuperadas automaticamente da nuvem!`
-        );
-        return [...prev, ...missing];
+      // 2) Busca também fotos já salvas no Supabase Storage (nuvem) para esta FT!
+      fetchCloudPhotosForFt(ftObj.id).then((cloudPhotos) => {
+        if (!cloudPhotos.length) return;
+        setFinalPhotos((prev) => {
+          const seen = new Set(prev.map((p) => p.publicUrl).filter(Boolean));
+          const missing = cloudPhotos.filter((cp) => !seen.has(cp.publicUrl));
+          if (!missing.length) return prev;
+          setRecoveredBanner(
+            `☁️ ${cloudPhotos.length} foto(s) IA de ${ftObj.id} recuperadas automaticamente da nuvem!`
+          );
+          return [...prev, ...missing];
+        });
       });
-    });
+    }
+  };
+
+  // =========================================================================
+  // MODO EDITAR EXISTENTE: CARREGA DADOS AO VIVO DE ML, SHOPEE E SITE
+  // =========================================================================
+  const handleLoadLiveListingsForEdit = async (
+    ftObj,
+    ovMapArg = overridesMap,
+    listingsArg = listingsList,
+    defsArg = channelDefaults,
+    focusItemId = ''
+  ) => {
+    if (!ftObj) return;
+    setEditorMode('edit');
+    hydrateFromFt(ftObj, ovMapArg, listingsArg, defsArg, { skipLocalDraft: true });
+    setSearchParams({ mode: 'edit', ft: ftObj.id });
+    setLoadingLiveListings(true);
+    setLiveLoadWarning('');
+    setEditApplyResults([]);
+
+    try {
+      const mlIds = [];
+      const shopeeIds = [];
+      (listingsArg || []).forEach((l) => {
+        const st = String(l.status || '');
+        if (!['active', 'paused', 'under_review', 'NORMAL', 'UNLIST'].includes(st)) return;
+        const baseFt = String(l.ft_id || '').split('__var__')[0].trim();
+        const inVars = Array.isArray(l.variations)
+          && l.variations.some((v) => String(v?.ft_id || '').split('__var__')[0].trim() === ftObj.id);
+        if (baseFt !== ftObj.id && !inVars) return;
+        const id = String(l.ml_item_id || '').trim();
+        if (!id) return;
+        if (l.platform === 'shopee') {
+          if (!shopeeIds.includes(id)) shopeeIds.push(id);
+        } else {
+          if (!mlIds.includes(id)) mlIds.push(id);
+        }
+      });
+
+      const warnings = [];
+      let fetchedMl = [];
+      let fetchedMlCatMeta = null;
+      let fetchedShopee = [];
+
+      const tasks = [];
+
+      if (mlIds.length > 0) {
+        tasks.push(
+          (async () => {
+            try {
+              const tokObj = await getValidMlToken(empresaId);
+              if (!tokObj?.access_token) throw new Error('Mercado Livre não conectado.');
+              const r = await fetch('/api/listing-generator', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  action: 'fetch_ml_item_details',
+                  accessToken: tokObj.access_token,
+                  itemIds: mlIds,
+                }),
+              });
+              const d = await r.json();
+              if (!r.ok || !d.ok) throw new Error(d.error || 'Erro ao ler anúncios do ML.');
+              fetchedMl = (d.items || []).filter((x) => x.ok);
+              fetchedMlCatMeta = d.categoryMeta || null;
+              const failed = (d.items || []).filter((x) => !x.ok);
+              if (failed.length > 0) {
+                warnings.push(`ML: ${failed.length} anúncio(s) não pôde ser lido (${failed[0].error}).`);
+              }
+            } catch (e) {
+              warnings.push(`ML: ${e?.message || String(e)}`);
+            }
+          })()
+        );
+      }
+
+      if (shopeeIds.length > 0) {
+        tasks.push(
+          (async () => {
+            try {
+              const shpTok = await getValidShopeeToken(empresaId);
+              const shpCreds = getShopeeAppCredentials();
+              if (!shpTok?.access_token || !shpTok?.ml_user_id) {
+                throw new Error('Shopee não conectada.');
+              }
+              const r = await fetch('/api/listing-generator', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  action: 'fetch_shopee_item_details',
+                  accessToken: shpTok.access_token,
+                  shopId: shpTok.ml_user_id,
+                  partnerId: shpCreds.partnerId,
+                  partnerKey: shpCreds.partnerKey,
+                  isTest: shpCreds.isTest,
+                  itemIds: shopeeIds,
+                }),
+              });
+              const d = await r.json();
+              if (!r.ok || !d.ok) throw new Error(d.error || 'Erro ao ler anúncios da Shopee.');
+              fetchedShopee = (d.items || []).filter((x) => x.ok);
+            } catch (e) {
+              warnings.push(`Shopee: ${e?.message || String(e)}`);
+            }
+          })()
+        );
+      }
+
+      await Promise.all(tasks);
+
+      // Marca quais itens entram selecionados para atualização
+      const focusClean = String(focusItemId || '').trim();
+      const mlWithSel = fetchedMl.map((it) => ({
+        ...it,
+        selectedForUpdate: !focusClean || !fetchedMl.some((x) => x.id === focusClean) || it.id === focusClean,
+      }));
+      const shpWithSel = fetchedShopee.map((it) => ({
+        ...it,
+        selectedForUpdate: !focusClean || !fetchedShopee.some((x) => x.item_id === focusClean) || it.item_id === focusClean,
+      }));
+
+      setLiveMlItems(mlWithSel);
+      setLiveShopeeItems(shpWithSel);
+
+      if (fetchedMlCatMeta) {
+        setSelectedMlCatId(fetchedMlCatMeta.category_id || '');
+        setMlCatPath(fetchedMlCatMeta.path || '');
+        setMlCatAllowsColor(Boolean(fetchedMlCatMeta.allowsColorVariation));
+      } else if (mlWithSel[0]?.category_id) {
+        setSelectedMlCatId(mlWithSel[0].category_id);
+      }
+
+      // Monta galeria ao vivo unificada (preservando mlPicId e shopeeImageId para manter fotos intactas!)
+      const liveGallery = [];
+      const seenUrl = new Set();
+      const pushLivePic = ({ url, label, origin, mlPicId = '', shopeeImageId = '', variantColor = '' }) => {
+        const clean = String(url || '').trim();
+        if (!clean || seenUrl.has(clean)) return;
+        seenUrl.add(clean);
+        liveGallery.push({
+          id: `live_${origin}_${liveGallery.length}_${Date.now()}`,
+          label,
+          mode: liveGallery.length === 0 ? 'white_bg' : 'original',
+          isAi: false,
+          isExistingLive: true,
+          liveOrigin: origin,
+          mlPicId,
+          shopeeImageId,
+          prompt: '',
+          variantColor,
+          dataUrl: clean,
+          blob: null,
+          publicUrl: clean,
+        });
+      };
+
+      const siteOv = ovMapArg.site?.[ftObj.id] || {};
+      const isMultiMl = mlWithSel.length >= 2;
+
+      mlWithSel.forEach((it) => {
+        const colTag = isMultiMl ? (it.color || '') : '';
+        (it.pictures || []).forEach((p, idx) => {
+          pushLivePic({
+            url: p.url,
+            label: `📌 No ar (ML${colTag ? ` • ${colTag}` : ''}) #${idx + 1}`,
+            origin: 'ML',
+            mlPicId: p.id || '',
+            variantColor: colTag,
+          });
+        });
+      });
+
+      // Se não havia fotos do ML, puxa da Shopee (ou acrescenta shopeeImageId se a URL já existir / se só tem Shopee)
+      if (shpWithSel.length > 0) {
+        if (liveGallery.length === 0) {
+          shpWithSel[0].pictures.forEach((p, idx) => {
+            pushLivePic({
+              url: p.url,
+              label: `📌 No ar (Shopee) #${idx + 1}`,
+              origin: 'Shopee',
+              shopeeImageId: p.id || '',
+            });
+          });
+        } else {
+          // Adiciona as fotos exclusivas da Shopee que não estejam na galeria ainda, só se forem diferentes
+          shpWithSel[0].pictures.forEach((p, idx) => {
+            if (!seenUrl.has(p.url) && liveGallery.length < 10 && mlWithSel.length === 0) {
+              pushLivePic({
+                url: p.url,
+                label: `📌 No ar (Shopee) #${idx + 1}`,
+                origin: 'Shopee',
+                shopeeImageId: p.id || '',
+              });
+            }
+          });
+        }
+      }
+
+      if (liveGallery.length === 0 && Array.isArray(siteOv.fotosLoja)) {
+        siteOv.fotosLoja.forEach((u, idx) => {
+          pushLivePic({
+            url: u,
+            label: `📌 No ar (Site) #${idx + 1}`,
+            origin: 'Site',
+          });
+        });
+      }
+
+      setFinalPhotos(liveGallery);
+      setSourcePhotos(
+        liveGallery.slice(0, 8).map((g, i) => ({
+          id: `live_src_${i}_${Date.now()}`,
+          url: g.publicUrl,
+          isLocal: false,
+          label: g.label,
+        }))
+      );
+      setSelectedSourceIdx(0);
+
+      // Se é família multi-cor ML (2+ MLBs), vincula cada MLB às suas fotos atuais no seletor por cor!
+      if (isMultiMl) {
+        const mappedVars = mlWithSel.map((it, idx) => {
+          const itemUrls = new Set((it.pictures || []).map((p) => p.url));
+          const idxs = liveGallery
+            .map((g, gi) => (itemUrls.has(g.publicUrl) ? gi : -1))
+            .filter((gi) => gi >= 0);
+          return {
+            id: `live_var_${it.id}`,
+            mlItemId: it.id,
+            varId: '',
+            color: it.color || `Cor ${idx + 1}`,
+            sku: it.sku || `${ftObj.id.replace('-', ' ')} ${it.color || ''}`.trim(),
+            stock: String(Math.max(1, Number(it.available_quantity || 1))),
+            coverPhotoIdx: idxs[0] ?? 0,
+            selectedPhotoIndices: idxs.length > 0 ? idxs : null,
+            enabled: true,
+          };
+        });
+        setMlColorVariants(mappedVars);
+        setMlUseColorFamily(true);
+      }
+
+      // Carrega textos atuais dos canais
+      const primaryMl = mlWithSel[0] || null;
+      const primaryShp = shpWithSel[0] || null;
+      const baseName = ftObj.data?.nomePeca || ftObj.name || '';
+      const loadedMlTitle = primaryMl?.title || baseName.slice(0, 60);
+      const loadedShpTitle = primaryShp?.item_name || baseName.slice(0, 120);
+      const loadedSiteTitle = siteOv.tituloLoja || baseName;
+      const loadedDesc = primaryMl?.description || primaryShp?.description || siteOv.descricaoLoja || '';
+
+      setCopyForm((prev) => ({
+        ...prev,
+        mlTitle: loadedMlTitle,
+        shopeeTitle: loadedShpTitle,
+        siteTitle: loadedSiteTitle,
+        description: loadedDesc,
+        brand: primaryMl?.attributes?.brand || prev.brand || 'A&M 3D',
+        model: primaryMl?.attributes?.model || prev.model || baseName.slice(0, 45),
+        material: primaryMl?.attributes?.material || prev.material || 'PLA',
+        color: primaryMl?.attributes?.color || prev.color || '',
+      }));
+
+      setLiveInitialSnapshot({
+        mlTitle: loadedMlTitle,
+        shopeeTitle: loadedShpTitle,
+        siteTitle: loadedSiteTitle,
+        description: loadedDesc,
+        photoCount: liveGallery.length,
+        firstPhotoUrl: liveGallery[0]?.publicUrl || '',
+      });
+
+      setEditTargets({
+        ml: mlWithSel.length > 0,
+        shopee: shpWithSel.length > 0,
+        site: true,
+      });
+      setEditFields({
+        photos: true,
+        title: false,
+        description: false,
+        attributes: false,
+      });
+
+      if (warnings.length > 0) setLiveLoadWarning(warnings.join(' | '));
+      setStep(2);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      alert('Erro ao carregar dados ao vivo do anúncio: ' + (err?.message || String(err)));
+    } finally {
+      setLoadingLiveListings(false);
+    }
+  };
+
+  // =========================================================================
+  // MODO EDITAR EXISTENTE: APLICAR ALTERAÇÕES AO VIVO (ML + SHOPEE + SITE)
+  // =========================================================================
+  const handleApplyLiveEdits = async () => {
+    if (!selectedFtId) return;
+    setApplyingEdits(true);
+    setEditApplyResults([]);
+    const results = [];
+
+    try {
+      // 1) Garante URLs públicas no Supabase Storage para todas as fotos novas (preservando mlPicId e shopeeImageId!)
+      let resolvedPhotos = finalPhotos;
+      if (editFields.photos) {
+        setEditApplyProgress('Subindo novas fotos para a nuvem...');
+        const ftSlug = String(selectedFtId || 'edit').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const nextList = [];
+        for (let i = 0; i < finalPhotos.length; i++) {
+          const ph = finalPhotos[i];
+          if (ph.publicUrl && /^https?:\/\//i.test(ph.publicUrl)) {
+            nextList.push(ph);
+            continue;
+          }
+          const uploadBlob = ph.blob || (await normalizeToSquareMarketplaceBlob(ph.dataUrl, 1200, 0.92));
+          const path = `${empresaId}/${ftSlug}/edit_${Date.now()}_${i + 1}.jpg`;
+          const { error: upErr } = await supabase.storage
+            .from('produtos')
+            .upload(path, uploadBlob, { contentType: 'image/jpeg', upsert: true });
+          if (upErr) throw upErr;
+          const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+          nextList.push({ ...ph, publicUrl: pubData?.publicUrl || ph.dataUrl, dataUrl: pubData?.publicUrl || ph.dataUrl });
+        }
+        resolvedPhotos = nextList;
+        setFinalPhotos(nextList);
+      }
+
+      // 2) Atualizar Mercado Livre (1 ou mais MLBs da família)
+      const selectedMl = liveMlItems.filter((it) => it.selectedForUpdate !== false);
+      if (editTargets.ml && selectedMl.length > 0) {
+        setEditApplyProgress(`Atualizando ${selectedMl.length} anúncio(s) no Mercado Livre...`);
+        try {
+          const tokObj = await getValidMlToken(empresaId);
+          if (!tokObj?.access_token) throw new Error('Mercado Livre não conectado.');
+
+          const galleryMeta = resolvedPhotos.map((p, idx) => ({
+            idx,
+            variantColor: p.variantColor || '',
+            mode: p.mode || '',
+          }));
+
+          const mlUpdatesPayload = selectedMl.map((it) => {
+            let picsForItem = resolvedPhotos;
+            if (liveMlItems.length >= 2) {
+              const matchedVar = mlColorVariants.find(
+                (v) =>
+                  v.mlItemId === it.id ||
+                  (it.color && String(v.color || '').toLowerCase() === String(it.color).toLowerCase())
+              );
+              if (matchedVar) {
+                const idxs = getVariantPhotoIndices(matchedVar, galleryMeta);
+                const cIdx = Number(matchedVar.coverPhotoIdx);
+                const cover = idxs.includes(cIdx) ? cIdx : (idxs[0] ?? 0);
+                const ordered = [cover, ...idxs.filter((x) => x !== cover)];
+                const chosen = ordered.map((i) => resolvedPhotos[i]).filter(Boolean);
+                if (chosen.length > 0) picsForItem = chosen;
+              }
+            }
+
+            return {
+              itemId: it.id,
+              title: copyForm.mlTitle,
+              description: copyForm.description,
+              pictures: picsForItem.slice(0, 10).map((p) => ({
+                mlPicId: p.mlPicId || '',
+                url: p.publicUrl || p.dataUrl,
+              })),
+              attributes: {
+                brand: copyForm.brand,
+                model: copyForm.model,
+                material: copyForm.material,
+              },
+              updatePhotos: editFields.photos,
+              updateTitle: editFields.title,
+              updateDescription: editFields.description,
+              updateAttributes: editFields.attributes,
+            };
+          });
+
+          const r = await fetch('/api/listing-generator', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'update_ml_item',
+              accessToken: tokObj.access_token,
+              updates: mlUpdatesPayload,
+            }),
+          });
+          const d = await r.json();
+          if (!r.ok && !Array.isArray(d?.results)) {
+            throw new Error(d?.error || 'Falha ao atualizar Mercado Livre.');
+          }
+
+          for (const resItem of d.results || []) {
+            const orig = selectedMl.find((x) => x.id === resItem.itemId);
+            results.push({
+              channel: 'ml',
+              itemId: resItem.itemId,
+              ok: Boolean(resItem.ok),
+              label: `🟡 Mercado Livre — ${resItem.itemId}${orig?.color ? ` (${orig.color})` : ''}`,
+              summary: resItem.ok
+                ? `Atualizado com sucesso: ${(resItem.updatedFields || []).join(', ') || 'sem mudanças pendentes'}.`
+                : '',
+              error: resItem.error || '',
+              warnings: resItem.warnings || [],
+              permalink: orig?.permalink || `https://produto.mercadolivre.com.br/${resItem.itemId}`,
+            });
+
+            // Atualiza thumbnail/título no cache local (marketplace_listings)
+            if (resItem.ok) {
+              const dbPatch = {};
+              if (resItem.thumbnail) dbPatch.thumbnail_url = resItem.thumbnail;
+              if (editFields.title && orig?.canEditTitle && copyForm.mlTitle.trim()) {
+                dbPatch.title = copyForm.mlTitle.trim();
+              }
+              if (Object.keys(dbPatch).length > 0) {
+                supabase
+                  .from('marketplace_listings')
+                  .update(dbPatch)
+                  .eq('empresa_id', empresaId)
+                  .eq('ml_item_id', resItem.itemId)
+                  .then(() => {})
+                  .catch(() => {});
+              }
+            }
+          }
+        } catch (err) {
+          results.push({
+            channel: 'ml',
+            ok: false,
+            label: '🟡 Mercado Livre',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      // 3) Atualizar Shopee (API v2 direta com upload_image + update_item!)
+      const selectedShp = liveShopeeItems.filter((it) => it.selectedForUpdate !== false);
+      if (editTargets.shopee && selectedShp.length > 0) {
+        try {
+          const shpTok = await getValidShopeeToken(empresaId);
+          const shpCreds = getShopeeAppCredentials();
+          if (!shpTok?.access_token || !shpTok?.ml_user_id) {
+            throw new Error('Conta Shopee não conectada.');
+          }
+          for (let si = 0; si < selectedShp.length; si++) {
+            const sh = selectedShp[si];
+            setEditApplyProgress(`Enviando fotos e atualizando Shopee #${sh.item_id} (${si + 1}/${selectedShp.length})...`);
+            try {
+              const r = await fetch('/api/listing-generator', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  action: 'update_shopee_item',
+                  accessToken: shpTok.access_token,
+                  shopId: shpTok.ml_user_id,
+                  partnerId: shpCreds.partnerId,
+                  partnerKey: shpCreds.partnerKey,
+                  isTest: shpCreds.isTest,
+                  itemId: sh.item_id,
+                  title: copyForm.shopeeTitle,
+                  description: copyForm.description,
+                  descriptionType: sh.description_type || 'normal',
+                  pictures: resolvedPhotos.slice(0, 9).map((p) => ({
+                    shopeeImageId: p.shopeeImageId || '',
+                    url: p.publicUrl || p.dataUrl,
+                  })),
+                  updatePhotos: editFields.photos,
+                  updateTitle: editFields.title,
+                  updateDescription: editFields.description,
+                }),
+              });
+              const d = await r.json();
+              if (!r.ok || !d.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+              results.push({
+                channel: 'shopee',
+                itemId: sh.item_id,
+                ok: true,
+                label: `🟠 Shopee — #${sh.item_id}`,
+                summary: `Atualizado com sucesso: ${(d.updatedFields || []).join(', ')}.`,
+              });
+
+              const dbPatch = {};
+              if (d.thumbnail) dbPatch.thumbnail_url = d.thumbnail;
+              if (editFields.title && copyForm.shopeeTitle.trim()) dbPatch.title = copyForm.shopeeTitle.trim();
+              if (Object.keys(dbPatch).length > 0) {
+                supabase
+                  .from('marketplace_listings')
+                  .update(dbPatch)
+                  .eq('empresa_id', empresaId)
+                  .eq('ml_item_id', String(sh.item_id))
+                  .then(() => {})
+                  .catch(() => {});
+              }
+            } catch (shErr) {
+              results.push({
+                channel: 'shopee',
+                itemId: sh.item_id,
+                ok: false,
+                label: `🟠 Shopee — #${sh.item_id}`,
+                error: shErr?.message || String(shErr),
+              });
+            }
+          }
+        } catch (err) {
+          results.push({
+            channel: 'shopee',
+            ok: false,
+            label: '🟠 Shopee',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      // 4) Atualizar Site Oficial (aem3d.com.br) & Ficha Técnica SEM mexer em preço!
+      if (editTargets.site) {
+        setEditApplyProgress('Atualizando Site Oficial (aem3d.com.br)...');
+        try {
+          const prevSite = overridesMap.site?.[selectedFtId] || {};
+          const publicUrls = resolvedPhotos.map((p) => p.publicUrl || p.dataUrl).filter(Boolean);
+          const nextSite = { ...prevSite };
+          const changedSite = [];
+
+          if (editFields.photos && publicUrls.length > 0) {
+            nextSite.fotosLoja = publicUrls;
+            changedSite.push(`fotos (${publicUrls.length})`);
+
+            // Atualiza variacoesLoja preservando fotos por cor se houver variações!
+            const ftVarsList = Array.isArray(selectedFtObj?.data?.variacoesEstoque) ? selectedFtObj.data.variacoesEstoque : [];
+            const activeColorVars = mlColorVariants.filter((v) => v.enabled !== false && String(v.color || '').trim());
+            if (activeColorVars.length > 0) {
+              const galleryMeta = resolvedPhotos.map((p, idx) => ({ idx, variantColor: p.variantColor || '', mode: p.mode || '' }));
+              nextSite.variacoesLoja = activeColorVars.map((v, idx) => {
+                const matchedFtVar = ftVarsList.find(
+                  (fv) =>
+                    (v.varId && fv.id === v.varId) ||
+                    String(fv.nome || '').trim().toLowerCase() === String(v.color || '').trim().toLowerCase()
+                );
+                const selectedIdxs = getVariantPhotoIndices(v, galleryMeta).filter((i) => i >= 0 && i < publicUrls.length);
+                const fallbackIdxs = selectedIdxs.length > 0 ? selectedIdxs : publicUrls.map((_, i) => i);
+                const cIdx = Number(v.coverPhotoIdx);
+                const coverIdx = fallbackIdxs.includes(cIdx) ? cIdx : fallbackIdxs[0];
+                const orderedIdxs = [coverIdx, ...fallbackIdxs.filter((i) => i !== coverIdx)];
+                const varPics = orderedIdxs.map((i) => publicUrls[i]).filter(Boolean);
+                const stockNum = matchedFtVar
+                  ? Math.max(0, parseNumber(matchedFtVar.estoqueCasa) + parseNumber(matchedFtVar.estoqueGalpao))
+                  : Math.max(0, parseInt(v.stock, 10) || 1);
+                return {
+                  id: matchedFtVar?.id || v.varId || v.id || `var_${idx + 1}`,
+                  variacaoEstoqueId: matchedFtVar?.id || v.varId || '',
+                  nome: String(matchedFtVar?.nome || v.color).trim(),
+                  sku: String(v.sku || matchedFtVar?.sku || `${selectedFtId.replace('-', ' ')} ${v.color}`).trim(),
+                  foto: varPics[0] || publicUrls[0] || '',
+                  fotos: varPics.length > 0 ? varPics : publicUrls,
+                  estoque: stockNum,
+                  ativo: true,
+                };
+              });
+            }
+          }
+
+          if (editFields.title && copyForm.siteTitle.trim()) {
+            nextSite.tituloLoja = copyForm.siteTitle.trim();
+            changedSite.push('título');
+          }
+          if (editFields.description && copyForm.description.trim()) {
+            nextSite.descricaoLoja = copyForm.description.trim();
+            changedSite.push('descrição');
+          }
+
+          const { error: siteErr } = await supabase
+            .from('ecommerce_overrides')
+            .upsert(
+              { channel_id: 'site', ft_id: selectedFtId, settings: nextSite },
+              { onConflict: 'channel_id,ft_id' }
+            );
+          if (siteErr) throw siteErr;
+
+          setOverridesMap((prev) => ({
+            ...prev,
+            site: { ...(prev.site || {}), [selectedFtId]: nextSite },
+          }));
+
+          results.push({
+            channel: 'site',
+            ok: true,
+            label: `🌐 Site Oficial (aem3d.com.br) — ${selectedFtId}`,
+            summary: `Atualizado instantaneamente: ${changedSite.join(', ') || 'sincronizado'}.`,
+            permalink: `https://aem3d.com.br/?produto=${encodeURIComponent(selectedFtId)}`,
+          });
+        } catch (err) {
+          results.push({
+            channel: 'site',
+            ok: false,
+            label: '🌐 Site Oficial',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      setEditApplyResults(results);
+    } catch (err) {
+      alert('Erro ao aplicar alterações: ' + (err?.message || String(err)));
+    } finally {
+      setApplyingEdits(false);
+      setEditApplyProgress('');
+    }
   };
 
   const handleStartNewFtFromZero = () => {
@@ -1186,7 +1885,12 @@ export default function GeradorAnuncios() {
         });
       }
 
-      setFinalPhotos((prev) => [...created, ...prev.filter((p) => p.mode === 'original')]);
+      if (editorMode === 'edit') {
+        setFinalPhotos((prev) => [...created, ...prev]);
+        setEditFields((p) => ({ ...p, photos: true }));
+      } else {
+        setFinalPhotos((prev) => [...created, ...prev.filter((p) => p.mode === 'original')]);
+      }
       // Pré-seleciona automaticamente as fotos IA geradas para o clonador de nova cor!
       setCloneSelectedIds(created.filter((c) => c.isAi).map((c) => c.id));
     } catch (err) {
@@ -1424,6 +2128,34 @@ export default function GeradorAnuncios() {
       copy.splice(target, 0, item);
       return copy;
     });
+    if (editorMode === 'edit') setEditFields((p) => ({ ...p, photos: true }));
+  };
+
+  const makeCoverPhoto = (idx) => {
+    if (idx <= 0) return;
+    setFinalPhotos((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.unshift(item);
+      return copy;
+    });
+    if (editorMode === 'edit') setEditFields((p) => ({ ...p, photos: true }));
+  };
+
+  const useFinalPhotoAsAiBase = (ph) => {
+    const url = ph?.publicUrl || ph?.dataUrl;
+    if (!url) return;
+    setSourcePhotos((prev) => {
+      const existingIdx = prev.findIndex((s) => s.url === url);
+      if (existingIdx >= 0) {
+        setSelectedSourceIdx(existingIdx);
+        return prev;
+      }
+      const next = [{ id: `from_live_${Date.now()}`, url, isLocal: false, label: ph.label || 'Foto Base' }, ...prev].slice(0, 10);
+      setSelectedSourceIdx(0);
+      return next;
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const downloadBlob = (blob, filename) => {
@@ -1488,6 +2220,9 @@ export default function GeradorAnuncios() {
         color: data.attributes?.color || prev.color,
         warranty: data.attributes?.warranty || prev.warranty,
       }));
+      if (editorMode === 'edit') {
+        setEditFields((p) => ({ ...p, description: true, title: true }));
+      }
       if (data.ml_titles?.[0]) setMlCategoryQuery(data.ml_titles[0]);
     } catch (err) {
       alert('Erro ao gerar textos com IA: ' + err.message);
@@ -2142,9 +2877,9 @@ export default function GeradorAnuncios() {
     };
   }, [selectedFtObj, ftForm, channelFees, pricingForm]);
 
-  // Salva rascunho automático no navegador sempre que houver alteração na FT em andamento
+  // Salva rascunho automático no navegador sempre que houver alteração na FT em andamento (apenas no modo Criar Novo)
   useEffect(() => {
-    if (loading || !selectedFtId) return;
+    if (loading || !selectedFtId || editorMode === 'edit') return;
     try {
       const serializablePhotos = finalPhotos
         .filter((p) => Boolean(p?.publicUrl))
@@ -2182,41 +2917,116 @@ export default function GeradorAnuncios() {
   const goToStep = (n) => {
     if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
     setStep(n);
-    if (n === 5 && mlCategories.length === 0 && (copyForm.mlTitle || ftForm.nomePeca)) {
+    if (editorMode === 'create' && n === 5 && mlCategories.length === 0 && (copyForm.mlTitle || ftForm.nomePeca)) {
       handlePredictMlCategory(copyForm.mlTitle || ftForm.nomePeca);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const stepsMeta = [
-    { num: 1, icon: <Package size={16} />, title: '1. Produto & FT', sub: 'Escolher FT ou criar do 0' },
-    { num: 2, icon: <ImageIcon size={16} />, title: '2. Fotos IA (1:1)', sub: 'Fundo branco + cenas + medidas' },
-    { num: 3, icon: <FileText size={16} />, title: '3. Textos SEO IA', sub: 'Títulos ML, Shopee & descrição' },
-    { num: 4, icon: <DollarSign size={16} />, title: '4. Preços & Margem', sub: 'Site, ML e Shopee lado a lado' },
-    { num: 5, icon: <Rocket size={16} />, title: '5. Revisar & Publicar', sub: 'Site 1-clique + ML Pausado/Ativo' },
-  ];
+  const switchEditorMode = (nextMode) => {
+    if (nextMode === editorMode) return;
+    setEditorMode(nextMode);
+    setStep(1);
+    setEditApplyResults([]);
+    setLiveLoadWarning('');
+    if (nextMode === 'edit') {
+      setSearchParams({ mode: 'edit' });
+    } else {
+      setSearchParams(selectedFtId ? { ft: selectedFtId } : {});
+    }
+  };
+
+  const stepsMeta = editorMode === 'edit'
+    ? [
+        { num: 1, icon: <Search size={16} />, title: '1. Escolher Anúncio', sub: 'ML, Shopee ou Site no ar' },
+        { num: 2, icon: <ImageIcon size={16} />, title: '2. Fotos (No Ar + IA)', sub: 'Trocar capa, gerar IA & medidas' },
+        { num: 3, icon: <FileText size={16} />, title: '3. Títulos & Descrição', sub: 'Opcional — editar ou melhorar IA' },
+        { num: 5, icon: <Rocket size={16} />, title: '4. Revisar & Aplicar', sub: 'Atualizar ML, Shopee e Site ao vivo' },
+      ]
+    : [
+        { num: 1, icon: <Package size={16} />, title: '1. Produto & FT', sub: 'Escolher FT ou criar do 0' },
+        { num: 2, icon: <ImageIcon size={16} />, title: '2. Fotos IA (1:1)', sub: 'Fundo branco + cenas + medidas' },
+        { num: 3, icon: <FileText size={16} />, title: '3. Textos SEO IA', sub: 'Títulos ML, Shopee & descrição' },
+        { num: 4, icon: <DollarSign size={16} />, title: '4. Preços & Margem', sub: 'Site, ML e Shopee lado a lado' },
+        { num: 5, icon: <Rocket size={16} />, title: '5. Revisar & Publicar', sub: 'Site 1-clique + ML Pausado/Ativo' },
+      ];
 
   return (
     <div style={{ padding: '1.25rem 1.5rem 2.5rem', maxWidth: '1480px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-      {/* Cabeçalho */}
+      {/* Cabeçalho + Alternador Criar Novo / Editar Existente */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h1 style={{ margin: 0, fontSize: '1.55rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Rocket size={26} color="#7c3aed" /> Gerador de Anúncios com IA
+            {editorMode === 'edit' ? <Edit3 size={25} color="#059669" /> : <Rocket size={26} color="#7c3aed" />}
+            {editorMode === 'edit' ? 'Editor de Anúncios Ao Vivo com IA' : 'Gerador de Anúncios com IA'}
           </h1>
           <p style={{ margin: '4px 0 0', fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
-            Transforme suas FTs paradas em anúncios profissionais para <strong>Site Oficial, Mercado Livre e Shopee</strong> em minutos.
+            {editorMode === 'edit'
+              ? <>Atualize <strong>fotos com IA, foto de medidas, títulos e descrições</strong> de anúncios que já estão no ar no <strong>ML, Shopee e Site</strong> sem perder vendas nem promoções.</>
+              : <>Transforme suas FTs paradas em anúncios profissionais para <strong>Site Oficial, Mercado Livre e Shopee</strong> em minutos.</>}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <span style={{ padding: '6px 12px', borderRadius: '999px', background: 'rgba(245,158,11,0.14)', color: '#b45309', fontSize: '0.8rem', fontWeight: 800 }}>
-            📌 {ftCounts.unannounced} FTs sem Marketplace
-          </span>
-          <span style={{ padding: '6px 12px', borderRadius: '999px', background: 'rgba(124,58,237,0.12)', color: '#7c3aed', fontSize: '0.8rem', fontWeight: 800 }}>
-            🌐 {ftCounts.noSite} FTs fora do Site
-          </span>
+
+        {/* Alternador de Modo (Criar vs Editar) */}
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <div
+            style={{
+              display: 'inline-flex',
+              padding: '4px',
+              borderRadius: '12px',
+              background: 'var(--bg-secondary)',
+              border: '1.5px solid var(--border-color)',
+              gap: '4px',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => switchEditorMode('create')}
+              style={{
+                padding: '8px 15px',
+                borderRadius: '9px',
+                border: 'none',
+                fontWeight: 800,
+                fontSize: '0.84rem',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: editorMode === 'create' ? 'linear-gradient(135deg, #7c3aed, #2563eb)' : 'transparent',
+                color: editorMode === 'create' ? '#fff' : 'var(--text-primary)',
+              }}
+            >
+              <Rocket size={15} /> Criar Novo ({ftCounts.unannounced})
+            </button>
+            <button
+              type="button"
+              onClick={() => switchEditorMode('edit')}
+              style={{
+                padding: '8px 15px',
+                borderRadius: '9px',
+                border: 'none',
+                fontWeight: 800,
+                fontSize: '0.84rem',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: editorMode === 'edit' ? 'linear-gradient(135deg, #059669, #10b981)' : 'transparent',
+                color: editorMode === 'edit' ? '#fff' : 'var(--text-primary)',
+              }}
+            >
+              <Edit3 size={15} /> Editar Existente ({ftCounts.announced})
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Aviso de carregamento ao vivo no modo Editar */}
+      {editorMode === 'edit' && liveLoadWarning && (
+        <div style={{ padding: '0.7rem 1rem', borderRadius: '12px', background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.4)', color: '#92400e', fontSize: '0.82rem', fontWeight: 700 }}>
+          ⚠️ Aviso ao carregar alguns canais: {liveLoadWarning}
+        </div>
+      )}
 
       {/* Aviso de rascunho / fotos recuperadas da nuvem */}
       {recoveredBanner && (
@@ -2309,22 +3119,52 @@ export default function GeradorAnuncios() {
 
       {/* Faixa de contexto ativo nos Passos 2..5 */}
       {step > 1 && selectedFtId && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '0.7rem 1rem', borderRadius: '12px', background: 'rgba(124,58,237,0.08)', border: '1px solid rgba(124,58,237,0.25)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', padding: '0.7rem 1rem', borderRadius: '12px', background: editorMode === 'edit' ? 'rgba(16,185,129,0.09)' : 'rgba(124,58,237,0.08)', border: editorMode === 'edit' ? '1.5px solid rgba(16,185,129,0.35)' : '1px solid rgba(124,58,237,0.25)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             {(finalPhotos[0]?.dataUrl || sourcePhotos[0]?.url) && (
-              <img src={finalPhotos[0]?.dataUrl || sourcePhotos[0]?.url} alt="" style={{ width: '44px', height: '44px', borderRadius: '8px', objectFit: 'cover' }} />
+              <img src={finalPhotos[0]?.dataUrl || sourcePhotos[0]?.url} alt="" style={{ width: '44px', height: '44px', borderRadius: '8px', objectFit: 'cover', background: '#fff' }} />
             )}
             <div>
-              <div style={{ fontSize: '0.92rem', fontWeight: 800 }}>{selectedFtId} — {ftForm.nomePeca}</div>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                {ftForm.medidaSemCaixa ? `📐 ${ftForm.medidaSemCaixa} • ` : ''}
-                {ftForm.material} • Estoque: {pricingForm.stockQty} un • {finalPhotos.length || sourcePhotos.length} foto(s)
+              <div style={{ fontSize: '0.92rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+                {editorMode === 'edit' && (
+                  <span style={{ fontSize: '0.68rem', fontWeight: 900, padding: '2px 7px', borderRadius: '6px', background: '#059669', color: '#fff' }}>
+                    ✏️ EDITANDO AO VIVO
+                  </span>
+                )}
+                <span>{selectedFtId} — {ftForm.nomePeca}</span>
+              </div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {editorMode === 'edit' ? (
+                  <>
+                    <span>🟡 ML: <strong>{liveMlItems.length}</strong></span>
+                    <span>• 🟠 Shopee: <strong>{liveShopeeItems.length}</strong></span>
+                    <span>• 🌐 Site: <strong>Sim</strong></span>
+                    <span>• 🖼️ {finalPhotos.length} foto(s) na galeria</span>
+                  </>
+                ) : (
+                  <>
+                    {ftForm.medidaSemCaixa ? `📐 ${ftForm.medidaSemCaixa} • ` : ''}
+                    {ftForm.material} • Estoque: {pricingForm.stockQty} un • {finalPhotos.length || sourcePhotos.length} foto(s)
+                  </>
+                )}
               </div>
             </div>
           </div>
-          <button type="button" className="btn-outline btn-sm" onClick={() => setStep(1)}>
-            Trocar FT
-          </button>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {editorMode === 'edit' && step !== 5 && (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => goToStep(5)}
+                style={{ background: '#059669', borderColor: '#059669', fontWeight: 800 }}
+              >
+                🚀 Ir p/ Aplicar Alterações →
+              </button>
+            )}
+            <button type="button" className="btn-outline btn-sm" onClick={() => setStep(1)}>
+              {editorMode === 'edit' ? 'Trocar Anúncio' : 'Trocar FT'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -2340,102 +3180,208 @@ export default function GeradorAnuncios() {
           {step === 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                    {[
-                      { key: 'unannounced', label: `📌 Ainda não anunciadas (${ftCounts.unannounced})` },
-                      { key: 'no_site', label: `🌐 Faltam no Site (${ftCounts.noSite})` },
-                      { key: 'all', label: `📋 Todas as FTs (${ftCounts.total})` },
-                    ].map((f) => (
-                      <button
-                        key={f.key}
-                        type="button"
-                        onClick={() => setFtFilter(f.key)}
-                        style={{
-                          padding: '8px 14px',
-                          borderRadius: '999px',
-                          fontSize: '0.82rem',
-                          fontWeight: 800,
-                          cursor: 'pointer',
-                          border: ftFilter === f.key ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
-                          background: ftFilter === f.key ? '#7c3aed' : 'var(--bg-secondary)',
-                          color: ftFilter === f.key ? '#fff' : 'var(--text-primary)',
-                        }}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
-                  </div>
+                {editorMode === 'edit' ? (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {[
+                          { key: 'announced', label: `⭐ Todos com Anúncio (${ftCounts.announced})` },
+                          { key: 'ml', label: `🟡 Mercado Livre (${ftCounts.withMl})` },
+                          { key: 'shopee', label: `🟠 Shopee (${ftCounts.withShopee})` },
+                          { key: 'site', label: `🌐 Site Oficial (${ftCounts.withSite})` },
+                        ].map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => setEditChannelFilter(f.key)}
+                            style={{
+                              padding: '8px 14px',
+                              borderRadius: '999px',
+                              fontSize: '0.82rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: editChannelFilter === f.key ? '1.5px solid #059669' : '1px solid var(--border-color)',
+                              background: editChannelFilter === f.key ? '#059669' : 'var(--bg-secondary)',
+                              color: editChannelFilter === f.key ? '#fff' : 'var(--text-primary)',
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="🔍 Buscar por FT, nome ou código MLB / Shopee..."
+                        value={ftSearch}
+                        onChange={(e) => setFtSearch(e.target.value)}
+                        style={{ ...inputStyle, width: '320px' }}
+                      />
+                    </div>
 
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <input
-                      type="text"
-                      placeholder="🔍 Buscar por FT ou nome..."
-                      value={ftSearch}
-                      onChange={(e) => setFtSearch(e.target.value)}
-                      style={{ ...inputStyle, width: '280px' }}
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={handleStartNewFtFromZero}
-                      style={{ background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                    >
-                      <Plus size={16} /> Criar Nova FT do Zero
-                    </button>
-                  </div>
-                </div>
+                    {loadingLiveListings && (
+                      <div style={{ padding: '1rem', borderRadius: '11px', background: 'rgba(16,185,129,0.10)', border: '1px solid rgba(16,185,129,0.35)', color: '#047857', fontWeight: 800, textAlign: 'center' }}>
+                        ⏳ Buscando fotos, títulos e descrições ao vivo do Mercado Livre, Shopee e Site...
+                      </div>
+                    )}
 
-                {/* Grade de FTs */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px', maxHeight: '320px', overflowY: 'auto', paddingRight: '4px' }}>
-                  {filteredFts.map((f) => {
-                    const pres = channelPresenceByFt[f.id] || {};
-                    const isSel = selectedFtId === f.id && !creatingNewFt;
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => hydrateFromFt(f)}
-                        style={{
-                          padding: '12px',
-                          borderRadius: '11px',
-                          border: isSel ? '2px solid #7c3aed' : '1px solid var(--border-color)',
-                          background: isSel ? 'rgba(124,58,237,0.10)' : 'var(--bg-secondary)',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '5px',
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#7c3aed' }}>{f.id}</span>
-                          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: f.estoque > 0 ? '#059669' : 'var(--text-secondary)' }}>
-                            📦 {f.estoque} un
-                          </span>
-                        </div>
-                        <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25 }}>
-                          {f.name}
-                        </div>
-                        <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '2px' }}>
-                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.site ? 'rgba(16,185,129,0.15)' : 'var(--bg-primary)', color: pres.site ? '#059669' : 'var(--text-muted)', fontWeight: 700 }}>
-                            {pres.site ? '✅ Site' : '— Site'}
-                          </span>
-                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.ml ? 'rgba(234,179,8,0.2)' : 'var(--bg-primary)', color: pres.ml ? '#a16207' : 'var(--text-muted)', fontWeight: 700 }}>
-                            {pres.ml ? '✅ ML' : '— ML'}
-                          </span>
-                          <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.shopee ? 'rgba(234,88,12,0.15)' : 'var(--bg-primary)', color: pres.shopee ? '#c2410c' : 'var(--text-muted)', fontWeight: 700 }}>
-                            {pres.shopee ? '✅ Shopee' : '— Shopee'}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '10px', maxHeight: '520px', overflowY: 'auto', paddingRight: '4px' }}>
+                      {filteredFts.map((f) => {
+                        const pres = channelPresenceByFt[f.id] || {};
+                        const isSel = selectedFtId === f.id;
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            disabled={loadingLiveListings}
+                            onClick={() => handleLoadLiveListingsForEdit(f)}
+                            style={{
+                              padding: '11px',
+                              borderRadius: '11px',
+                              border: isSel ? '2px solid #059669' : '1px solid var(--border-color)',
+                              background: isSel ? 'rgba(16,185,129,0.09)' : 'var(--bg-secondary)',
+                              cursor: loadingLiveListings ? 'wait' : 'pointer',
+                              textAlign: 'left',
+                              display: 'flex',
+                              gap: '10px',
+                              alignItems: 'center',
+                            }}
+                          >
+                            {pres.thumb ? (
+                              <img src={pres.thumb} alt="" style={{ width: '58px', height: '58px', borderRadius: '9px', objectFit: 'cover', background: '#fff', flexShrink: 0, border: '1px solid var(--border-color)' }} />
+                            ) : (
+                              <div style={{ width: '58px', height: '58px', borderRadius: '9px', background: 'var(--bg-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>📦</div>
+                            )}
+                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                <span style={{ fontSize: '0.76rem', fontWeight: 900, color: '#059669' }}>{f.id}</span>
+                                <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#7c3aed' }}>✏️ Editar →</span>
+                              </div>
+                              <div style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                                {f.name}
+                              </div>
+                              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                {(pres.mlIds?.length || 0) > 0 && (
+                                  <span style={{ fontSize: '0.67rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(234,179,8,0.22)', color: '#a16207', fontWeight: 800 }}>
+                                    🟡 ML ({pres.mlIds.length})
+                                  </span>
+                                )}
+                                {(pres.shopeeIds?.length || 0) > 0 && (
+                                  <span style={{ fontSize: '0.67rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(234,88,12,0.16)', color: '#c2410c', fontWeight: 800 }}>
+                                    🟠 Shopee ({pres.shopeeIds.length})
+                                  </span>
+                                )}
+                                {pres.site && (
+                                  <span style={{ fontSize: '0.67rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(16,185,129,0.15)', color: '#059669', fontWeight: 800 }}>
+                                    🌐 Site
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {[
+                          { key: 'unannounced', label: `📌 Ainda não anunciadas (${ftCounts.unannounced})` },
+                          { key: 'no_site', label: `🌐 Faltam no Site (${ftCounts.noSite})` },
+                          { key: 'all', label: `📋 Todas as FTs (${ftCounts.total})` },
+                        ].map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => setFtFilter(f.key)}
+                            style={{
+                              padding: '8px 14px',
+                              borderRadius: '999px',
+                              fontSize: '0.82rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: ftFilter === f.key ? '1.5px solid #7c3aed' : '1px solid var(--border-color)',
+                              background: ftFilter === f.key ? '#7c3aed' : 'var(--bg-secondary)',
+                              color: ftFilter === f.key ? '#fff' : 'var(--text-primary)',
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                        <input
+                          type="text"
+                          placeholder="🔍 Buscar por FT ou nome..."
+                          value={ftSearch}
+                          onChange={(e) => setFtSearch(e.target.value)}
+                          style={{ ...inputStyle, width: '280px' }}
+                        />
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={handleStartNewFtFromZero}
+                          style={{ background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                        >
+                          <Plus size={16} /> Criar Nova FT do Zero
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Grade de FTs */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px', maxHeight: '320px', overflowY: 'auto', paddingRight: '4px' }}>
+                      {filteredFts.map((f) => {
+                        const pres = channelPresenceByFt[f.id] || {};
+                        const isSel = selectedFtId === f.id && !creatingNewFt;
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => hydrateFromFt(f)}
+                            style={{
+                              padding: '12px',
+                              borderRadius: '11px',
+                              border: isSel ? '2px solid #7c3aed' : '1px solid var(--border-color)',
+                              background: isSel ? 'rgba(124,58,237,0.10)' : 'var(--bg-secondary)',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '5px',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                              <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#7c3aed' }}>{f.id}</span>
+                              <span style={{ fontSize: '0.72rem', fontWeight: 700, color: f.estoque > 0 ? '#059669' : 'var(--text-secondary)' }}>
+                                📦 {f.estoque} un
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25 }}>
+                              {f.name}
+                            </div>
+                            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '2px' }}>
+                              <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.site ? 'rgba(16,185,129,0.15)' : 'var(--bg-primary)', color: pres.site ? '#059669' : 'var(--text-muted)', fontWeight: 700 }}>
+                                {pres.site ? '✅ Site' : '— Site'}
+                              </span>
+                              <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.ml ? 'rgba(234,179,8,0.2)' : 'var(--bg-primary)', color: pres.ml ? '#a16207' : 'var(--text-muted)', fontWeight: 700 }}>
+                                {pres.ml ? '✅ ML' : '— ML'}
+                              </span>
+                              <span style={{ fontSize: '0.68rem', padding: '1px 6px', borderRadius: '4px', background: pres.shopee ? 'rgba(234,88,12,0.15)' : 'var(--bg-primary)', color: pres.shopee ? '#c2410c' : 'var(--text-muted)', fontWeight: 700 }}>
+                                {pres.shopee ? '✅ Shopee' : '— Shopee'}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
 
-              {/* Formulário Técnico da FT Selecionada ou Nova FT */}
-              {(selectedFtId || creatingNewFt) && (
+              {/* Formulário Técnico da FT Selecionada ou Nova FT (apenas no modo Criar Novo) */}
+              {editorMode === 'create' && (selectedFtId || creatingNewFt) && (
                 <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(124,58,237,0.32)', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
                   <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
                     {creatingNewFt ? `✨ Nova Ficha Técnica (${ftForm.indiceFt})` : `📦 Dados Técnicos de ${ftForm.indiceFt}`}
@@ -2855,6 +3801,21 @@ export default function GeradorAnuncios() {
                           <span style={{ position: 'absolute', top: '8px', left: '8px', padding: '3px 9px', borderRadius: '999px', background: idx === 0 ? '#059669' : 'rgba(15,23,42,0.78)', color: '#fff', fontSize: '0.73rem', fontWeight: 800 }}>
                             {idx === 0 ? '⭐ #1 CAPA' : `#${idx + 1}`}
                           </span>
+                          <span
+                            style={{
+                              position: 'absolute',
+                              top: '8px',
+                              right: '8px',
+                              padding: '3px 8px',
+                              borderRadius: '999px',
+                              background: ph.isExistingLive ? 'rgba(37,99,235,0.88)' : ph.mode === 'infographic' ? 'rgba(5,150,105,0.88)' : 'rgba(124,58,237,0.9)',
+                              color: '#fff',
+                              fontSize: '0.68rem',
+                              fontWeight: 800,
+                            }}
+                          >
+                            {ph.isExistingLive ? `📌 No ar (${ph.liveOrigin || 'Atual'})` : ph.mode === 'infographic' ? '📐 Medidas' : '✨ Nova IA'}
+                          </span>
                           <span style={{ position: 'absolute', bottom: '8px', right: '8px', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15,23,42,0.75)', color: '#fff', fontSize: '0.72rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                             <ZoomIn size={12} /> Ampliar
                           </span>
@@ -2891,14 +3852,40 @@ export default function GeradorAnuncios() {
                           )}
                         </div>
 
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
                           <div style={{ display: 'flex', gap: '4px' }}>
                             <button type="button" className="btn-outline btn-sm" disabled={idx === 0} onClick={() => moveFinalPhoto(idx, -1)} style={{ padding: '4px 8px' }}><ChevronLeft size={14} /></button>
                             <button type="button" className="btn-outline btn-sm" disabled={idx === finalPhotos.length - 1} onClick={() => moveFinalPhoto(idx, 1)} style={{ padding: '4px 8px' }}><ChevronRight size={14} /></button>
+                            {idx > 0 && (
+                              <button type="button" className="btn-outline btn-sm" onClick={() => makeCoverPhoto(idx)} title="Colocar como #1 Capa" style={{ padding: '4px 7px', fontSize: '0.71rem', fontWeight: 800, color: '#047857', borderColor: 'rgba(16,185,129,0.5)' }}>
+                                <Star size={12} /> Capa
+                              </button>
+                            )}
                           </div>
-                          <div style={{ display: 'flex', gap: '5px' }}>
-                            <button type="button" className="btn-outline btn-sm" onClick={() => ph.blob && downloadBlob(ph.blob, `AM3D_${selectedFtId}_foto${idx + 1}.jpg`)}><Download size={13} /></button>
-                            <button type="button" className="btn-outline btn-sm" onClick={() => setFinalPhotos((p) => p.filter((x) => x.id !== ph.id))} style={{ color: '#dc2626' }}><Trash2 size={13} /></button>
+                          <div style={{ display: 'flex', gap: '4px' }}>
+                            {ph.isExistingLive && (
+                              <button
+                                type="button"
+                                className="btn-outline btn-sm"
+                                onClick={() => useFinalPhotoAsAiBase(ph)}
+                                title="Usar esta foto atual como referência para a IA gerar uma nova foto de estúdio"
+                                style={{ padding: '4px 7px', fontSize: '0.7rem', fontWeight: 800, color: '#7c3aed', borderColor: 'rgba(124,58,237,0.45)' }}
+                              >
+                                ✨ Base IA
+                              </button>
+                            )}
+                            <button type="button" className="btn-outline btn-sm" onClick={() => (ph.blob ? downloadBlob(ph.blob, `AM3D_${selectedFtId}_foto${idx + 1}.jpg`) : window.open(ph.publicUrl || ph.dataUrl, '_blank'))}><Download size={13} /></button>
+                            <button
+                              type="button"
+                              className="btn-outline btn-sm"
+                              onClick={() => {
+                                setFinalPhotos((p) => p.filter((x) => x.id !== ph.id));
+                                if (editorMode === 'edit') setEditFields((ef) => ({ ...ef, photos: true }));
+                              }}
+                              style={{ color: '#dc2626' }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
                           </div>
                         </div>
 
@@ -3108,16 +4095,28 @@ export default function GeradorAnuncios() {
 
               <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
                 <button type="button" className="btn-outline" onClick={() => goToStep(1)} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                  <ChevronLeft size={16} /> Voltar: Dados da FT
+                  <ChevronLeft size={16} /> {editorMode === 'edit' ? 'Voltar: Escolher Anúncio' : 'Voltar: Dados da FT'}
                 </button>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => goToStep(3)}
-                  style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
-                >
-                  Próximo: Títulos SEO &amp; Descrição IA <ChevronRight size={18} />
-                </button>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  {editorMode === 'edit' && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => goToStep(5)}
+                      style={{ background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', padding: '0.85rem 1.5rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                    >
+                      <Rocket size={17} /> Ir Direto p/ Aplicar Fotos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => goToStep(3)}
+                    style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                  >
+                    {editorMode === 'edit' ? 'Editar Títulos & Descrição (Opcional)' : 'Próximo: Títulos SEO & Descrição IA'} <ChevronRight size={18} />
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -3167,9 +4166,15 @@ export default function GeradorAnuncios() {
                     onChange={(e) => {
                       setCopyForm((p) => ({ ...p, mlTitle: e.target.value }));
                       setMlCategoryQuery(e.target.value);
+                      if (editorMode === 'edit') setEditFields((ef) => ({ ...ef, title: true }));
                     }}
                     style={inputStyle}
                   />
+                  {editorMode === 'edit' && liveMlItems.length > 0 && liveMlItems.every((it) => !it.canEditTitle) && (
+                    <div style={{ fontSize: '0.73rem', color: '#92400e', background: 'rgba(245,158,11,0.12)', padding: '6px 8px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '5px', fontWeight: 700 }}>
+                      <Lock size={13} /> Título travado no ML pois o anúncio já possui vendas (Shopee e Site continuam 100% editáveis!).
+                    </div>
+                  )}
                   {mlTitleOptions.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
                       <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontWeight: 700 }}>Opções sugeridas pela IA (clique p/ usar):</span>
@@ -3199,7 +4204,10 @@ export default function GeradorAnuncios() {
                     type="text"
                     maxLength={120}
                     value={copyForm.shopeeTitle}
-                    onChange={(e) => setCopyForm((p) => ({ ...p, shopeeTitle: e.target.value }))}
+                    onChange={(e) => {
+                      setCopyForm((p) => ({ ...p, shopeeTitle: e.target.value }));
+                      if (editorMode === 'edit') setEditFields((ef) => ({ ...ef, title: true }));
+                    }}
                     style={inputStyle}
                   />
                   {shopeeTitleOptions.length > 0 && (
@@ -3275,7 +4283,10 @@ export default function GeradorAnuncios() {
                 <textarea
                   rows={11}
                   value={copyForm.description}
-                  onChange={(e) => setCopyForm((p) => ({ ...p, description: e.target.value }))}
+                  onChange={(e) => {
+                    setCopyForm((p) => ({ ...p, description: e.target.value }));
+                    if (editorMode === 'edit') setEditFields((ef) => ({ ...ef, description: true }));
+                  }}
                   placeholder='Clique em "✨ Gerar Títulos & Descrição com IA" acima para criar a descrição completa...'
                   style={{ ...inputStyle, fontFamily: 'inherit', lineHeight: 1.55, resize: 'vertical', fontSize: '0.92rem' }}
                 />
@@ -3308,10 +4319,10 @@ export default function GeradorAnuncios() {
                 <button
                   type="button"
                   className="btn-primary"
-                  onClick={() => goToStep(4)}
-                  style={{ background: 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                  onClick={() => goToStep(editorMode === 'edit' ? 5 : 4)}
+                  style={{ background: editorMode === 'edit' ? 'linear-gradient(135deg, #059669, #10b981)' : 'linear-gradient(135deg, #7c3aed, #2563eb)', border: 'none', padding: '0.85rem 1.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '8px' }}
                 >
-                  Próximo: Preços &amp; Margem <ChevronRight size={18} />
+                  {editorMode === 'edit' ? 'Próximo: Revisar & Aplicar nos Canais' : 'Próximo: Preços & Margem'} <ChevronRight size={18} />
                 </button>
               </div>
             </div>
@@ -3639,9 +4650,40 @@ export default function GeradorAnuncios() {
           )}
 
           {/* ==============================================================
-              PASSO 5: REVISÃO & PUBLICAÇÃO (SITE 1-CLIQUE + ML PAUSADO/ATIVO + SHOPEE)
+              PASSO 5: REVISÃO & PUBLICAÇÃO (MODO CRIAR) OU APLICAR AO VIVO (MODO EDITAR)
           ============================================================== */}
-          {step === 5 && (
+          {step === 5 && editorMode === 'edit' && (
+            <ListingEditApplyPanel
+              selectedFtId={selectedFtId}
+              ftForm={ftForm}
+              finalPhotos={finalPhotos}
+              copyForm={copyForm}
+              liveMlItems={liveMlItems}
+              setLiveMlItems={setLiveMlItems}
+              liveShopeeItems={liveShopeeItems}
+              setLiveShopeeItems={setLiveShopeeItems}
+              liveInitialSnapshot={liveInitialSnapshot}
+              editTargets={editTargets}
+              setEditTargets={setEditTargets}
+              editFields={editFields}
+              setEditFields={setEditFields}
+              mlShield={mlShield}
+              onApplyAntiBlockFix={handleApplyAntiBlockFix}
+              mlColorVariants={mlColorVariants}
+              setMlColorVariants={setMlColorVariants}
+              getVariantPhotoIndices={getVariantPhotoIndices}
+              setLightbox={setLightbox}
+              applyingEdits={applyingEdits}
+              editApplyProgress={editApplyProgress}
+              editApplyResults={editApplyResults}
+              onApplyEdits={handleApplyLiveEdits}
+              onBackToStep={goToStep}
+              onReloadLive={() => selectedFtObj && handleLoadLiveListingsForEdit(selectedFtObj)}
+              loadingLiveListings={loadingLiveListings}
+            />
+          )}
+
+          {step === 5 && editorMode === 'create' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem', alignItems: 'start' }}>
                 {/* CARD 1: SITE OFICIAL (100% AUTOMÁTICO) */}

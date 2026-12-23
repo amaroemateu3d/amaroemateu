@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { X, RefreshCw, ExternalLink, Award, Search, CheckCircle2, AlertTriangle, Sparkles } from 'lucide-react';
 
 const fmtBRL = (v) =>
@@ -320,6 +321,26 @@ export default function MlQualityModal({
                             >
                               Ver anúncio <ExternalLink size={11} />
                             </a>
+                            <Link
+                              to={`/gerador-anuncios?mode=edit${it.ft_id ? `&ft=${encodeURIComponent(String(it.ft_id).split('__var__')[0])}` : ''}&ml=${encodeURIComponent(it.ml_item_id || '')}`}
+                              onClick={onClose}
+                              style={{
+                                fontSize: '0.7rem',
+                                fontWeight: 800,
+                                padding: '2px 8px',
+                                borderRadius: '999px',
+                                background: 'rgba(16,185,129,0.14)',
+                                border: '1px solid rgba(16,185,129,0.4)',
+                                color: '#047857',
+                                textDecoration: 'none',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '3px',
+                              }}
+                              title="Editar fotos com IA, foto de medidas e descrição deste anúncio ao vivo"
+                            >
+                              ✏️ Editar Fotos/Anúncio
+                            </Link>
                           </div>
                           <div style={{ fontWeight: 800, fontSize: '0.9rem', color: 'var(--text-primary)', marginTop: '2px' }}>
                             {it.title}

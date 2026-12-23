@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Bot,
   ShieldCheck,
@@ -3815,6 +3816,27 @@ export default function AdsIa() {
                               ML: {row.primaryMl.ml_item_id}
                             </span>
                           )}
+                          <div style={{ marginTop: '3px' }}>
+                            <Link
+                              to={`/gerador-anuncios?mode=edit&ft=${encodeURIComponent(row.ftId || '')}${row.primaryMl?.ml_item_id ? `&${activeChannel === 'shopee' ? 'shopee' : 'ml'}=${encodeURIComponent(row.primaryMl.ml_item_id)}` : ''}`}
+                              style={{
+                                fontSize: '0.66rem',
+                                fontWeight: 800,
+                                padding: '2px 7px',
+                                borderRadius: '999px',
+                                background: 'rgba(16,185,129,0.13)',
+                                border: '1px solid rgba(16,185,129,0.38)',
+                                color: '#047857',
+                                textDecoration: 'none',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '3px',
+                              }}
+                              title="Abrir Editor Ao Vivo (fotos IA, medidas, título e descrição)"
+                            >
+                              ✏️ Editar Fotos/Anúncio
+                            </Link>
+                          </div>
                         </div>
                       </td>
 
