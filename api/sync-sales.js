@@ -1951,8 +1951,11 @@ async function runAutopilotCycle({
     (l) => l && (!l.status || l.status === 'active') && l.ml_item_id
   );
 
-  // 2.1. Consulta preços AO VIVO do Mercado Livre em paralelo (GET /items/{id}, pois /items?ids= foi desligado pelo ML com 410 Gone!)
+  // 2.1. Consulta preços E promoções AO VIVO do Mercado Livre em paralelo!
+  // IMPORTANTE: Em contas User Products, GET /items/{id} devolve price cheio e original_price=null mesmo com PRICE_DISCOUNT ativa!
+  // Por isso consultamos /seller-promotions/items/{id}?app_version=v2 junto para ler o preço promocional REAL e nunca zerar price_promo no banco!
   const liveMlItemMap = new Map();
+  const liveMlPromosMap = new Map();
   if (cfg.channels.ml && mlToken?.access_token) {
     const mlIds = Array.from(
       new Set(
@@ -1962,21 +1965,32 @@ async function runAutopilotCycle({
       )
     );
     const mlHeadersLive = { Authorization: `Bearer ${mlToken.access_token}` };
-    const chunkSize = 10;
+    const chunkSize = 8;
     for (let i = 0; i < mlIds.length; i += chunkSize) {
       const batch = mlIds.slice(i, i + chunkSize);
       await Promise.all(
         batch.map(async (itemId) => {
           try {
-            const resp = await fetch(
-              `${ML_API_BASE}/items/${encodeURIComponent(itemId)}?attributes=id,price,original_price,base_price,status,available_quantity`,
-              { headers: mlHeadersLive }
-            );
-            if (resp.ok) {
-              const body = await resp.json().catch(() => null);
+            const [itemResp, promoResp] = await Promise.all([
+              fetch(
+                `${ML_API_BASE}/items/${encodeURIComponent(itemId)}?attributes=id,price,original_price,base_price,status,available_quantity`,
+                { headers: mlHeadersLive }
+              ),
+              fetch(
+                `${ML_API_BASE}/seller-promotions/items/${encodeURIComponent(itemId)}?app_version=v2`,
+                { headers: mlHeadersLive }
+              )
+            ]);
+            if (itemResp.ok) {
+              const body = await itemResp.json().catch(() => null);
               if (body?.id) {
                 liveMlItemMap.set(String(body.id), body);
               }
+            }
+            if (promoResp.ok) {
+              const prBody = await promoResp.json().catch(() => []);
+              const list = Array.isArray(prBody) ? prBody : (prBody?.results || []);
+              liveMlPromosMap.set(String(itemId), list);
             }
           } catch {
             // ignora erro pontual de rede
@@ -2075,24 +2089,42 @@ async function runAutopilotCycle({
     let liveActiveMlPromo = null;
     let liveCandMlPromo = null;
 
-    // Para ML: exige preço AO VIVO do Mercado Livre antes de qualquer decisão!
+    // Para ML: exige preço E promoções AO VIVO do Mercado Livre antes de qualquer decisão!
     if (ch === 'ml' && mlToken?.access_token) {
       const liveItem = liveMlItemMap.get(String(listing.ml_item_id));
       if (!liveItem) continue; // Sem leitura ao vivo: NUNCA agir em cima de cache antigo!
       if (liveItem.status && liveItem.status !== 'active') continue;
-      const mlLivePrice = Number(liveItem.price || 0);
-      const mlLiveOrig = Math.max(Number(liveItem.original_price || 0), Number(liveItem.base_price || 0), mlLivePrice);
+      const promosLive = liveMlPromosMap.get(String(listing.ml_item_id)) || [];
+      const startedPromos = promosLive
+        .filter((p) => p?.status === 'started' && Number(p.price || 0) > 0)
+        .sort((a, b) => Number(a.price) - Number(b.price));
+      liveActiveMlPromo =
+        promosLive.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'started') ||
+        startedPromos[0] ||
+        null;
+      liveCandMlPromo = promosLive.find((p) => p.type === 'PRICE_DISCOUNT' && p.status === 'candidate') || null;
+
+      const rawItemPrice = Number(liveItem.price || 0);
+      const promoActivePrice = liveActiveMlPromo ? Number(liveActiveMlPromo.price || 0) : 0;
+      const mlLivePrice = promoActivePrice > 0 ? promoActivePrice : rawItemPrice;
+      const mlLiveOrig = Math.max(
+        Number(liveActiveMlPromo?.original_price || 0),
+        Number(liveItem.original_price || 0),
+        Number(liveItem.base_price || 0),
+        rawItemPrice,
+        mlLivePrice
+      );
       if (!(mlLivePrice > 0)) continue;
 
       currentPrice = mlLivePrice;
       liveOrigPrice = mlLiveOrig > mlLivePrice ? mlLiveOrig : mlLivePrice;
 
-      // Mantém marketplace_listings atualizado se o preço no ML mudou desde a última sincronização
+      // Mantém marketplace_listings 100% fiel ao preço promocional REAL do ML!
       const dbPrice = Number(listing.price || 0);
       const dbPromo = listing.price_promo ? Number(listing.price_promo) : null;
       const expectedDbPrice = liveOrigPrice;
       const expectedDbPromo = liveOrigPrice > mlLivePrice + 0.01 ? mlLivePrice : null;
-      if (Math.abs(dbPrice - expectedDbPrice) > 0.02 || (dbPromo || 0) !== (expectedDbPromo || 0)) {
+      if (Math.abs(dbPrice - expectedDbPrice) > 0.02 || Math.abs((dbPromo || 0) - (expectedDbPromo || 0)) > 0.02) {
         listing.price = expectedDbPrice;
         listing.price_promo = expectedDbPromo;
         await syncListingPriceInDb('ml', listing.ml_item_id, {
@@ -2178,6 +2210,24 @@ async function runAutopilotCycle({
           actionType = 'optimize_down';
         }
       }
+      // Regra D: Auto-Ativar Promoção ML quando anúncio está SEM promoção ativa, mas ML liberou como candidate dentro da faixa de margem (15%–30%)!
+      else if (ch === 'ml' && !liveActiveMlPromo && liveCandMlPromo) {
+        const maxAllowed = Number(liveCandMlPromo.max_discounted_price || Number((liveOrigPrice * 0.95).toFixed(2)));
+        const minAllowed = Number(liveCandMlPromo.min_discounted_price || 0);
+        const manualPref = parseNumSafe(ov?.precoVendaManual);
+        // Mira a Margem Saudável (30%) ou preço manual configurado (>= 30%), limitado ao teto máximo de desconto exigido pelo ML (-5% OFF) e sempre >= Piso 15%!
+        const idealPrice =
+          manualPref >= metrics.precoSaudavel && manualPref <= maxAllowed
+            ? manualPref
+            : metrics.precoSaudavel;
+        const clampedDeal = Number(Math.min(maxAllowed, Math.max(metrics.precoPiso, minAllowed, idealPrice)).toFixed(2));
+        if (clampedDeal >= metrics.precoPiso - 0.02 && clampedDeal <= maxAllowed + 0.01 && clampedDeal < liveOrigPrice * 0.955) {
+          proposedPrice = clampedDeal;
+          const pctOff = (((liveOrigPrice - clampedDeal) / liveOrigPrice) * 100).toFixed(0);
+          reason = `Auto-Ativar Promo ML: anúncio sem desconto mas liberado pelo ML (-${pctOff}% OFF para R$ ${clampedDeal.toFixed(2)} mantendo margem dentro da faixa ${cfg.minMarginPerc}%–${cfg.targetHealthyMarginPerc}%)`;
+          actionType = 'activate_promo';
+        }
+      }
     }
 
     if (!proposedPrice || proposedPrice < metrics.precoPiso - 0.02) continue;
@@ -2261,9 +2311,14 @@ async function runAutopilotCycle({
               listing.price_promo = null;
               await syncListingPriceInDb('ml', listing.ml_item_id, { price: proposedPrice, price_promo: null });
             } else {
-              const postResp = await postPriceDiscount(proposedPrice);
+              let postResp = await postPriceDiscount(proposedPrice);
+              let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+              for (let retryN = 1; retryN <= 2 && !postResp.ok && (postResp.status >= 500 || /internal_server_error|temporar/i.test(errTxt)); retryN++) {
+                await sleep(2500);
+                postResp = await postPriceDiscount(proposedPrice);
+                errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
+              }
               if (!postResp.ok) {
-                const errTxt = await postResp.text().catch(() => '');
                 throw new Error(`ML recusou promoção (${postResp.status}): ${errTxt.slice(0, 160)}`);
               }
               listing.price = origPrice;
@@ -2318,8 +2373,8 @@ async function runAutopilotCycle({
               let postResp = await postPriceDiscount(safeDealPrice);
               let errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');
 
-              // Retry até 3x aguardando o ML reindexar o anúncio como candidate após o DELETE
-              for (let retryN = 1; retryN <= 3 && !postResp.ok && /no candidates found|invalid|conflict|locked/i.test(errTxt); retryN++) {
+              // Retry até 3x aguardando o ML reindexar o anúncio como candidate após o DELETE ou em erro 500 temporário
+              for (let retryN = 1; retryN <= 3 && !postResp.ok && (postResp.status >= 500 || /no candidates found|invalid|conflict|locked|internal_server_error/i.test(errTxt)); retryN++) {
                 await sleep(3500);
                 postResp = await postPriceDiscount(safeDealPrice);
                 errTxt = postResp.ok ? '' : await postResp.text().catch(() => '');

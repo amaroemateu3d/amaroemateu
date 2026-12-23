@@ -597,6 +597,38 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
   // 2. Busca detalhes em lotes via /items/bulk (com fallback automático para /items/{id})
   const rawItems = await fetchMlItemsBatch(allItemIds, accessToken);
 
+  // 2B. Busca promoções ATIVAS reais (/seller-promotions/items/{id}?app_version=v2) pois /items/{id} oculta PRICE_DISCOUNT em contas User Products!
+  const livePromoById = new Map();
+  const activeIdsForPromo = rawItems
+    .filter((it) => it?.id && it.status === 'active')
+    .map((it) => String(it.id));
+  const promoChunk = 8;
+  for (let i = 0; i < activeIdsForPromo.length; i += promoChunk) {
+    const batch = activeIdsForPromo.slice(i, i + promoChunk);
+    await Promise.all(
+      batch.map(async (itemId) => {
+        try {
+          const prData = await mlProxyFetch(`/seller-promotions/items/${encodeURIComponent(itemId)}?app_version=v2`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          const promos = Array.isArray(prData) ? prData : (prData?.results || []);
+          const started = promos
+            .filter((p) => p?.status === 'started' && Number(p.price || 0) > 0)
+            .sort((a, b) => Number(a.price) - Number(b.price));
+          if (started.length > 0) {
+            const best = started[0];
+            livePromoById.set(itemId, {
+              promoPrice: Number(best.price),
+              origPrice: Number(best.original_price || 0)
+            });
+          }
+        } catch {
+          // silencioso
+        }
+      })
+    );
+  }
+
   // 3. Busca registros atuais no Supabase para PRESERVAR vínculos FT (ft_id) e estoque físico (stock_physical)
   const existingListings = await fetchStoredMlListings(safeEmpId);
   const existingMap = new Map();
@@ -620,7 +652,15 @@ export async function syncListingsFromML(empresaId = DEFAULT_EMPRESA_ID) {
 
     const parentSku = extractParentSku(item);
     const parentThumb = toHttpsUrl(item.secure_thumbnail || item.thumbnail || '');
-    const { price, price_promo } = extractItemPrices(item);
+    let { price, price_promo } = extractItemPrices(item);
+    const livePromo = livePromoById.get(mlItemId);
+    if (livePromo && livePromo.promoPrice > 0) {
+      const fullBase = Math.max(price, livePromo.origPrice || 0, Number(item.base_price || 0));
+      if (fullBase > livePromo.promoPrice + 0.01) {
+        price = fullBase;
+        price_promo = livePromo.promoPrice;
+      }
+    }
     const logisticType = item.shipping?.logistic_type || 'default';
 
     const rawVars = Array.isArray(item.variations) ? item.variations : [];
