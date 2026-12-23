@@ -1352,6 +1352,27 @@ export default function MarketingIa() {
     }
   };
 
+  // Sobe automaticamente o vídeo Reels gerado/importado para o Supabase Storage (evitando perder o vídeo ao agendar!)
+  const uploadGeneratedVideoToCloud = async (videoObj, ftIdArg = '') => {
+    if (!videoObj) return null;
+    if (videoObj.publicUrl && /^https?:\/\//i.test(videoObj.publicUrl)) {
+      return videoObj.publicUrl;
+    }
+    if (!videoObj.blob) return null;
+    const ftSlug = String(ftIdArg || selectedProduct?.ft_id || 'reels').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const ext = videoObj.ext || 'mp4';
+    const path = `marketing/${ftSlug}_${Date.now()}.${ext}`;
+    const { error: upErr } = await supabase.storage
+      .from('produtos')
+      .upload(path, videoObj.blob, {
+        contentType: videoObj.mimeType || (ext === 'mp4' ? 'video/mp4' : 'video/webm'),
+        upsert: true,
+      });
+    if (upErr) throw upErr;
+    const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
+    return pubData?.publicUrl || null;
+  };
+
   const handleImportMeshyVideo = async (file) => {
     if (!file) return;
     if (!selectedProduct) return alert('Selecione um produto primeiro.');
@@ -1376,8 +1397,22 @@ export default function MarketingIa() {
         customAudioFile,
         onProgress: (pct) => setVideoProgress(pct),
       });
-      setGeneratedVideo(res);
+      // Sobe automaticamente na nuvem e já preenche draft.mediaUrlsText com a URL real do vídeo!
+      let cloudUrl = null;
+      try {
+        cloudUrl = await uploadGeneratedVideoToCloud(res, selectedProduct?.ft_id);
+      } catch (upErr) {
+        console.warn('[Reels] Aviso ao subir vídeo do Meshy automaticamente:', upErr);
+      }
+      setGeneratedVideo({ ...res, publicUrl: cloudUrl });
       setPostType('reels');
+      if (cloudUrl) {
+        setDraft((prev) => ({
+          ...prev,
+          title: prev.title || `REELS — ${selectedProduct?.titulo || ''}`,
+          mediaUrlsText: cloudUrl,
+        }));
+      }
       setStudioStep(3);
     } catch (err) {
       alert('Erro ao importar vídeo do Meshy: ' + (err?.message || String(err)));
@@ -1421,8 +1456,22 @@ export default function MarketingIa() {
         customAudioFile,
         onProgress: (pct) => setVideoProgress(pct),
       });
-      setGeneratedVideo(res);
+      // Sobe automaticamente para a nuvem e substitui as fotos pela URL real do vídeo no post!
+      let cloudUrl = null;
+      try {
+        cloudUrl = await uploadGeneratedVideoToCloud(res, selectedProduct?.ft_id);
+      } catch (upErr) {
+        console.warn('[Reels] Aviso ao subir vídeo gerado automaticamente:', upErr);
+      }
+      setGeneratedVideo({ ...res, publicUrl: cloudUrl });
       setPostType('reels');
+      if (cloudUrl) {
+        setDraft((prev) => ({
+          ...prev,
+          title: prev.title || `REELS — ${selectedProduct?.titulo || ''}`,
+          mediaUrlsText: cloudUrl,
+        }));
+      }
       setStudioStep(3);
     } catch (err) {
       alert('Erro ao gerar vídeo Reels: ' + (err?.message || String(err)));
@@ -1432,26 +1481,19 @@ export default function MarketingIa() {
   };
 
   const handleUploadVideoToPost = async () => {
-    if (!generatedVideo?.blob) return;
+    if (!generatedVideo?.blob && !generatedVideo?.publicUrl) return;
     setUploadingMedia(true);
     try {
-      const path = `marketing/${selectedProduct?.ft_id || 'reels'}_${Date.now()}.${generatedVideo.ext}`;
-      const { error: upErr } = await supabase.storage
-        .from('produtos')
-        .upload(path, generatedVideo.blob, {
-          contentType: generatedVideo.mimeType || 'video/mp4',
-          upsert: true,
-        });
-      if (upErr) throw upErr;
-      const { data: pubData } = supabase.storage.from('produtos').getPublicUrl(path);
-      if (pubData?.publicUrl) {
+      const pubUrl = await uploadGeneratedVideoToCloud(generatedVideo, selectedProduct?.ft_id);
+      if (pubUrl) {
+        setGeneratedVideo((prev) => (prev ? { ...prev, publicUrl: pubUrl } : prev));
         setPostType('reels');
         setDraft((prev) => ({
           ...prev,
           title: prev.title || `REELS — ${selectedProduct?.titulo || ''}`,
-          mediaUrlsText: pubData.publicUrl,
+          mediaUrlsText: pubUrl,
         }));
-        alert('☁️ Vídeo Reels salvo na nuvem e preenchido no post! (Obs.: se o navegador gravou em .webm, recomendamos baixar para postar no app ou usar Chrome atualizado para gerar .mp4 direto para a API.)');
+        alert('☁️ Vídeo Reels salvo na nuvem e anexado ao post! (Obs.: se o navegador gravou em .webm, recomendamos baixar para postar no app ou usar Chrome atualizado para gerar .mp4 direto para a API.)');
       }
     } catch (err) {
       alert('Erro ao enviar vídeo para a nuvem: ' + (err?.message || String(err)));
@@ -1531,7 +1573,7 @@ export default function MarketingIa() {
 
   const handleSavePost = async (targetStatus = 'draft') => {
     if (!draft.caption.trim()) return alert('Gere ou escreva uma legenda antes de salvar.');
-    const rawMediaUrls = draft.mediaUrlsText
+    let rawMediaUrls = draft.mediaUrlsText
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -1539,12 +1581,36 @@ export default function MarketingIa() {
     if (targetStatus === 'scheduled' && !draft.scheduledAt) {
       return alert('Escolha a data e hora para agendar o post.');
     }
-    if (targetStatus === 'scheduled' && rawMediaUrls.length === 0) {
-      return alert('Para agendar publicação automática no Instagram, informe pelo menos 1 URL de imagem (ou vídeo para Reels).');
-    }
 
     setSavingPost(true);
     try {
+      // Rede de segurança: se for REELS e houver vídeo gerado na memória ainda não salvo em mediaUrlsText, sobe automaticamente agora!
+      const hasVideoUrl = rawMediaUrls.some((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
+      if (postType === 'reels' && !hasVideoUrl && (generatedVideo?.publicUrl || generatedVideo?.blob)) {
+        const autoVidUrl = await uploadGeneratedVideoToCloud(generatedVideo, selectedProduct?.ft_id);
+        if (autoVidUrl) {
+          rawMediaUrls = [autoVidUrl];
+          setGeneratedVideo((prev) => (prev ? { ...prev, publicUrl: autoVidUrl } : prev));
+          setDraft((prev) => ({ ...prev, mediaUrlsText: autoVidUrl }));
+        }
+      }
+
+      if (targetStatus === 'scheduled' && rawMediaUrls.length === 0) {
+        throw new Error('Para agendar publicação automática no Instagram, informe pelo menos 1 URL de imagem (ou vídeo para Reels).');
+      }
+      if (targetStatus === 'scheduled' && postType === 'reels' && !rawMediaUrls.some((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u))) {
+        throw new Error('Este post está como REELS mas ainda não possui arquivo de vídeo (.mp4) anexado! Gere/importe o vídeo no Passo 2 ou mude o formato para Carrossel.');
+      }
+      if (targetStatus === 'scheduled' && postType === 'reels' && rawMediaUrls.some((u) => /\.webm(\?|$)/i.test(u))) {
+        const keepWebm = window.confirm(
+          '⚠️ Atenção: seu navegador gravou este vídeo em .webm, e a API do Instagram só aceita .mp4/.mov para publicação automática.\n\nRecomendado usar Chrome/Edge atualizado (grava em .mp4) ou subir um vídeo .mp4 do Meshy.\n\nDeseja agendar mesmo assim?'
+        );
+        if (!keepWebm) {
+          setSavingPost(false);
+          return;
+        }
+      }
+
       const effectivePostType = postType === 'feed' && rawMediaUrls.length >= 2 ? 'carousel' : postType;
       const mediaUrls =
         targetStatus === 'scheduled'
@@ -1601,9 +1667,32 @@ export default function MarketingIa() {
       return;
     }
     const baseType = postObj.post_type || postType;
-    const rawUrls = Array.isArray(postObj.media_urls)
+    let rawUrls = Array.isArray(postObj.media_urls)
       ? postObj.media_urls
       : draft.mediaUrlsText.split('\n').map((s) => s.trim()).filter(Boolean);
+
+    // Se estiver publicando do Estúdio como REELS com vídeo gerado em memória ainda não anexado, sobe automaticamente antes de publicar!
+    const hasVideoUrlNow = rawUrls.some((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
+    if (baseType === 'reels' && !hasVideoUrlNow && !postObj.id && (generatedVideo?.publicUrl || generatedVideo?.blob)) {
+      setPublishingNow(true);
+      try {
+        const autoVidUrl = await uploadGeneratedVideoToCloud(generatedVideo, selectedProduct?.ft_id);
+        if (autoVidUrl) {
+          rawUrls = [autoVidUrl];
+          setGeneratedVideo((prev) => (prev ? { ...prev, publicUrl: autoVidUrl } : prev));
+          setDraft((prev) => ({ ...prev, mediaUrlsText: autoVidUrl }));
+        }
+      } catch (upErr) {
+        setPublishingNow(false);
+        return alert('Erro ao subir vídeo Reels para a nuvem: ' + (upErr?.message || String(upErr)));
+      }
+      setPublishingNow(false);
+    }
+
+    if (baseType === 'reels' && !rawUrls.some((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u))) {
+      return alert('⚠️ Este post está marcado como REELS, mas contém apenas fotos (.jpg) e nenhum vídeo (.mp4). Clique em Editar para gerar/importar o vídeo ou mude o formato para Carrossel.');
+    }
+
     const effectivePostType = baseType === 'feed' && rawUrls.length >= 2 ? 'carousel' : baseType;
     const rawHashtagTokens = parseHashtagTokens(postObj.hashtags || '');
     if (rawHashtagTokens.length > MAX_IG_HASHTAGS) {

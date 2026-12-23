@@ -231,6 +231,12 @@ export default function MarketingStudioWizard({
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
+    if (postType === 'reels') {
+      const videoFromDraft = fromDraft.filter((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
+      if (videoFromDraft.length > 0) return videoFromDraft;
+      if (generatedVideo?.publicUrl) return [generatedVideo.publicUrl];
+      return [];
+    }
     if (fromDraft.length > 0) return fromDraft;
     const fromSlides = carouselSlides.map((s) => s.savedPublicUrl).filter(Boolean);
     if (fromSlides.length > 0) return fromSlides;
@@ -241,6 +247,10 @@ export default function MarketingStudioWizard({
     // Se há slides locais ainda não salvos no Storage, sobe silenciosamente antes de ir para a validação final
     if (postType !== 'reels' && carouselSlides.length > 0 && !carouselSlides.every((s) => s.savedPublicUrl)) {
       await handleUploadCarouselToPost(true);
+    }
+    // Se é Reels e há vídeo gerado/importado ainda só na memória, sobe automaticamente antes da validação final
+    if (postType === 'reels' && generatedVideo?.blob && !generatedVideo?.publicUrl) {
+      await handleUploadVideoToPost();
     }
     setPreviewSlideIdx(0);
     setStudioStep(4);
@@ -1947,19 +1957,38 @@ export default function MarketingStudioWizard({
                     {generatedVideo.hasAudio ? `🎶 ${generatedVideo.audioTrackLabel}` : '🔇 Sem áudio (p/ Áudio Viral)'}
                   </span>
                 </h3>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
                   <button type="button" className="btn-outline btn-sm" onClick={() => triggerBlobDownload(generatedVideo.blob, generatedVideo.filename)}>
                     <Download size={14} /> Baixar (.{generatedVideo.ext})
                   </button>
-                  <button
-                    type="button"
-                    className="btn-primary btn-sm"
-                    disabled={uploadingMedia}
-                    onClick={handleUploadVideoToPost}
-                    style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                  >
-                    <UploadCloud size={14} /> {uploadingMedia ? 'Enviando...' : 'Subir Vídeo p/ Publicação'}
-                  </button>
+                  {generatedVideo.publicUrl ? (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        padding: '5px 11px',
+                        borderRadius: '8px',
+                        background: 'rgba(16, 185, 129, 0.14)',
+                        border: '1px solid rgba(16, 185, 129, 0.35)',
+                        color: '#059669',
+                        fontSize: '0.78rem',
+                        fontWeight: 800,
+                      }}
+                    >
+                      <CheckCircle2 size={14} /> Salvo na nuvem e anexado ao post
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      disabled={uploadingMedia}
+                      onClick={handleUploadVideoToPost}
+                      style={{ background: '#059669', borderColor: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <UploadCloud size={14} /> {uploadingMedia ? 'Enviando p/ nuvem...' : 'Subir Vídeo p/ Nuvem'}
+                    </button>
+                  )}
                 </div>
               </div>
               {!generatedVideo.hasAudio && (
@@ -2477,8 +2506,12 @@ export default function MarketingStudioWizard({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: effectiveMediaUrlsForPublish.length > 0 ? '#059669' : '#dc2626', fontWeight: 700 }}>
                   {effectiveMediaUrlsForPublish.length > 0 ? <CheckCircle2 size={17} /> : <AlertCircle size={17} />}
                   {effectiveMediaUrlsForPublish.length > 0
-                    ? `Mídias prontas: ${effectiveMediaUrlsForPublish.length} ${effectiveMediaUrlsForPublish.length === 1 ? 'arquivo' : 'arquivos'}`
-                    : 'Nenhuma mídia pronta — volte ao Passo 2 ou 3'}
+                    ? postType === 'reels'
+                      ? `Vídeo Reels salvo na nuvem e pronto p/ publicar (${generatedVideo?.ext ? `.${generatedVideo.ext}` : 'vídeo'})`
+                      : `Mídias prontas: ${effectiveMediaUrlsForPublish.length} ${effectiveMediaUrlsForPublish.length === 1 ? 'arquivo' : 'arquivos'}`
+                    : postType === 'reels'
+                      ? 'Nenhum vídeo Reels salvo na nuvem — volte ao Passo 2 para gerar ou importar o .MP4'
+                      : 'Nenhuma mídia pronta — volte ao Passo 2 ou 3'}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: captionLen > 0 && captionLen <= 2200 ? '#059669' : '#d97706', fontWeight: 700 }}>
