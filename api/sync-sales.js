@@ -774,10 +774,14 @@ async function syncMlListingsStocks(tokenObj, allListings) {
       }
 
       if (nextStockMl !== Number(prev.stock_ml) || body.status !== prev.status || JSON.stringify(nextVars) !== JSON.stringify(prevVars)) {
+        prev.status = body.status || prev.status;
+        prev.stock_ml = nextStockMl;
+        prev.variations = nextVars;
+        prev.updated_at = nowIso;
         updates.push({
           ...prev,
           platform: prev.platform || 'ml',
-          status: body.status || prev.status,
+          status: prev.status,
           stock_ml: nextStockMl,
           variations: nextVars,
           updated_at: nowIso
@@ -859,6 +863,9 @@ async function syncShopeeListingsStocks(tokenObj, allListings) {
         }
 
         if (nextStock !== Number(prev.stock_ml) || JSON.stringify(nextVars) !== JSON.stringify(prev.variations)) {
+          prev.stock_ml = nextStock;
+          prev.variations = nextVars;
+          prev.updated_at = nowIso;
           updates.push({
             ...prev,
             platform: prev.platform || 'shopee',
@@ -2669,7 +2676,7 @@ function computeSplitStockTargets(physicalStock, hasMl, hasShopee) {
   return { mlTarget: null, shopeeTarget: null };
 }
 
-async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken, shopeeToken }) {
+async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken, shopeeToken, maxApiUpdates = 30 }) {
   if (!Array.isArray(dirtyFts) || dirtyFts.length === 0) {
     return { checked: 0, updatedMl: 0, updatedShopee: 0, details: [] };
   }
@@ -2688,7 +2695,10 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
       (l.status === 'active' || l.status === 'paused')
   );
   const shopeeListings = (allListings || []).filter(
-    (l) => l.platform === 'shopee' && l.ml_item_id && (l.status === 'active' || l.status === 'NORMAL')
+    (l) =>
+      l.platform === 'shopee' &&
+      l.ml_item_id &&
+      (l.status === 'active' || l.status === 'NORMAL' || l.status === 'paused')
   );
 
   const genderStem = (w) => (w.length >= 4 && (w.endsWith('o') || w.endsWith('a')) ? w.slice(0, -1) : w);
@@ -2900,9 +2910,17 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
         }
       }
 
-      const activeMlTargets = mlTargets.filter((t) => t.listing.status === 'active' || bucket.physical > 0);
+      const activeMlTargets = mlTargets.filter(
+        (t) => t.listing.status === 'active' || (t.listing.status === 'paused' && t.currentStock === 0 && bucket.physical > 0)
+      );
+      const activeShopeeTargets = shopeeTargets.filter(
+        (t) =>
+          t.listing.status === 'active' ||
+          t.listing.status === 'NORMAL' ||
+          (t.listing.status === 'paused' && t.currentStock === 0 && bucket.physical > 0)
+      );
       const hasMl = activeMlTargets.length > 0;
-      const hasShopee = shopeeTargets.length > 0;
+      const hasShopee = activeShopeeTargets.length > 0;
       if (!hasMl && !hasShopee) continue;
 
       const { mlTarget, shopeeTarget } = computeSplitStockTargets(bucket.physical, hasMl, hasShopee);
@@ -2910,17 +2928,19 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
       // Atualiza Mercado Livre se necessário
       if (mlHeaders && mlTarget !== null) {
         for (const t of activeMlTargets) {
+          if (updatedMl + updatedShopee >= maxApiUpdates) break;
           if (t.currentStock === mlTarget) continue;
           // Evita tentar enviar 0 para anúncio que já está pausado com 0
           if (t.listing.status === 'paused' && mlTarget === 0) continue;
           try {
-            const url = t.variationId
-              ? `${ML_API_BASE}/items/${encodeURIComponent(t.listing.ml_item_id)}/variations/${encodeURIComponent(t.variationId)}`
-              : `${ML_API_BASE}/items/${encodeURIComponent(t.listing.ml_item_id)}`;
+            const url = `${ML_API_BASE}/items/${encodeURIComponent(t.listing.ml_item_id)}`;
+            const bodyPayload = t.variationId
+              ? { variations: [{ id: Number(t.variationId), available_quantity: mlTarget }] }
+              : { available_quantity: mlTarget };
             const r = await fetch(url, {
               method: 'PUT',
               headers: mlHeaders,
-              body: JSON.stringify({ available_quantity: mlTarget }),
+              body: JSON.stringify(bodyPayload),
             });
             if (r.ok) {
               updatedMl += 1;
@@ -2947,7 +2967,8 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
 
       // Atualiza Shopee se necessário
       if (shopeeAccessToken && shopeeShopId && shopeeTarget !== null) {
-        for (const t of shopeeTargets) {
+        for (const t of activeShopeeTargets) {
+          if (updatedMl + updatedShopee >= maxApiUpdates) break;
           if (t.currentStock === shopeeTarget) continue;
           try {
             const locId = await resolveShopeeLocationId(t.listing.ml_item_id, t.modelId || 0);
@@ -3257,18 +3278,27 @@ export default async function handler(req, res) {
           }))
         })
       });
+    }
 
-      // 4.1. Auto-Rebalanceamento 50/50 nos Marketplaces (ML + Shopee) sempre que cair venda ou cancelamento!
+    // 4.1. Auto-Divisão / Auto-Rebalanceamento 50/50 contínuo nos Marketplaces (ML + Shopee)
+    // Prioriza FTs com venda/cancelamento agora e depois corrige qualquer outro produto simples/variação desalinhado!
+    if (!isBaseline) {
       try {
         const [mlTokReb, shpTokReb] = await Promise.all([
           getValidMlToken().catch(() => null),
           getValidShopeeToken().catch(() => null)
         ]);
+        const dirtySet = new Set(dirtyFts.map((r) => r.id));
+        const orderedFts = [
+          ...dirtyFts,
+          ...Array.from(ftsRowMap.values()).filter((r) => !dirtySet.has(r.id))
+        ];
         summary.stockSplitRebalance = await rebalanceMarketplacesForDirtyFts({
-          dirtyFts,
+          dirtyFts: orderedFts,
           allListings,
           mlToken: mlTokReb,
-          shopeeToken: shpTokReb
+          shopeeToken: shpTokReb,
+          maxApiUpdates: 30
         });
       } catch (rebErr) {
         summary.stockSplitRebalance = { error: rebErr?.message || String(rebErr) };
@@ -3327,6 +3357,7 @@ export default async function handler(req, res) {
         details: {
           ml: summary.ml,
           shopee: summary.shopee,
+          stockSplitRebalance: summary.stockSplitRebalance || null,
           autopilot: summary.autopilot
             ? {
                 ran: !!summary.autopilot.ran,

@@ -915,7 +915,7 @@ export default function Estoque() {
     }
   };
 
-  const handleUpdateShopeeStock = async ({ itemId, modelId = 0, availableQuantity }) => {
+  const handleUpdateShopeeStock = async ({ itemId, modelId = 0, availableQuantity }, { silent = false } = {}) => {
     const key = `shopee_${itemId}_${modelId}`;
     setMlUpdatingKey(key);
     try {
@@ -936,7 +936,9 @@ export default function Estoque() {
         })
       );
     } catch (e) {
-      alert('Erro ao atualizar estoque na Shopee: ' + (e?.message || String(e)));
+      if (!silent) {
+        alert('Erro ao atualizar estoque na Shopee: ' + (e?.message || String(e)));
+      }
       throw e;
     } finally {
       setMlUpdatingKey(null);
@@ -1082,7 +1084,7 @@ export default function Estoque() {
     setMappingModal({ isOpen: true, items: allTargets });
   };
 
-  const handleUpdateMlStock = async (listing, newQtyVal, variationId = null) => {
+  const handleUpdateMlStock = async (listing, newQtyVal, variationId = null, { silent = false } = {}) => {
     const editKey = variationId ? `${listing.ml_item_id}__${variationId}` : listing.ml_item_id;
     setMlUpdatingKey(editKey);
     try {
@@ -1101,7 +1103,10 @@ export default function Estoque() {
         return next;
       });
     } catch (e) {
-      alert('Erro ao atualizar estoque no Mercado Livre: ' + (e.message || String(e)));
+      if (!silent) {
+        alert('Erro ao atualizar estoque no Mercado Livre: ' + (e.message || String(e)));
+      }
+      throw e;
     } finally {
       setMlUpdatingKey(null);
     }
@@ -1424,7 +1429,7 @@ export default function Estoque() {
         if (Number(mlRef.stock_ml) === mlTarget) continue;
         if (mlRef.status === 'paused' && mlTarget === 0) continue;
         try {
-          await handleUpdateMlStock(mlRef.listing, mlTarget, mlRef.variationId);
+          await handleUpdateMlStock(mlRef.listing, mlTarget, mlRef.variationId, { silent: true });
           updatedMl += 1;
         } catch (err) {
           errors.push(`ML ${mlRef.ml_item_id}: ${err?.message || String(err)}`);
@@ -1441,7 +1446,7 @@ export default function Estoque() {
             itemId: shRef.ml_item_id,
             modelId: shRef.variationId || 0,
             availableQuantity: shopeeTarget
-          });
+          }, { silent: true });
           updatedShopee += 1;
         } catch (err) {
           errors.push(`Shopee ${shRef.ml_item_id}: ${err?.message || String(err)}`);
@@ -1712,7 +1717,12 @@ export default function Estoque() {
 
       setSaving(true);
       try {
+        const currentTotal = Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0);
+        const nextTotal = Math.max(0, calculateNewStock(currentTotal, adjustment));
         await updateRowInSupabase(item, location, adjustment);
+        if (!item.isKit) {
+          await handleSplitItemStock5050(item, nextTotal, { silent: true });
+        }
         await fetchEstoque();
 
         setAdjustments(prev => {
@@ -1738,7 +1748,12 @@ export default function Estoque() {
         const item = allRows.find(r => r.rowKey === key);
         if (item) {
           try {
+            const currentTotal = Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0);
+            const nextTotal = Math.max(0, calculateNewStock(currentTotal, adjustment));
             await updateRowInSupabase(item, location, adjustment);
+            if (!item.isKit) {
+              await handleSplitItemStock5050(item, nextTotal, { silent: true });
+            }
           } catch {
             errorCount++;
           }
