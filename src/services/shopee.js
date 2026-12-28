@@ -476,13 +476,28 @@ export async function fetchStoredShopeeListings(empresaId = DEFAULT_EMPRESA_ID) 
   return [];
 }
 
-export async function upsertShopeeListingsToDb(listingsArray, empresaId = DEFAULT_EMPRESA_ID) {
+export async function upsertShopeeListingsToDb(listingsArray, empresaId = DEFAULT_EMPRESA_ID, { throwOnError = false } = {}) {
   const safeEmpId = empresaId || DEFAULT_EMPRESA_ID;
   if (!Array.isArray(listingsArray) || listingsArray.length === 0) return [];
 
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(`${LOCAL_LISTINGS_CACHE_KEY}_${safeEmpId}`, JSON.stringify(listingsArray));
-  }
+  const normalizedPayload = listingsArray.map((row) => ({
+    empresa_id: row.empresa_id || safeEmpId,
+    platform: row.platform || 'shopee',
+    ml_item_id: String(row.ml_item_id),
+    title: row.title ?? null,
+    sku: row.sku ?? '',
+    thumbnail_url: row.thumbnail_url ?? null,
+    permalink: row.permalink ?? null,
+    status: row.status ?? null,
+    price: row.price ?? null,
+    price_promo: row.price_promo ?? null,
+    stock_ml: row.stock_ml ?? 0,
+    stock_physical: row.stock_physical ?? 0,
+    logistic_type: row.logistic_type ?? null,
+    variations: Array.isArray(row.variations) ? row.variations : [],
+    ft_id: row.ft_id ?? null,
+    updated_at: row.updated_at || new Date().toISOString()
+  }));
 
   try {
     const resp = await fetch(
@@ -493,17 +508,41 @@ export async function upsertShopeeListingsToDb(listingsArray, empresaId = DEFAUL
           ...getSupaHeaders(),
           Prefer: 'resolution=merge-duplicates,return=representation'
         },
-        body: JSON.stringify(listingsArray)
+        body: JSON.stringify(normalizedPayload)
       }
     );
     if (resp.ok) {
-      return await resp.json();
+      const savedRows = await resp.json();
+      if (typeof window !== 'undefined' && Array.isArray(savedRows) && savedRows.length > 0) {
+        try {
+          const cacheKey = `${LOCAL_LISTINGS_CACHE_KEY}_${safeEmpId}`;
+          const prevRaw = localStorage.getItem(cacheKey);
+          const prevList = prevRaw ? JSON.parse(prevRaw) : [];
+          const mergedMap = new Map();
+          if (Array.isArray(prevList)) {
+            prevList.forEach((item) => {
+              if (item?.ml_item_id) mergedMap.set(String(item.ml_item_id), item);
+            });
+          }
+          savedRows.forEach((item) => {
+            if (item?.ml_item_id) mergedMap.set(String(item.ml_item_id), item);
+          });
+          localStorage.setItem(cacheKey, JSON.stringify(Array.from(mergedMap.values())));
+        } catch {
+          // ignore cache error
+        }
+      }
+      return savedRows;
     } else {
       const errTxt = await resp.text();
       console.warn('[Shopee Service] Aviso no upsert de marketplace_listings (Shopee):', errTxt);
+      if (throwOnError) {
+        throw new Error(`Falha ao salvar vínculo Shopee no banco (${resp.status}): ${errTxt}`);
+      }
     }
   } catch (e) {
     console.warn('[Shopee Service] Erro de rede no upsert de marketplace_listings (Shopee):', e);
+    if (throwOnError) throw e;
   }
 
   return listingsArray;
@@ -516,9 +555,11 @@ export async function upsertShopeeListingsToDb(listingsArray, empresaId = DEFAUL
 export function extractFtIdFromShopeeSku(sku) {
   if (!sku || typeof sku !== 'string') return null;
   const clean = sku.trim().toUpperCase();
-  const match = clean.match(/\b(FT[-_\s]?\d{1,4}[A-Z]?)\b/i);
+  const match = clean.match(/\bFT[-_\s]?(\d{1,4})([A-Z])?\b/i);
   if (match) {
-    return match[1].replace(/[-_\s]+/g, '-').toUpperCase();
+    const num = String(parseInt(match[1], 10)).padStart(2, '0');
+    const suffix = match[2] ? match[2].toUpperCase() : '';
+    return `FT-${num}${suffix}`;
   }
   return null;
 }
@@ -895,19 +936,24 @@ export function collectUnmappedTargetsFromShopeeListings(listings = []) {
 
 export async function saveShopeeFtMappingsAndPropagateSku({
   empresaId = DEFAULT_EMPRESA_ID,
-  mappingsByKey = {},
+  mappingsByKey,
+  mappingsMap,
   skuByKey = {},
-  propagateSku = true
+  propagateSku = true,
+  allowClear = false
 }) {
   const safeEmpId = empresaId || DEFAULT_EMPRESA_ID;
+  const effectiveMappings = mappingsByKey || mappingsMap || {};
   const currentListings = await fetchStoredShopeeListings(safeEmpId);
   const listingsMap = new Map();
   currentListings.forEach((l) => listingsMap.set(String(l.ml_item_id), { ...l }));
 
   const ftsToUpdateSku = new Map();
+  const touchedItemIds = new Set();
 
-  Object.entries(mappingsByKey).forEach(([targetKey, chosenFtKey]) => {
-    if (!chosenFtKey) return;
+  Object.entries(effectiveMappings).forEach(([targetKey, rawChosenFtKey]) => {
+    const chosenFtKey = rawChosenFtKey ? String(rawChosenFtKey).trim() : '';
+    if (!chosenFtKey && !allowClear) return;
 
     let itemId = targetKey;
     let variationId = null;
@@ -917,41 +963,46 @@ export async function saveShopeeFtMappingsAndPropagateSku({
       variationId = parts[1];
     }
 
+    const nextFtValue = chosenFtKey || null;
     const listing = listingsMap.get(String(itemId));
     if (listing) {
       if (variationId && Array.isArray(listing.variations) && listing.variations.length > 0) {
         listing.variations = listing.variations.map((v) =>
           String(v.id || v.model_id) === String(variationId)
-            ? { ...v, ft_id: chosenFtKey, ...(skuByKey[targetKey] ? { sku: skuByKey[targetKey] } : {}) }
+            ? { ...v, ft_id: nextFtValue, ...(skuByKey[targetKey] ? { sku: skuByKey[targetKey] } : {}) }
             : v
         );
       } else {
-        listing.ft_id = chosenFtKey;
+        listing.ft_id = nextFtValue;
         if (skuByKey[targetKey]) {
           listing.sku = skuByKey[targetKey];
         }
       }
       listing.updated_at = new Date().toISOString();
       listingsMap.set(String(itemId), listing);
-    } else {
+      touchedItemIds.add(String(itemId));
+    } else if (nextFtValue) {
       listingsMap.set(String(itemId), {
         empresa_id: safeEmpId,
         platform: 'shopee',
         ml_item_id: String(itemId),
         sku: skuByKey[targetKey] || '',
-        ft_id: variationId ? null : chosenFtKey,
+        ft_id: variationId ? null : nextFtValue,
         variations: variationId
-          ? [{ id: String(variationId), sku: skuByKey[targetKey] || '', ft_id: chosenFtKey }]
+          ? [{ id: String(variationId), sku: skuByKey[targetKey] || '', ft_id: nextFtValue }]
           : [],
         updated_at: new Date().toISOString()
       });
+      touchedItemIds.add(String(itemId));
     }
 
+    if (!nextFtValue) return;
+
     // Registra SKU para propagar para a FT e para o canal Shopee
-    if (chosenFtKey && chosenFtKey !== '__IGNORED__') {
-      const isVarKey = chosenFtKey.includes('__var__');
-      const ftId = isVarKey ? chosenFtKey.split('__var__')[0] : chosenFtKey;
-      const varId = isVarKey ? chosenFtKey.split('__var__')[1] : null;
+    if (nextFtValue !== '__IGNORED__') {
+      const isVarKey = nextFtValue.includes('__var__');
+      const ftId = isVarKey ? nextFtValue.split('__var__')[0] : nextFtValue;
+      const varId = isVarKey ? nextFtValue.split('__var__')[1] : null;
 
       const itemSku = String(
         skuByKey[targetKey] ||
@@ -983,7 +1034,22 @@ export async function saveShopeeFtMappingsAndPropagateSku({
     }
   });
 
-  const updatedListings = await upsertShopeeListingsToDb(Array.from(listingsMap.values()), safeEmpId);
+  const rowsToUpsert = Array.from(touchedItemIds)
+    .map((id) => listingsMap.get(id))
+    .filter(Boolean);
+
+  if (rowsToUpsert.length > 0) {
+    const savedRows = await upsertShopeeListingsToDb(rowsToUpsert, safeEmpId, { throwOnError: true });
+    if (Array.isArray(savedRows)) {
+      savedRows.forEach((row) => {
+        if (row?.ml_item_id) listingsMap.set(String(row.ml_item_id), row);
+      });
+    }
+  }
+
+  const updatedListings = Array.from(listingsMap.values()).sort((a, b) =>
+    String(a.title || '').localeCompare(String(b.title || ''))
+  );
 
   // Propaga SKU e marca 'cadastrado: true' no canal 'shopee' em ecommerce_overrides
   for (const [ftId, skuChanges] of ftsToUpdateSku.entries()) {
@@ -1003,7 +1069,7 @@ export async function saveShopeeFtMappingsAndPropagateSku({
             }
             if (Array.isArray(nextData.variacoesEstoque) && Object.keys(skuChanges.varSkus).length > 0) {
               nextData.variacoesEstoque = nextData.variacoesEstoque.map((v) =>
-                skuChanges.varSkus[v.id] ? { ...v, sku: skuChanges.varSkus[v.id] } : v
+                !v.sku && skuChanges.varSkus[v.id] ? { ...v, sku: skuChanges.varSkus[v.id] } : v
               );
               if (!nextData.sku) {
                 const firstVarSku = Object.values(skuChanges.varSkus)[0];

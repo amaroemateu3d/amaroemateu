@@ -809,10 +809,14 @@ export default function Estoque() {
   const handleDirectShopeeRowFtSelect = async (listing, variationId, selectedFtKey) => {
     try {
       const mappingKey = variationId ? `${listing.ml_item_id}__mlvar__${variationId}` : String(listing.ml_item_id);
+      const itemSku = variationId
+        ? listing.variations?.find((v) => String(v.id || v.model_id) === String(variationId))?.sku || listing.sku
+        : listing.sku;
       const updated = await saveShopeeFtMappingsAndPropagateSku({
-        mappingsMap: { [mappingKey]: selectedFtKey || null },
-        listings: shopeeListings,
-        ftsList: fts,
+        mappingsByKey: { [mappingKey]: selectedFtKey || '' },
+        skuByKey: itemSku ? { [mappingKey]: itemSku } : {},
+        propagateSku: true,
+        allowClear: true,
         empresaId
       });
       if (Array.isArray(updated)) setShopeeListings(updated);
@@ -908,7 +912,7 @@ export default function Estoque() {
             ml_item_id: listing.ml_item_id,
             variation_id: String(v.id),
             title: listing.title,
-            variation_name: v.name,
+            variation_name: v.name || v.attributes || '',
             sku: v.sku || listing.sku || '',
             thumbnail_url: v.thumbnail_url || listing.thumbnail_url || '',
             ft_id: v.ft_id || ''
@@ -989,7 +993,8 @@ export default function Estoque() {
         empresaId,
         mappingsByKey: { [targetKey]: chosenFtKey },
         skuByKey: itemSku ? { [targetKey]: itemSku } : {},
-        propagateSku: true
+        propagateSku: true,
+        allowClear: true
       });
       setMlListings(updatedListings);
       await fetchEstoque();
@@ -2828,7 +2833,7 @@ export default function Estoque() {
                                     />
                                   )}
                                   <div>
-                                    <span style={{ fontWeight: 700, color: 'var(--accent-hover)' }}>↳ {v.name}</span>
+                                    <span style={{ fontWeight: 700, color: 'var(--accent-hover)' }}>↳ {v.name || v.attributes || `Variação ${v.id}`}</span>
                                     <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
                                       ID Var: {v.id}
                                     </span>

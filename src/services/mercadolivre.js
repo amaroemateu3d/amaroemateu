@@ -470,34 +470,73 @@ export async function fetchStoredMlListings(empresaId = DEFAULT_EMPRESA_ID) {
   return [];
 }
 
-export async function upsertMlListingsToDb(listingsArray, empresaId = DEFAULT_EMPRESA_ID) {
+export async function upsertMlListingsToDb(listingsArray, empresaId = DEFAULT_EMPRESA_ID, { throwOnError = false } = {}) {
   const safeEmpId = empresaId || DEFAULT_EMPRESA_ID;
   if (!Array.isArray(listingsArray) || listingsArray.length === 0) return [];
 
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(`${LOCAL_LISTINGS_CACHE_KEY}_${safeEmpId}`, JSON.stringify(listingsArray));
-  }
+  const normalizedPayload = listingsArray.map((row) => ({
+    empresa_id: row.empresa_id || safeEmpId,
+    platform: row.platform || 'ml',
+    ml_item_id: String(row.ml_item_id),
+    title: row.title ?? null,
+    sku: row.sku ?? '',
+    thumbnail_url: row.thumbnail_url ?? null,
+    permalink: row.permalink ?? null,
+    status: row.status ?? null,
+    price: row.price ?? null,
+    price_promo: row.price_promo ?? null,
+    stock_ml: row.stock_ml ?? 0,
+    stock_physical: row.stock_physical ?? 0,
+    logistic_type: row.logistic_type ?? null,
+    variations: Array.isArray(row.variations) ? row.variations : [],
+    ft_id: row.ft_id ?? null,
+    updated_at: row.updated_at || new Date().toISOString()
+  }));
 
   try {
     const resp = await fetch(
-      `${getSupaUrl()}/rest/v1/marketplace_listings?on_conflict=ml_item_id`,
+      `${getSupaUrl()}/rest/v1/marketplace_listings?on_conflict=platform,ml_item_id`,
       {
         method: 'POST',
         headers: {
           ...getSupaHeaders(),
           Prefer: 'resolution=merge-duplicates,return=representation'
         },
-        body: JSON.stringify(listingsArray)
+        body: JSON.stringify(normalizedPayload)
       }
     );
     if (resp.ok) {
-      return await resp.json();
+      const savedRows = await resp.json();
+      if (typeof window !== 'undefined' && Array.isArray(savedRows) && savedRows.length > 0) {
+        try {
+          const cacheKey = `${LOCAL_LISTINGS_CACHE_KEY}_${safeEmpId}`;
+          const prevRaw = localStorage.getItem(cacheKey);
+          const prevList = prevRaw ? JSON.parse(prevRaw) : [];
+          const mergedMap = new Map();
+          if (Array.isArray(prevList)) {
+            prevList.forEach((item) => {
+              if (item?.ml_item_id) mergedMap.set(String(item.ml_item_id), item);
+            });
+          }
+          savedRows.forEach((item) => {
+            if (item?.ml_item_id) mergedMap.set(String(item.ml_item_id), item);
+          });
+          localStorage.setItem(cacheKey, JSON.stringify(Array.from(mergedMap.values())));
+        } catch {
+          // ignore cache error
+        }
+      }
+      return savedRows;
     } else {
       const errTxt = await resp.text();
       console.warn('[ML Service] Aviso no upsert de marketplace_listings:', errTxt);
+      if (throwOnError) {
+        throw new Error(`Falha ao salvar vínculo no banco (${resp.status}): ${errTxt}`);
+      }
     }
   } catch (e) {
     console.warn('[ML Service] Erro de rede no upsert de marketplace_listings:', e);
+    if (throwOnError) throw e;
   }
 
   return listingsArray;
@@ -745,7 +784,7 @@ export function collectUnmappedTargetsFromListings(listings = []) {
             ml_item_id: listing.ml_item_id,
             variation_id: String(v.id),
             title: listing.title,
-            variation_name: v.name,
+            variation_name: v.name || v.attributes || '',
             sku: v.sku || listing.sku || '',
             thumbnail_url: v.thumbnail_url || listing.thumbnail_url || '',
             price: v.price || listing.price_promo || listing.price || 0,
@@ -1114,7 +1153,8 @@ export async function saveFtMappingsAndPropagateSku({
   empresaId = DEFAULT_EMPRESA_ID,
   mappingsByKey = {}, // { 'MLB123': 'FT-16', 'MLB456__mlvar__999': 'FT-01__var__v_1' }
   skuByKey = {},      // { 'MLB123': 'SKU-PORTA-BATOM', ... }
-  propagateSku = true
+  propagateSku = true,
+  allowClear = false
 }) {
   const safeEmpId = empresaId || DEFAULT_EMPRESA_ID;
   const currentListings = await fetchStoredMlListings(safeEmpId);
@@ -1122,9 +1162,11 @@ export async function saveFtMappingsAndPropagateSku({
   currentListings.forEach((l) => listingsMap.set(String(l.ml_item_id), { ...l }));
 
   const ftsToUpdateSku = new Map(); // ftId -> { baseSku, varSkus: { varId: sku } }
+  const touchedItemIds = new Set();
 
-  Object.entries(mappingsByKey).forEach(([targetKey, chosenFtKey]) => {
-    if (!chosenFtKey) return;
+  Object.entries(mappingsByKey).forEach(([targetKey, rawChosenFtKey]) => {
+    const chosenFtKey = rawChosenFtKey ? String(rawChosenFtKey).trim() : '';
+    if (!chosenFtKey && !allowClear) return;
 
     let mlItemId = targetKey;
     let variationId = null;
@@ -1134,38 +1176,43 @@ export async function saveFtMappingsAndPropagateSku({
       variationId = parts[1];
     }
 
+    const nextFtValue = chosenFtKey || null;
     const listing = listingsMap.get(String(mlItemId));
     if (listing) {
       if (variationId && Array.isArray(listing.variations) && listing.variations.length > 0) {
         listing.variations = listing.variations.map((v) =>
           String(v.id) === String(variationId)
-            ? { ...v, ft_id: chosenFtKey, ...(skuByKey[targetKey] ? { sku: skuByKey[targetKey] } : {}) }
+            ? { ...v, ft_id: nextFtValue, ...(skuByKey[targetKey] ? { sku: skuByKey[targetKey] } : {}) }
             : v
         );
       } else {
-        listing.ft_id = chosenFtKey;
+        listing.ft_id = nextFtValue;
         if (skuByKey[targetKey]) {
           listing.sku = skuByKey[targetKey];
         }
       }
       listing.updated_at = new Date().toISOString();
       listingsMap.set(String(mlItemId), listing);
-    } else {
+      touchedItemIds.add(String(mlItemId));
+    } else if (nextFtValue) {
       listingsMap.set(String(mlItemId), {
         empresa_id: safeEmpId,
         platform: 'ml',
         ml_item_id: String(mlItemId),
         sku: skuByKey[targetKey] || '',
-        ft_id: variationId ? null : chosenFtKey,
+        ft_id: variationId ? null : nextFtValue,
         variations: variationId
-          ? [{ id: String(variationId), sku: skuByKey[targetKey] || '', ft_id: chosenFtKey }]
+          ? [{ id: String(variationId), sku: skuByKey[targetKey] || '', ft_id: nextFtValue }]
           : [],
         updated_at: new Date().toISOString()
       });
+      touchedItemIds.add(String(mlItemId));
     }
 
+    if (!nextFtValue) return;
+
     // Registra SKU para propagar para a FT e para o canal ML
-    const parsed = parseFtTargetKey(chosenFtKey);
+    const parsed = parseFtTargetKey(nextFtValue);
     if (!parsed.isIgnored && parsed.ftId) {
       const itemSku = String(
         skuByKey[targetKey] ||
@@ -1202,7 +1249,22 @@ export async function saveFtMappingsAndPropagateSku({
     }
   });
 
-  const updatedListings = await upsertMlListingsToDb(Array.from(listingsMap.values()), safeEmpId);
+  const rowsToUpsert = Array.from(touchedItemIds)
+    .map((id) => listingsMap.get(id))
+    .filter(Boolean);
+
+  if (rowsToUpsert.length > 0) {
+    const savedRows = await upsertMlListingsToDb(rowsToUpsert, safeEmpId, { throwOnError: true });
+    if (Array.isArray(savedRows)) {
+      savedRows.forEach((row) => {
+        if (row?.ml_item_id) listingsMap.set(String(row.ml_item_id), row);
+      });
+    }
+  }
+
+  const updatedListings = Array.from(listingsMap.values()).sort((a, b) =>
+    String(a.title || '').localeCompare(String(b.title || ''))
+  );
 
   // Propaga SKU e flag 'cadastrado: true' para fichas_tecnicas e ecommerce_overrides
   for (const [ftId, skuChanges] of ftsToUpdateSku.entries()) {

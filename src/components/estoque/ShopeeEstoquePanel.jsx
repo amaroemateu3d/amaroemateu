@@ -27,6 +27,13 @@ export default function ShopeeEstoquePanel({
   const [updatingKey, setUpdatingKey] = useState(null);
 
   const ftCatalogOptions = useMemo(() => buildFtCatalogOptions(ftsList), [ftsList]);
+  const validOptionValues = useMemo(() => {
+    const s = new Set(ftCatalogOptions.map((o) => o.value));
+    s.add('__IGNORED__');
+    return s;
+  }, [ftCatalogOptions]);
+
+  const isValidFtLink = (ftVal) => Boolean(ftVal && validOptionValues.has(ftVal));
 
   // Mapeamento rápido de FTs para busca de estoque físico
   const ftsMap = useMemo(() => {
@@ -103,11 +110,12 @@ export default function ShopeeEstoquePanel({
 
   const unmappedCount = useMemo(() => {
     return listings.filter((l) => {
-      if (!l.ft_id) return true;
-      if (Array.isArray(l.variations) && l.variations.some((v) => !v.ft_id)) return true;
-      return false;
+      if (Array.isArray(l.variations) && l.variations.length > 0) {
+        return l.variations.some((v) => !isValidFtLink(v.ft_id));
+      }
+      return !isValidFtLink(l.ft_id);
     }).length;
-  }, [listings]);
+  }, [listings, validOptionValues]);
 
   const activeCount = useMemo(() => listings.filter((l) => l.status === 'active').length, [listings]);
   const pausedCount = useMemo(() => listings.filter((l) => l.status === 'paused').length, [listings]);
@@ -117,7 +125,9 @@ export default function ShopeeEstoquePanel({
       if (statusFilter === 'active' && item.status !== 'active') return false;
       if (statusFilter === 'paused' && item.status !== 'paused') return false;
       if (statusFilter === 'unmapped') {
-        const isUnmapped = !item.ft_id || (Array.isArray(item.variations) && item.variations.some((v) => !v.ft_id));
+        const isUnmapped = Array.isArray(item.variations) && item.variations.length > 0
+          ? item.variations.some((v) => !isValidFtLink(v.ft_id))
+          : !isValidFtLink(item.ft_id);
         if (!isUnmapped) return false;
       }
 
@@ -668,7 +678,8 @@ export default function ShopeeEstoquePanel({
                       const vIdStr = String(v.id || v.model_id);
                       const varKey = `${listing.ml_item_id}_${vIdStr}`;
                       const varEditVal = stockEdits[varKey] !== undefined ? stockEdits[varKey] : v.stock_ml;
-                      const varPhys = resolvePhysicalStock(v.ft_id || listing.ft_id);
+                      const validVarFt = isValidFtLink(v.ft_id) ? v.ft_id : '';
+                      const varPhys = resolvePhysicalStock(validVarFt);
 
                       rows.push(
                         <tr key={varKey} style={{ background: 'rgba(255, 237, 213, 0.25)' }}>
@@ -697,14 +708,14 @@ export default function ShopeeEstoquePanel({
 
                           <td>
                             <select
-                              value={v.ft_id || ''}
+                              value={validVarFt}
                               onChange={(e) => onDirectRowFtSelect(listing, vIdStr, e.target.value)}
                               style={{
                                 width: '100%',
                                 padding: '0.35rem 0.5rem',
                                 borderRadius: '7px',
-                                border: `1px solid ${v.ft_id ? '#10B981' : 'var(--border-color)'}`,
-                                background: v.ft_id ? 'rgba(16,185,129,0.08)' : 'var(--bg-surface)',
+                                border: `1px solid ${validVarFt ? '#10B981' : 'var(--border-color)'}`,
+                                background: validVarFt ? 'rgba(16,185,129,0.08)' : 'var(--bg-surface)',
                                 fontSize: '0.78rem',
                                 fontWeight: 600,
                                 color: 'var(--text-primary)'
