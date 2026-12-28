@@ -834,19 +834,45 @@ export async function updateMlListingStock({
     if (!variationId) {
       throw new Error('Este anúncio possui variações. Informe a variação para atualizar o estoque no Mercado Livre.');
     }
-    // Regra oficial da API do ML: quando há variações, não é permitido enviar available_quantity na raiz.
-    // Enviamos o array de variações preservando as quantidades das demais e atualizando a variação alvo.
+    // Atualiza apenas a variação alvo no ML (evita sobrescrever outras variações em atualizações consecutivas)
     putBody = {
-      variations: listing.variations.map((v) => ({
-        id: Number(v.id),
-        available_quantity: String(v.id) === String(variationId) ? qty : Number(v.stock_ml ?? 0)
-      }))
+      variations: [
+        {
+          id: Number(variationId),
+          available_quantity: qty
+        }
+      ]
     };
 
-    nextVariations = listing.variations.map((v) =>
+    const storedList = await fetchStoredMlListings(safeEmpId);
+    const freshRow = storedList.find((r) => String(r.ml_item_id) === String(listing.ml_item_id)) || listing;
+    const baseVars = Array.isArray(freshRow.variations) && freshRow.variations.length > 0
+      ? freshRow.variations
+      : listing.variations;
+
+    nextVariations = baseVars.map((v) =>
       String(v.id) === String(variationId) ? { ...v, stock_ml: qty } : v
     );
     nextTotalStockMl = nextVariations.reduce((acc, v) => acc + Number(v.stock_ml || 0), 0);
+
+    await mlProxyFetch(`/items/${encodeURIComponent(listing.ml_item_id)}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(putBody)
+    });
+
+    const updatedListing = {
+      ...freshRow,
+      stock_ml: nextTotalStockMl,
+      variations: nextVariations,
+      updated_at: new Date().toISOString()
+    };
+
+    await upsertMlListingsToDb([updatedListing], safeEmpId);
+    return updatedListing;
   } else {
     putBody = { available_quantity: qty };
   }

@@ -2691,11 +2691,93 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
     (l) => l.platform === 'shopee' && l.ml_item_id && (l.status === 'active' || l.status === 'NORMAL')
   );
 
-  const matchVarName = (labelA, labelB) => {
-    const a = normStr(labelA);
-    const b = normStr(labelB);
-    if (!a || !b) return false;
-    return a === b || a.includes(b) || b.includes(a);
+  const genderStem = (w) => (w.length >= 4 && (w.endsWith('o') || w.endsWith('a')) ? w.slice(0, -1) : w);
+  const sameWord = (a, b) => a === b || (a.length >= 4 && b.length >= 4 && genderStem(a) === genderStem(b));
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasWholePhrase = (text, phrase) => {
+    if (!text || !phrase) return false;
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(phrase)}(?:$|[^a-z0-9])`, 'i');
+    if (re.test(text)) return true;
+    if (!phrase.includes(' ') && phrase.length >= 4 && (phrase.endsWith('o') || phrase.endsWith('a'))) {
+      const alt = phrase.slice(0, -1) + (phrase.endsWith('o') ? 'a' : 'o');
+      const reAlt = new RegExp(`(?:^|[^a-z0-9])${escapeRe(alt)}(?:$|[^a-z0-9])`, 'i');
+      return reAlt.test(text);
+    }
+    return false;
+  };
+  const matchVarIdStrict = (ftVars, { sku, variationName, title }) => {
+    if (!Array.isArray(ftVars) || ftVars.length === 0) return null;
+    const cSku = normStr(sku);
+    if (cSku) {
+      const skuHits = ftVars.filter((v) => v.sku && normStr(v.sku) === cSku);
+      if (skuHits.length === 1) return String(skuHits[0].id);
+    }
+    const cVar = normStr(variationName);
+    if (cVar) {
+      const exactFull = ftVars.filter((v) => normStr(v.nome) === cVar);
+      if (exactFull.length === 1) return String(exactFull[0].id);
+      const segments = cVar.split(/[,/|]/).map((s) => s.trim()).filter(Boolean);
+      if (segments.some((seg) => seg.includes('+'))) return null;
+      const segHits = ftVars.filter((v) => {
+        const vn = normStr(v.nome);
+        return segments.some((seg) => sameWord(seg, vn));
+      });
+      if (segHits.length === 1) return String(segHits[0].id);
+      const varPhraseHits = ftVars.filter((v) => hasWholePhrase(cVar, normStr(v.nome)));
+      if (varPhraseHits.length === 1) return String(varPhraseHits[0].id);
+    }
+    if (cSku) {
+      const suffix = cSku.replace(/^ft\s*-?\s*\d+\s*[-_]?\s*/i, '').trim();
+      if (suffix && !suffix.includes('+')) {
+        const sufExact = ftVars.filter((v) => sameWord(suffix, normStr(v.nome)));
+        if (sufExact.length === 1) return String(sufExact[0].id);
+        if (suffix.length === 1) {
+          const initHits = ftVars.filter((v) => normStr(v.nome).startsWith(suffix));
+          if (initHits.length === 1) return String(initHits[0].id);
+        }
+      }
+    }
+    const cTitle = normStr(title);
+    if (cTitle && !cVar) {
+      const titleHits = ftVars.filter((v) => hasWholePhrase(cTitle, normStr(v.nome)));
+      if (titleHits.length === 1) return String(titleHits[0].id);
+    }
+    return null;
+  };
+  const shopeeLocationCache = new Map();
+  const resolveShopeeLocationId = async (itemId, modelId) => {
+    const cacheKey = `${itemId}_${modelId || 0}`;
+    if (shopeeLocationCache.has(cacheKey)) return shopeeLocationCache.get(cacheKey);
+    let locId = '';
+    try {
+      if (Number(modelId) > 0) {
+        const mResp = await shopeeSignedFetch('/api/v2/product/get_model_list', {
+          method: 'GET',
+          token: shopeeAccessToken,
+          shopId: shopeeShopId,
+          query: { item_id: Number(itemId) },
+        });
+        const models = Array.isArray(mResp?.response?.model) ? mResp.response.model : [];
+        models.forEach((m) => {
+          const lid = String(m?.stock_info_v2?.seller_stock?.[0]?.location_id || '').trim();
+          shopeeLocationCache.set(`${itemId}_${m.model_id}`, lid);
+        });
+        locId = shopeeLocationCache.get(cacheKey) || '';
+      } else {
+        const bResp = await shopeeSignedFetch('/api/v2/product/get_item_base_info', {
+          method: 'GET',
+          token: shopeeAccessToken,
+          shopId: shopeeShopId,
+          query: { item_id_list: String(itemId) },
+        });
+        const itemInfo = Array.isArray(bResp?.response?.item_list) ? bResp.response.item_list[0] : null;
+        locId = String(itemInfo?.stock_info_v2?.seller_stock?.[0]?.location_id || '').trim();
+        shopeeLocationCache.set(cacheKey, locId);
+      }
+    } catch {
+      shopeeLocationCache.set(cacheKey, '');
+    }
+    return locId;
   };
 
   let checked = 0;
@@ -2748,7 +2830,13 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
           for (const lv of lVars) {
             const rawLink = String(lv.ft_id || l.ft_id || '').trim();
             const isMatch = bucket.varId
-              ? rawLink === bucket.targetKey || (rawLink === bucket.ftId && matchVarName(lv.label || lv.name, bucket.varName))
+              ? rawLink === bucket.targetKey ||
+                (rawLink === bucket.ftId &&
+                  matchVarIdStrict(varsEst, {
+                    sku: lv.sku || l.sku,
+                    variationName: lv.label || lv.name || lv.attributes || '',
+                    title: l.title,
+                  }) === String(bucket.varId))
               : rawLink === bucket.ftId;
             if (isMatch) {
               mlTargets.push({ listing: l, variationId: lv.id, currentStock: Number(lv.stock_ml ?? lv.stock ?? 0) });
@@ -2757,7 +2845,13 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
         } else {
           const rawLink = String(l.ft_id || '').trim();
           const isMatch = bucket.varId
-            ? rawLink === bucket.targetKey || (rawLink === bucket.ftId && matchVarName(l.title, bucket.varName))
+            ? rawLink === bucket.targetKey ||
+              (rawLink === bucket.ftId &&
+                matchVarIdStrict(varsEst, {
+                  sku: l.sku,
+                  variationName: '',
+                  title: l.title,
+                }) === String(bucket.varId))
             : rawLink === bucket.ftId;
           if (isMatch) {
             mlTargets.push({ listing: l, variationId: null, currentStock: Number(l.stock_ml || 0) });
@@ -2773,7 +2867,13 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
           for (const sv of sVars) {
             const rawLink = String(sv.ft_id || l.ft_id || '').trim();
             const isMatch = bucket.varId
-              ? rawLink === bucket.targetKey || (rawLink === bucket.ftId && matchVarName(sv.name || sv.label, bucket.varName))
+              ? rawLink === bucket.targetKey ||
+                (rawLink === bucket.ftId &&
+                  matchVarIdStrict(varsEst, {
+                    sku: sv.sku || l.sku,
+                    variationName: sv.name || sv.label || '',
+                    title: l.title,
+                  }) === String(bucket.varId))
               : rawLink === bucket.ftId;
             if (isMatch) {
               shopeeTargets.push({
@@ -2786,7 +2886,13 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
         } else {
           const rawLink = String(l.ft_id || '').trim();
           const isMatch = bucket.varId
-            ? rawLink === bucket.targetKey || (rawLink === bucket.ftId && matchVarName(l.title, bucket.varName))
+            ? rawLink === bucket.targetKey ||
+              (rawLink === bucket.ftId &&
+                matchVarIdStrict(varsEst, {
+                  sku: l.sku,
+                  variationName: '',
+                  title: l.title,
+                }) === String(bucket.varId))
             : rawLink === bucket.ftId;
           if (isMatch) {
             shopeeTargets.push({ listing: l, modelId: 0, currentStock: Number(l.stock_ml || 0) });
@@ -2844,6 +2950,8 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
         for (const t of shopeeTargets) {
           if (t.currentStock === shopeeTarget) continue;
           try {
+            const locId = await resolveShopeeLocationId(t.listing.ml_item_id, t.modelId || 0);
+            const sellerStockEntry = locId ? { location_id: locId, stock: shopeeTarget } : { stock: shopeeTarget };
             const resp = await shopeeSignedFetch('/api/v2/product/update_stock', {
               method: 'POST',
               token: shopeeAccessToken,
@@ -2853,12 +2961,13 @@ async function rebalanceMarketplacesForDirtyFts({ dirtyFts, allListings, mlToken
                 stock_list: [
                   {
                     model_id: Number(t.modelId || 0),
-                    seller_stock: [{ stock: shopeeTarget }],
+                    seller_stock: [sellerStockEntry],
                   },
                 ],
               },
             });
-            if (!resp?.error) {
+            const hasFailures = Array.isArray(resp?.response?.failure_list) && resp.response.failure_list.length > 0;
+            if (!resp?.error && !hasFailures) {
               updatedShopee += 1;
               details.push(`Shopee ${t.listing.ml_item_id} (${bucket.ftId}${bucket.varName ? ` ${bucket.varName}` : ''}): ${t.currentStock} -> ${shopeeTarget}`);
               const pKey = `shopee__${t.listing.ml_item_id}`;

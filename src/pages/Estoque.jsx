@@ -256,9 +256,13 @@ export default function Estoque() {
   const handleCompleteProductionToStock = async (rowKey, qty, location = 'galpao') => {
     const rowItem = allRows.find((r) => r.rowKey === rowKey);
     if (!rowItem || !(Number(qty) > 0)) return;
+    const nextPhysicalTotal = Math.max(0, Number(rowItem.estoqueGalpao || 0) + Number(rowItem.estoqueCasa || 0) + Number(qty));
     setSaving(true);
     try {
       await updateRowInSupabase(rowItem, location, `+${Number(qty)}`);
+      if (!rowItem.isKit) {
+        await handleSplitItemStock5050(rowItem, nextPhysicalTotal, { silent: true });
+      }
       await fetchEstoque();
     } catch (e) {
       console.error('Erro ao somar produção no estoque:', e);
@@ -568,6 +572,99 @@ export default function Estoque() {
     return CHANNELS.filter(ch => overrides[ch.id]?.[ftId]?.cadastrado);
   };
 
+  // Normaliza chaves legadas sem hífen (ex: 'FT30' -> 'FT-30') mantendo '__var__' intacto
+  const normalizeFtLinkKey = (rawKey) => {
+    const s = String(rawKey || '').trim();
+    if (!s || s === '__IGNORED__') return s;
+    if (s.includes('__var__')) {
+      const [base, varId] = s.split('__var__');
+      const m = base.match(/^FT[-_\s]?(\d{1,4})([A-Z])?$/i);
+      if (m) {
+        const num = String(parseInt(m[1], 10)).padStart(2, '0');
+        return `FT-${num}${(m[2] || '').toUpperCase()}__var__${varId}`;
+      }
+      return s;
+    }
+    const m = s.match(/^FT[-_\s]?(\d{1,4})([A-Z])?$/i);
+    if (m) {
+      const num = String(parseInt(m[1], 10)).padStart(2, '0');
+      return `FT-${num}${(m[2] || '').toUpperCase()}`;
+    }
+    return s;
+  };
+
+  // Match estrito e inequívoco de um anúncio/variação vinculado apenas à FT pai para uma variação específica da FT
+  const matchListingRefToFtVarId = (ftVars, ref) => {
+    if (!Array.isArray(ftVars) || ftVars.length === 0 || !ref) return null;
+    const normTxt = (s) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    const genderStem = (w) => (w.length >= 4 && (w.endsWith('o') || w.endsWith('a')) ? w.slice(0, -1) : w);
+    const sameWord = (a, b) => a === b || (a.length >= 4 && b.length >= 4 && genderStem(a) === genderStem(b));
+    const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const hasWholePhrase = (text, phrase) => {
+      if (!text || !phrase) return false;
+      const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(phrase)}(?:$|[^a-z0-9])`, 'i');
+      if (re.test(text)) return true;
+      if (!phrase.includes(' ') && phrase.length >= 4 && (phrase.endsWith('o') || phrase.endsWith('a'))) {
+        const alt = phrase.slice(0, -1) + (phrase.endsWith('o') ? 'a' : 'o');
+        const reAlt = new RegExp(`(?:^|[^a-z0-9])${escapeRe(alt)}(?:$|[^a-z0-9])`, 'i');
+        return reAlt.test(text);
+      }
+      return false;
+    };
+
+    const cSku = normTxt(ref.sku);
+    // 1. Match exato pelo SKU cadastrado na variação da FT
+    if (cSku) {
+      const skuHits = ftVars.filter((v) => v.sku && normTxt(v.sku) === cSku);
+      if (skuHits.length === 1) return skuHits[0].id;
+    }
+
+    // 2. Match pelo nome da variação no marketplace (ex: "Rosa", "Gato,Preto", "Branco,Unidade Adulto")
+    const cVar = normTxt(ref.variationName);
+    if (cVar) {
+      const exactFull = ftVars.filter((v) => normTxt(v.nome) === cVar);
+      if (exactFull.length === 1) return exactFull[0].id;
+      const segments = cVar.split(/[,/|]/).map((s) => s.trim()).filter(Boolean);
+      // Não atribui combos multi-cor (ex: "Preto + Branco") a uma cor isolada
+      if (segments.some((seg) => seg.includes('+'))) return null;
+      const segHits = ftVars.filter((v) => {
+        const vn = normTxt(v.nome);
+        return segments.some((seg) => sameWord(seg, vn));
+      });
+      if (segHits.length === 1) return segHits[0].id;
+      const varPhraseHits = ftVars.filter((v) => hasWholePhrase(cVar, normTxt(v.nome)));
+      if (varPhraseHits.length === 1) return varPhraseHits[0].id;
+    }
+
+    // 3. Match pelo sufixo do SKU após "FT-XX" (ex: "FT 168 P" -> "p", "FT89B" -> "b", "FT 21 Preto" -> "preto")
+    if (cSku) {
+      const suffix = cSku.replace(/^ft\s*-?\s*\d+\s*[-_]?\s*/i, '').trim();
+      if (suffix && !suffix.includes('+')) {
+        const sufExact = ftVars.filter((v) => sameWord(suffix, normTxt(v.nome)));
+        if (sufExact.length === 1) return sufExact[0].id;
+        if (suffix.length === 1) {
+          const initHits = ftVars.filter((v) => normTxt(v.nome).startsWith(suffix));
+          if (initHits.length === 1) return initHits[0].id;
+        }
+      }
+    }
+
+    // 4. Match pelo título do anúncio (apenas para anúncios simples sem variação no marketplace)
+    const cTitle = normTxt(ref.title);
+    if (cTitle && !cVar) {
+      const titleHits = ftVars.filter((v) => hasWholePhrase(cTitle, normTxt(v.nome)));
+      if (titleHits.length === 1) return titleHits[0].id;
+    }
+
+    return null;
+  };
+
   // Mapa rápido de vínculos ML por rowKey (ex: 'FT-16' ou 'FT-01__var__v_1')
   const mlLinksByRowKey = useMemo(() => {
     const map = {};
@@ -575,12 +672,14 @@ export default function Estoque() {
       const hasVars = Array.isArray(listing.variations) && listing.variations.length > 0;
       if (hasVars) {
         listing.variations.forEach((v) => {
-          if (v.ft_id && v.ft_id !== '__IGNORED__') {
-            if (!map[v.ft_id]) map[v.ft_id] = [];
-            map[v.ft_id].push({
+          const k = normalizeFtLinkKey(v.ft_id);
+          if (k && k !== '__IGNORED__') {
+            if (!map[k]) map[k] = [];
+            map[k].push({
               listing,
               variationId: String(v.id),
-              variationName: v.name,
+              variationName: v.name || v.attributes || '',
+              title: listing.title || '',
               ml_item_id: listing.ml_item_id,
               stock_ml: Number(v.stock_ml ?? 0),
               logistic_type: listing.logistic_type,
@@ -589,18 +688,22 @@ export default function Estoque() {
             });
           }
         });
-      } else if (listing.ft_id && listing.ft_id !== '__IGNORED__') {
-        if (!map[listing.ft_id]) map[listing.ft_id] = [];
-        map[listing.ft_id].push({
-          listing,
-          variationId: null,
-          variationName: null,
-          ml_item_id: listing.ml_item_id,
-          stock_ml: Number(listing.stock_ml ?? 0),
-          logistic_type: listing.logistic_type,
-          status: listing.status,
-          sku: listing.sku || ''
-        });
+      } else {
+        const k = normalizeFtLinkKey(listing.ft_id);
+        if (k && k !== '__IGNORED__') {
+          if (!map[k]) map[k] = [];
+          map[k].push({
+            listing,
+            variationId: null,
+            variationName: null,
+            title: listing.title || '',
+            ml_item_id: listing.ml_item_id,
+            stock_ml: Number(listing.stock_ml ?? 0),
+            logistic_type: listing.logistic_type,
+            status: listing.status,
+            sku: listing.sku || ''
+          });
+        }
       }
     });
     return map;
@@ -611,30 +714,35 @@ export default function Estoque() {
     (shopeeListings || []).forEach((listing) => {
       if (Array.isArray(listing.variations) && listing.variations.length > 0) {
         listing.variations.forEach((v) => {
-          const targetKey = v.ft_id || listing.ft_id;
+          const targetKey = normalizeFtLinkKey(v.ft_id || listing.ft_id);
           if (!targetKey || targetKey === '__IGNORED__') return;
           if (!map[targetKey]) map[targetKey] = [];
           map[targetKey].push({
             listing,
             variationId: v.id || v.model_id,
             variationName: v.name || v.label || '',
+            title: listing.title || '',
             ml_item_id: listing.ml_item_id,
             stock_shopee: Number(v.stock_ml ?? v.stock ?? 0),
             status: listing.status,
             sku: v.sku || listing.sku || ''
           });
         });
-      } else if (listing.ft_id && listing.ft_id !== '__IGNORED__') {
-        if (!map[listing.ft_id]) map[listing.ft_id] = [];
-        map[listing.ft_id].push({
-          listing,
-          variationId: 0,
-          variationName: null,
-          ml_item_id: listing.ml_item_id,
-          stock_shopee: Number(listing.stock_ml ?? 0),
-          status: listing.status,
-          sku: listing.sku || ''
-        });
+      } else {
+        const k = normalizeFtLinkKey(listing.ft_id);
+        if (k && k !== '__IGNORED__') {
+          if (!map[k]) map[k] = [];
+          map[k].push({
+            listing,
+            variationId: 0,
+            variationName: null,
+            title: listing.title || '',
+            ml_item_id: listing.ml_item_id,
+            stock_shopee: Number(listing.stock_ml ?? 0),
+            status: listing.status,
+            sku: listing.sku || ''
+          });
+        }
       }
     });
     return map;
@@ -653,12 +761,50 @@ export default function Estoque() {
     const activeChannels = getActiveChannelsForFt(ft.id);
     const isAnunciado = activeChannels.length > 0;
     const channelSku = overrides?.ml?.[ft.id]?.sku || '';
+    const isKit = Boolean(ft.rawData?.isKit && Array.isArray(ft.rawData?.components) && ft.rawData.components.length > 0);
 
     if (ft.variacoes && ft.variacoes.length > 0) {
+      // Distribui links vinculados apenas à FT pai (sem __var__) para a variação exata correspondente (sem duplicar!)
+      const parentMlMatchedByVarId = {};
+      (mlLinksByRowKey[ft.id] || []).forEach((ref) => {
+        const matchedVarId = matchListingRefToFtVarId(ft.variacoes, ref);
+        if (matchedVarId) {
+          if (!parentMlMatchedByVarId[matchedVarId]) parentMlMatchedByVarId[matchedVarId] = [];
+          parentMlMatchedByVarId[matchedVarId].push(ref);
+        }
+      });
+
+      const parentShpMatchedByVarId = {};
+      (shopeeLinksByRowKey[ft.id] || []).forEach((ref) => {
+        const matchedVarId = matchListingRefToFtVarId(ft.variacoes, ref);
+        if (matchedVarId) {
+          if (!parentShpMatchedByVarId[matchedVarId]) parentShpMatchedByVarId[matchedVarId] = [];
+          parentShpMatchedByVarId[matchedVarId].push(ref);
+        }
+      });
+
+      const dedupeRefs = (list) => {
+        const seen = new Set();
+        return list.filter((ref) => {
+          const k = `${ref.ml_item_id}__${ref.variationId ?? 'root'}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      };
+
       return ft.variacoes.map((v, idx) => {
         const g = Number(v.estoqueGalpao || 0);
         const c = Number(v.estoqueCasa || 0);
         const rKey = `${ft.id}__var__${v.id}`;
+        const mlForVar = dedupeRefs([
+          ...(mlLinksByRowKey[rKey] || []),
+          ...(parentMlMatchedByVarId[v.id] || [])
+        ]);
+        const shpForVar = dedupeRefs([
+          ...(shopeeLinksByRowKey[rKey] || []),
+          ...(parentShpMatchedByVarId[v.id] || [])
+        ]);
         return {
           rowKey: rKey,
           ftId: ft.id,
@@ -671,12 +817,13 @@ export default function Estoque() {
           estoqueGalpao: g,
           estoqueCasa: c,
           estoque: g + c,
+          isKit,
           hasVariacoes: true,
           totalVariacoes: ft.variacoes.length,
           activeChannels,
           isAnunciado,
-          mlLinkedItems: mlLinksByRowKey[rKey] || mlLinksByRowKey[ft.id] || [],
-          shopeeLinkedItems: shopeeLinksByRowKey[rKey] || shopeeLinksByRowKey[ft.id] || [],
+          mlLinkedItems: mlForVar,
+          shopeeLinkedItems: shpForVar,
           parentFt: ft
         };
       });
@@ -694,6 +841,7 @@ export default function Estoque() {
       estoqueGalpao: ft.estoqueGalpao,
       estoqueCasa: ft.estoqueCasa,
       estoque: ft.estoque,
+      isKit,
       hasVariacoes: false,
       totalVariacoes: 0,
       activeChannels,
@@ -1249,30 +1397,37 @@ export default function Estoque() {
 
   // Aplica a divisão 50/50 (ou 100% se 1 canal) para um item simples/variação no ML (não-Full) e Shopee
   const handleSplitItemStock5050 = async (item, overridePhysical = null, { silent = false } = {}) => {
-    if (!item || item.isKit) return { updatedMl: 0, updatedShopee: 0 };
+    if (!item || item.isKit) return { updatedMl: 0, updatedShopee: 0, errors: [] };
     const phys = overridePhysical !== null
       ? Math.max(0, Math.floor(Number(overridePhysical || 0)))
-      : Math.max(0, Math.floor(Number(item.galpao || 0) + Number(item.casa || 0)));
+      : Math.max(0, Math.floor(Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0)));
 
     const mlNonFull = (item.mlLinkedItems || []).filter(
-      (r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment'
+      (r) =>
+        String(r.logistic_type || '').toLowerCase() !== 'fulfillment' &&
+        String(r.status || '').toLowerCase() !== 'closed'
     );
-    const shLinked = item.shopeeLinkedItems || [];
+    const shLinked = (item.shopeeLinkedItems || []).filter(
+      (r) => String(r.status || '').toLowerCase() !== 'deleted'
+    );
     const hasMl = mlNonFull.length > 0;
     const hasSh = shLinked.length > 0;
-    if (!hasMl && !hasSh) return { updatedMl: 0, updatedShopee: 0 };
+    if (!hasMl && !hasSh) return { updatedMl: 0, updatedShopee: 0, errors: [] };
 
     const { mlTarget, shopeeTarget } = computeSplit5050(phys, hasMl, hasSh);
     let updatedMl = 0;
     let updatedShopee = 0;
+    const errors = [];
 
     if (mlTarget !== null) {
       for (const mlRef of mlNonFull) {
         if (Number(mlRef.stock_ml) === mlTarget) continue;
+        if (mlRef.status === 'paused' && mlTarget === 0) continue;
         try {
           await handleUpdateMlStock(mlRef.listing, mlTarget, mlRef.variationId);
           updatedMl += 1;
         } catch (err) {
+          errors.push(`ML ${mlRef.ml_item_id}: ${err?.message || String(err)}`);
           if (!silent) console.warn('[Split5050 ML]', err);
         }
       }
@@ -1289,26 +1444,31 @@ export default function Estoque() {
           });
           updatedShopee += 1;
         } catch (err) {
+          errors.push(`Shopee ${shRef.ml_item_id}: ${err?.message || String(err)}`);
           if (!silent) console.warn('[Split5050 Shopee]', err);
         }
       }
     }
 
-    return { updatedMl, updatedShopee };
+    return { updatedMl, updatedShopee, errors };
   };
 
   // Divide 50/50 em lote todos os produtos simples e variações visíveis que estão desalinhados
   const handleSplitAllMarketplaces5050 = async () => {
     const candidates = filteredRows.filter((item) => {
       if (item.isKit) return false;
-      const phys = Number(item.galpao || 0) + Number(item.casa || 0);
+      const phys = Math.max(0, Math.floor(Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0)));
       const mlNonFull = (item.mlLinkedItems || []).filter(
-        (r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment'
+        (r) =>
+          String(r.logistic_type || '').toLowerCase() !== 'fulfillment' &&
+          String(r.status || '').toLowerCase() !== 'closed'
       );
-      const shLinked = item.shopeeLinkedItems || [];
+      const shLinked = (item.shopeeLinkedItems || []).filter(
+        (r) => String(r.status || '').toLowerCase() !== 'deleted'
+      );
       if (mlNonFull.length === 0 && shLinked.length === 0) return false;
       const { mlTarget, shopeeTarget } = computeSplit5050(phys, mlNonFull.length > 0, shLinked.length > 0);
-      const mlNeeds = mlTarget !== null && mlNonFull.some((r) => Number(r.stock_ml) !== mlTarget);
+      const mlNeeds = mlTarget !== null && mlNonFull.some((r) => !(r.status === 'paused' && mlTarget === 0) && Number(r.stock_ml) !== mlTarget);
       const shNeeds = shopeeTarget !== null && shLinked.some((r) => Number(r.stock_shopee) !== shopeeTarget);
       return mlNeeds || shNeeds;
     });
@@ -1319,9 +1479,15 @@ export default function Estoque() {
     }
 
     const previewLines = candidates.slice(0, 6).map((item) => {
-      const phys = Number(item.galpao || 0) + Number(item.casa || 0);
-      const mlNonFull = (item.mlLinkedItems || []).filter((r) => String(r.logistic_type || '').toLowerCase() !== 'fulfillment');
-      const shLinked = item.shopeeLinkedItems || [];
+      const phys = Math.max(0, Math.floor(Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0)));
+      const mlNonFull = (item.mlLinkedItems || []).filter(
+        (r) =>
+          String(r.logistic_type || '').toLowerCase() !== 'fulfillment' &&
+          String(r.status || '').toLowerCase() !== 'closed'
+      );
+      const shLinked = (item.shopeeLinkedItems || []).filter(
+        (r) => String(r.status || '').toLowerCase() !== 'deleted'
+      );
       const { mlTarget, shopeeTarget } = computeSplit5050(phys, mlNonFull.length > 0, shLinked.length > 0);
       const parts = [];
       if (mlTarget !== null) parts.push(`ML: ${mlTarget}`);
@@ -1337,13 +1503,20 @@ export default function Estoque() {
     setSplitSyncing(true);
     let totalMl = 0;
     let totalShp = 0;
+    const allErrors = [];
     try {
       for (const item of candidates) {
         const res = await handleSplitItemStock5050(item, null, { silent: true });
         totalMl += res.updatedMl;
         totalShp += res.updatedShopee;
+        if (Array.isArray(res.errors) && res.errors.length > 0) {
+          allErrors.push(...res.errors);
+        }
       }
-      alert(`✅ Divisão 50/50 concluída!\n\n• Mercado Livre: ${totalMl} anúncio(s) atualizados\n• Shopee: ${totalShp} anúncio(s)/variações atualizados`);
+      const errSummary = allErrors.length > 0
+        ? `\n\n⚠️ ${allErrors.length} aviso(s):\n${allErrors.slice(0, 4).join('\n')}`
+        : '';
+      alert(`✅ Divisão 50/50 concluída!\n\n• Mercado Livre: ${totalMl} anúncio(s) atualizados\n• Shopee: ${totalShp} anúncio(s)/variações atualizados${errSummary}`);
     } catch (e) {
       alert('Erro na divisão 50/50 em lote: ' + (e?.message || String(e)));
     } finally {
@@ -1393,15 +1566,19 @@ export default function Estoque() {
     closeDirectStockModal();
     if (!item || !inputValue) return;
 
-    const currentLocVal = location === 'galpao' ? Number(item.galpao || 0) : Number(item.casa || 0);
-    const otherLocVal = location === 'galpao' ? Number(item.casa || 0) : Number(item.galpao || 0);
-    const nextPhysicalTotal = calculateNewStock(currentLocVal, inputValue) + otherLocVal;
+    const currentTotal = Number(item.estoqueGalpao || 0) + Number(item.estoqueCasa || 0);
+    const nextPhysicalTotal = Math.max(0, calculateNewStock(currentTotal, inputValue));
 
     setSaving(true);
     try {
       await updateRowInSupabase(item, location, inputValue);
       if (syncMarketplaces && !item.isKit) {
-        await handleSplitItemStock5050(item, nextPhysicalTotal, { silent: true });
+        const splitRes = await handleSplitItemStock5050(item, nextPhysicalTotal, { silent: true });
+        if (splitRes?.errors?.length > 0) {
+          alert(
+            `⚠️ Estoque físico salvo (${nextPhysicalTotal} un), mas houve aviso ao atualizar no Marketplace:\n\n${splitRes.errors.join('\n')}`
+          );
+        }
       }
       await fetchEstoque();
     } catch (e) {
@@ -1430,15 +1607,24 @@ export default function Estoque() {
       }
     }
 
+    const isAbsoluteAdj = String(adjustmentStr || '').trim().startsWith('=');
+
     if (rowItem.varId && Array.isArray(currentData.variacoesEstoque)) {
       const updatedVars = currentData.variacoesEstoque.map(v => {
         if (v.id !== rowItem.varId) return v;
         let g = Number(v.estoqueGalpao || 0);
         let c = Number(v.estoqueCasa || 0);
         if (location === 'galpao') {
-          g = calculateNewStock(g, adjustmentStr);
+          if (isAbsoluteAdj) {
+            g = Math.max(0, calculateNewStock(g + c, adjustmentStr));
+            c = 0;
+          } else {
+            const nextTotal = Math.max(0, calculateNewStock(g + c, adjustmentStr));
+            g = Math.max(0, nextTotal - c);
+            if (g + c > nextTotal) c = nextTotal;
+          }
         } else {
-          c = calculateNewStock(c, adjustmentStr);
+          c = Math.max(0, calculateNewStock(c, adjustmentStr));
         }
         return { ...v, estoqueGalpao: g, estoqueCasa: c };
       });
@@ -1478,9 +1664,16 @@ export default function Estoque() {
     let casa = hasDual ? Number(currentData.estoqueCasa || 0) : 0;
 
     if (location === 'galpao') {
-      galpao = calculateNewStock(galpao, adjustmentStr);
+      if (isAbsoluteAdj) {
+        galpao = Math.max(0, calculateNewStock(galpao + casa, adjustmentStr));
+        casa = 0;
+      } else {
+        const nextTotal = Math.max(0, calculateNewStock(galpao + casa, adjustmentStr));
+        galpao = Math.max(0, nextTotal - casa);
+        if (galpao + casa > nextTotal) casa = nextTotal;
+      }
     } else {
-      casa = calculateNewStock(casa, adjustmentStr);
+      casa = Math.max(0, calculateNewStock(casa, adjustmentStr));
     }
 
     const totalEstoque = galpao + casa;
@@ -2109,7 +2302,7 @@ export default function Estoque() {
                                   shLinked.length > 0
                                 );
                                 const needsSplitBoth = isDualSimple && (
-                                  mlNonFull.some((r) => Number(r.stock_ml) !== splitMlTarget) ||
+                                  mlNonFull.some((r) => !(r.status === 'paused' && splitMlTarget === 0) && Number(r.stock_ml) !== splitMlTarget) ||
                                   shLinked.some((r) => Number(r.stock_shopee) !== splitShTarget)
                                 );
                                 return (
@@ -2225,7 +2418,12 @@ export default function Estoque() {
                                     {needsSplitBoth && (
                                       <button
                                         type="button"
-                                        onClick={() => handleSplitItemStock5050(item)}
+                                        onClick={async () => {
+                                          const res = await handleSplitItemStock5050(item);
+                                          if (res?.errors?.length > 0) {
+                                            alert(`⚠️ Houve erro ao dividir estoque de ${item.displayId}:\n\n${res.errors.join('\n')}`);
+                                          }
+                                        }}
                                         disabled={mlUpdatingKey !== null}
                                         style={{
                                           background: '#7C3AED',

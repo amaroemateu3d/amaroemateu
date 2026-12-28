@@ -828,24 +828,23 @@ export async function updateShopeeStock({ itemId, modelId = 0, availableQuantity
   }
 
   const currentListings = await fetchStoredShopeeListings(safeEmpId);
-  const updatedListings = currentListings.map((item) => {
-    if (String(item.ml_item_id) === String(itemId)) {
-      if (numericModelId > 0 && Array.isArray(item.variations)) {
-        const nextVars = item.variations.map((v) => {
-          if (String(v.id || v.model_id) === String(numericModelId)) {
-            return { ...v, stock_ml: numericQty, stock: numericQty };
-          }
-          return v;
-        });
-        const total = nextVars.reduce((sum, v) => sum + (Number(v.stock_ml) || 0), 0);
-        return { ...item, stock_ml: total, variations: nextVars, updated_at: new Date().toISOString() };
-      }
-      return { ...item, stock_ml: numericQty, updated_at: new Date().toISOString() };
+  const targetRow = currentListings.find((item) => String(item.ml_item_id) === String(itemId));
+  if (targetRow) {
+    let updatedTarget;
+    if (numericModelId > 0 && Array.isArray(targetRow.variations)) {
+      const nextVars = targetRow.variations.map((v) => {
+        if (String(v.id || v.model_id) === String(numericModelId)) {
+          return { ...v, stock_ml: numericQty, stock: numericQty };
+        }
+        return v;
+      });
+      const total = nextVars.reduce((sum, v) => sum + (Number(v.stock_ml) || 0), 0);
+      updatedTarget = { ...targetRow, stock_ml: total, variations: nextVars, updated_at: new Date().toISOString() };
+    } else {
+      updatedTarget = { ...targetRow, stock_ml: numericQty, updated_at: new Date().toISOString() };
     }
-    return item;
-  });
-
-  await upsertShopeeListingsToDb(updatedListings, safeEmpId);
+    await upsertShopeeListingsToDb([updatedTarget], safeEmpId);
+  }
   return updateResult;
 }
 
