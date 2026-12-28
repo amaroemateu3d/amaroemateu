@@ -18,6 +18,50 @@ function buildSmartFallbackCopy({ product = {}, postType = 'feed', tone = 'venda
     ? product.variacoes.map((v) => v.nome).filter(Boolean).join(', ')
     : '';
 
+  if (postType === 'shopee_video') {
+    const shHooks = {
+      venda_direta: `🛍️ Olha que achado incrível na Shopee feito em impressão 3D: ${nome}!`,
+      presente_emocional: `🎁 Presente criativo e diferente com envio rápido pela Shopee: ${nome}!`,
+      bastidores_3d: `🖨️ Feito camada por camada na impressora 3D com acabamento perfeito: ${nome}!`,
+    };
+    const shHook = shHooks[tone] || shHooks.venda_direta;
+    const shCaption = `${shHook}${varBloco}
+📦 Pronta entrega e bem embalado direto da A&M 3D!
+
+🧡 Clica no carrinho laranja aqui embaixo e aproveita o cupom exclusivo da Shopee Vídeo! 🛒✨`;
+    const shHashtags = '#shopeevideo #achadinhosshopee #impressao3d #presentecriativo #decoracao3d #aem3d #brinquedosensorial #fidgettoy #shopeebrasil';
+    const shScript = `🛍️ ROTEIRO SHOPEE VÍDEO (15–22 segundos • Vertical 9:16) — ${nome}
+
+[0–3s • GANCHO VISUAL FORTE]
+• Cena: Close na mão mexendo/articulando ou girando ${nome} bem iluminado (sem intro lenta!).
+• Texto na tela: "Olha esse achadinho 3D na Shopee 🤯🧡"
+
+[3–10s • DEMONSTRAÇÃO REAL / ACABAMENTO]
+• Cena: Mostrar detalhes de perto${vars ? ` e passar rapidamente pelas cores (${vars})` : ''}, destacando textura e tamanho real na mão.
+• Texto na tela: "Impressão 3D de alta precisão • Pronta entrega 📦"
+
+[10–16s • USO / DESEJO]
+• Cena: Mostrar na mesa, bolsa, estante ou embalagem pronta p/ presente.
+• Texto na tela: "Perfeito pra presentear ou colecionar ✨"
+
+[16–20s • CTA CARRINHO LARANJA + CUPOM]
+• Cena: Apontar para o canto inferior esquerdo (onde fica a sacolinha do produto na Shopee Vídeo).
+• Texto na tela: "Clica no carrinho laranja 👇 e usa o cupom Shopee Vídeo! 🛒🧡"`;
+
+    return {
+      title: `SHOPEE VÍDEO — ${nome}`,
+      caption: shCaption,
+      hashtags: shHashtags,
+      reels_script: shScript,
+      story_headline: nome.slice(0, 44),
+      scene1_sub: 'Achadinho 3D exclusivo • Pronta Entrega 🧡',
+      scene2_text: 'Impressão 3D de alta precisão com envio rápido direto da nossa fábrica A&M 3D.',
+      scene3_text: 'Toque no carrinho laranja e use o cupom! 🛒',
+      story_cta: 'Garanta no carrinho laranja com cupom Shopee Vídeo 🧡',
+      source: 'template_inteligente',
+    };
+  }
+
   const hooks = {
     venda_direta: `✨ Acabou de sair da impressora e já está disponível no nosso site: ${nome}!`,
     presente_emocional: `🎁 Procurando um presente criativo e diferente de tudo que tem nas lojas? Conheça ${nome}!`,
@@ -323,7 +367,29 @@ export default async function handler(req, res) {
       const link = product.url || `https://aem3d.com.br/?produto=${encodeURIComponent(product.ft_id || '')}`;
       const vars = Array.isArray(product.variacoes) ? product.variacoes.map((v) => v.nome).join(', ') : '';
 
-      const prompt = `Você é especialista em marketing para e-commerce de impressão 3D no Brasil (loja A&M 3D, @aem3d_, site aem3d.com.br, envio para todo o Brasil).
+      const isShopeeVideo = postType === 'shopee_video';
+      const prompt = isShopeeVideo
+        ? `Você é especialista em Shopee Vídeo e vendas orgânicas de impressão 3D no Brasil (loja A&M 3D na Shopee, envio rápido para todo o Brasil).
+Crie um kit de vídeo curto vertical (15–22s) para **Shopee Vídeo** (focado em conversão no carrinho laranja + cupom da Shopee Vídeo) para o produto:
+- Produto: ${nome} (${product.ft_id || ''})
+- Mostrar preço no vídeo?: ${includePrice ? `SIM (em torno de R$ ${preco.toFixed(2)})` : 'NÃO cite valores exatos em R$ — foque no desejo visual e no cupom do carrinho laranja da Shopee Vídeo.'}
+- Variações/Cores: ${vars || 'Padrão'}
+- Tom de voz: ${tone}
+${customInstructions ? `- Instruções extras do lojista: ${customInstructions}` : ''}
+
+Responda EXCLUSIVAMENTE um JSON válido (sem markdown) com as chaves:
+{
+  "title": "título curto interno (ex: SHOPEE VÍDEO — ...)",
+  "caption": "descrição curta e vendedora para Shopee Vídeo (máx 280 caracteres) com gancho forte e CTA para clicar no carrinho laranja e aproveitar cupom da Shopee Vídeo (NÃO mencione Instagram nem link na bio)",
+  "hashtags": "6 a 10 hashtags de Shopee Vídeo separadas por espaço (incluindo #shopeevideo #achadinhosshopee #impressao3d)",
+  "reels_script": "roteiro passo a passo de 15-22s (0-3s gancho visual imediato na mão, 3-10s detalhes/movimento/cores, 10-16s uso real/presente, 16-20s CTA apontando pro carrinho laranja + cupom)",
+  "story_headline": "texto grande de gancho na tela nos 3 primeiros segundos (máx 42 caracteres)",
+  "scene1_sub": "subtítulo curto da Cena 1 (máx 55 caracteres)",
+  "scene2_text": "frase de benefício/prova de qualidade para a Cena 2 (máx 115 caracteres)",
+  "scene3_text": "CTA final para o carrinho laranja da Shopee Vídeo (máx 50 caracteres)",
+  "story_cta": "chamada curta pro carrinho laranja Shopee Vídeo"
+}`
+        : `Você é especialista em marketing para e-commerce de impressão 3D no Brasil (loja A&M 3D, @aem3d_, site aem3d.com.br, envio para todo o Brasil).
 Crie um kit de postagem para Instagram em português do Brasil para o produto:
 - Produto: ${nome} (${product.ft_id || ''})
 - Mostrar preço no post/vídeo?: ${includePrice ? `SIM (R$ ${preco.toFixed(2)} ou Pix R$ ${precoPix})` : 'NÃO! Foco 100% em divulgação, desejo e curiosidade levando o cliente a visitar o site aem3d.com.br — NÃO cite valores em R$.'}

@@ -11,7 +11,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { getResultados, parseNumber, parseTime, formatTime } from '../utils/financeCalculators';
 import { fetchLojaCategorias } from '../services/lojaAdmin';
 import { getValidMlToken, upsertMlListingsToDb } from '../services/mercadolivre';
-import { getValidShopeeToken, getShopeeAppCredentials } from '../services/shopee';
+import { getValidShopeeToken, getShopeeAppCredentials, upsertShopeeListingsToDb } from '../services/shopee';
 import { detectTrademarkRisk } from '../utils/radarHelpers';
 import ListingEditApplyPanel from '../components/ads/ListingEditApplyPanel';
 import {
@@ -481,6 +481,17 @@ export default function GeradorAnuncios() {
   const [applyingMlDiscount, setApplyingMlDiscount] = useState(false);
   const [mlPublishedInfo, setMlPublishedInfo] = useState(null);
   const [savingShopeePrice, setSavingShopeePrice] = useState(false);
+  const [shopeeCategories, setShopeeCategories] = useState([]);
+  const [selectedShopeeCatId, setSelectedShopeeCatId] = useState('');
+  const [shopeeLogistics, setShopeeLogistics] = useState([]);
+  const [loadingShopeeMeta, setLoadingShopeeMeta] = useState(false);
+  const [shopeePublishPaused, setShopeePublishPaused] = useState(true); // PADRÃO: entrar PAUSADO (UNLIST) p/ revisão!
+  const [shopeeUseBasePrice, setShopeeUseBasePrice] = useState(true); // PADRÃO: preço Cadastro "De"
+  const [publishingShopee, setPublishingShopee] = useState(false);
+  const [shopeePublishedInfo, setShopeePublishedInfo] = useState(null);
+  const [mirrorFilter, setMirrorFilter] = useState('ml_to_shopee'); // 'ml_to_shopee' | 'shopee_to_ml' | 'all'
+  const [cloningBusyId, setCloningBusyId] = useState('');
+  const [mirrorBanner, setMirrorBanner] = useState('');
   const [copiedFlag, setCopiedFlag] = useState('');
 
   const inputStyle = {
@@ -651,6 +662,8 @@ export default function GeradorAnuncios() {
     let withMl = 0;
     let withShopee = 0;
     let withSite = 0;
+    let onlyMl = 0;
+    let onlyShopee = 0;
     ftsList.forEach((f) => {
       const p = channelPresenceByFt[f.id] || {};
       const hasMl = (p.mlIds?.length || 0) > 0;
@@ -661,13 +674,15 @@ export default function GeradorAnuncios() {
       if (hasMl) withMl++;
       if (hasShp) withShopee++;
       if (p.site) withSite++;
+      if (hasMl && !hasShp) onlyMl++;
+      if (hasShp && !hasMl) onlyShopee++;
     });
-    return { total: ftsList.length, unannounced, noSite, announced, withMl, withShopee, withSite };
+    return { total: ftsList.length, unannounced, noSite, announced, withMl, withShopee, withSite, onlyMl, onlyShopee, mirrorTotal: onlyMl + onlyShopee };
   }, [ftsList, channelPresenceByFt]);
 
   const filteredFts = useMemo(() => {
     const q = ftSearch.trim().toLowerCase();
-    return ftsList.filter((f) => {
+    const list = ftsList.filter((f) => {
       const p = channelPresenceByFt[f.id] || {};
       const hasMl = (p.mlIds?.length || 0) > 0;
       const hasShp = (p.shopeeIds?.length || 0) > 0;
@@ -676,6 +691,10 @@ export default function GeradorAnuncios() {
         if (editChannelFilter === 'ml' && !hasMl) return false;
         if (editChannelFilter === 'shopee' && !hasShp) return false;
         if (editChannelFilter === 'site' && !p.site) return false;
+      } else if (editorMode === 'mirror') {
+        if (mirrorFilter === 'ml_to_shopee' && !(hasMl && !hasShp)) return false;
+        if (mirrorFilter === 'shopee_to_ml' && !(hasShp && !hasMl)) return false;
+        if (mirrorFilter === 'all' && !((hasMl && !hasShp) || (hasShp && !hasMl))) return false;
       } else {
         if (ftFilter === 'unannounced' && (p.ml || p.shopee)) return false;
         if (ftFilter === 'no_site' && p.site) return false;
@@ -690,7 +709,11 @@ export default function GeradorAnuncios() {
       }
       return true;
     });
-  }, [ftsList, channelPresenceByFt, editorMode, editChannelFilter, ftFilter, ftSearch]);
+    if (editorMode === 'mirror') {
+      return [...list].sort((a, b) => Number(b.estoque || 0) - Number(a.estoque || 0));
+    }
+    return list;
+  }, [ftsList, channelPresenceByFt, editorMode, editChannelFilter, mirrorFilter, ftFilter, ftSearch]);
 
   const selectedFtObj = useMemo(
     () => ftsList.find((f) => f.id === selectedFtId) || null,
@@ -2914,11 +2937,360 @@ export default function GeradorAnuncios() {
     }
   }, [loading, selectedFtId, step, copyForm, mlTitleOptions, shopeeTitleOptions, pricingForm, channelFees, mlCategoryQuery, selectedMlCatId, mlUseColorFamily, mlColorVariants, finalPhotos]);
 
+  // =========================================================================
+  // CARREGAR METADADOS SHOPEE (CATEGORIAS RECOMENDADAS + LOGÍSTICA) E PUBLICAR VIA API v2
+  // =========================================================================
+  const handleLoadShopeePublishMeta = async (titleHint = '') => {
+    setLoadingShopeeMeta(true);
+    try {
+      const shpTok = await getValidShopeeToken(empresaId);
+      const shpCreds = getShopeeAppCredentials();
+      if (!shpTok?.access_token || !shpTok?.ml_user_id) {
+        return;
+      }
+      const sampleIds = (listingsList || [])
+        .filter((l) => l.platform === 'shopee' && l.ml_item_id)
+        .map((l) => String(l.ml_item_id))
+        .slice(0, 12);
+
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'get_shopee_publish_meta',
+          accessToken: shpTok.access_token,
+          shopId: shpTok.ml_user_id,
+          partnerId: shpCreds.partnerId,
+          partnerKey: shpCreds.partnerKey,
+          isTest: shpCreds.isTest,
+          itemName: String(titleHint || copyForm.shopeeTitle || ftForm.nomePeca || '').trim(),
+          sampleItemIds: sampleIds,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        setShopeeLogistics(Array.isArray(data.logistics) ? data.logistics : []);
+        const cats = Array.isArray(data.categories) ? data.categories : [];
+        setShopeeCategories(cats);
+        if (cats.length > 0 && !selectedShopeeCatId) {
+          setSelectedShopeeCatId(String(cats[0].category_id));
+        }
+      }
+    } catch (e) {
+      console.warn('[Shopee Meta]', e);
+    } finally {
+      setLoadingShopeeMeta(false);
+    }
+  };
+
+  const handlePublishToShopee = async () => {
+    if (!selectedFtId) return alert('Selecione uma FT primeiro.');
+    if (!selectedShopeeCatId) {
+      return alert('Selecione uma categoria da Shopee (clique em "Carregar Categorias" se a lista estiver vazia).');
+    }
+    const chosenPrice = shopeeUseBasePrice
+      ? parseNumber(pricingForm.shopeeBasePrice) || parseNumber(pricingForm.shopeePrice)
+      : parseNumber(pricingForm.shopeePrice);
+    if (!(chosenPrice > 0)) {
+      return alert('Informe um preço válido para a Shopee no Passo 4.');
+    }
+
+    setPublishingShopee(true);
+    setShopeePublishedInfo(null);
+    try {
+      const shpTok = await getValidShopeeToken(empresaId);
+      const shpCreds = getShopeeAppCredentials();
+      if (!shpTok?.access_token || !shpTok?.ml_user_id) {
+        throw new Error('Conta Shopee não conectada. Conecte primeiro na aba Estoque > Anúncios Shopee.');
+      }
+
+      const publicUrls = await ensureFinalPhotosPublicUrls();
+      if (publicUrls.length === 0) {
+        throw new Error('Adicione ao menos 1 foto no Passo 2 antes de publicar na Shopee.');
+      }
+
+      const picturesPayload = publicUrls.slice(0, 9).map((url, idx) => ({
+        url,
+        shopeeImageId: finalPhotos[idx]?.shopeeImageId || '',
+      }));
+
+      const rawDim = parseDimensionParts(ftForm.medidaComCaixa || ftForm.medidaSemCaixa || '');
+      const dims = {
+        length: Math.max(10, Math.round(rawDim?.[0] || 16)),
+        width: Math.max(8, Math.round(rawDim?.[1] || 12)),
+        height: Math.max(4, Math.round(rawDim?.[2] || 10)),
+      };
+      const weightG = parseNumber(ftForm.pesoComCaixa) || unitMetrics.unitWeightGrams || parseNumber(ftForm.pesoGramas) || 180;
+      const weightKg = Math.max(0.05, Number((weightG / 1000).toFixed(3)));
+      const baseSku = selectedFtId.replace('-', ' ').trim();
+
+      const ftVarsList = Array.isArray(selectedFtObj?.data?.variacoesEstoque)
+        ? selectedFtObj.data.variacoesEstoque
+        : [];
+      const activeVars = mlColorVariants
+        .filter((v) => v.enabled !== false && String(v.color || '').trim())
+        .map((v, idx) => {
+          const matchedFv = ftVarsList.find(
+            (fv) => String(fv.id) === String(v.varId) || String(fv.nome || '').trim().toLowerCase() === String(v.color).trim().toLowerCase()
+          );
+          return {
+            color: v.color,
+            sku: v.sku || `${baseSku} ${v.color}`.trim(),
+            stock: Math.max(1, parseInt(v.stock, 10) || 1),
+            price: chosenPrice,
+            imageUrl: publicUrls[Number(v.coverPhotoIdx)] || publicUrls[idx] || publicUrls[0],
+            ftVarLink: matchedFv?.id ? `${selectedFtId}__var__${matchedFv.id}` : selectedFtId,
+          };
+        });
+
+      const resp = await fetch('/api/listing-generator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'publish_shopee_item',
+          accessToken: shpTok.access_token,
+          shopId: shpTok.ml_user_id,
+          partnerId: shpCreds.partnerId,
+          partnerKey: shpCreds.partnerKey,
+          isTest: shpCreds.isTest,
+          title: (copyForm.shopeeTitle || copyForm.mlTitle || ftForm.nomePeca).trim(),
+          description: copyForm.description.trim(),
+          categoryId: Number(selectedShopeeCatId),
+          price: chosenPrice,
+          stock: Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
+          sku: baseSku,
+          weightKg,
+          dimensionsCm: dims,
+          pictures: picturesPayload,
+          logisticIds: shopeeLogistics.map((l) => l.logistic_id),
+          publishPaused: shopeePublishPaused,
+          colorVariants: activeVars.length >= 2 ? activeVars : [],
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || 'Falha ao publicar na Shopee.');
+      }
+
+      const newShopeeRow = {
+        empresa_id: empresaId,
+        platform: 'shopee',
+        ml_item_id: String(data.itemId),
+        title: (copyForm.shopeeTitle || copyForm.mlTitle || ftForm.nomePeca).trim(),
+        sku: baseSku,
+        thumbnail_url: data.thumbnail || publicUrls[0],
+        permalink: data.permalink,
+        status: data.status || (shopeePublishPaused ? 'paused' : 'active'),
+        price: chosenPrice,
+        price_promo: null,
+        stock_ml: activeVars.length >= 2
+          ? activeVars.reduce((acc, v) => acc + v.stock, 0)
+          : Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
+        logistic_type: 'shopee_standard',
+        ft_id: selectedFtId,
+        variations: Array.isArray(data.variationsCreated) ? data.variationsCreated : [],
+        updated_at: new Date().toISOString(),
+      };
+      await upsertShopeeListingsToDb([newShopeeRow], empresaId);
+      setListingsList((prev) => [...prev, newShopeeRow]);
+
+      const prevShpOv = overridesMap.shopee?.[selectedFtId] || {};
+      await supabase.from('ecommerce_overrides').upsert(
+        {
+          channel_id: 'shopee',
+          ft_id: selectedFtId,
+          settings: {
+            ...prevShpOv,
+            cadastrado: true,
+            precoVendaManual: String(parseNumber(pricingForm.shopeePrice).toFixed(2)),
+            taxaMLPerc: String(parseNumber(channelFees.shopee?.taxaMLPerc)),
+            taxaFixaVenda: String(parseNumber(channelFees.shopee?.taxaFixaEnvio)),
+            custoEmbalagem: String(parseNumber(channelFees.shopee?.custoEmbalagem)),
+            impostosNF: String(parseNumber(channelFees.shopee?.impostosNF)),
+          },
+        },
+        { onConflict: 'channel_id,ft_id' }
+      );
+
+      setShopeePublishedInfo(data);
+      const varNote = data.variationsCreated?.length > 0
+        ? `\n• ${data.variationsCreated.length} variações de cor criadas e vinculadas!`
+        : data.variationsWarning
+        ? `\n⚠️ ${data.variationsWarning}`
+        : '';
+      alert(
+        `✅ Anúncio criado na Shopee (${data.status === 'paused' ? 'PAUSADO / RASCUNHO' : 'ATIVO'})!\n\nID Shopee: #${data.itemId}${varNote}`
+      );
+    } catch (err) {
+      alert('Erro ao publicar na Shopee: ' + (err?.message || String(err)));
+    } finally {
+      setPublishingShopee(false);
+    }
+  };
+
+  // =========================================================================
+  // ESPELHAR / CLONAR 1 CLIQUE: ML -> SHOPEE OU SHOPEE -> ML
+  // =========================================================================
+  const handleCloneAcrossChannels = async (ftObj, direction = 'ml_to_shopee') => {
+    if (!ftObj) return;
+    setCloningBusyId(ftObj.id);
+    setMirrorBanner('');
+    setShopeePublishedInfo(null);
+    setMlPublishedInfo(null);
+
+    try {
+      hydrateFromFt(ftObj, overridesMap, listingsList, channelDefaults, { skipLocalDraft: true });
+      const pres = channelPresenceByFt[ftObj.id] || {};
+      const clonedPhotos = [];
+      const seenUrls = new Set();
+      const pushPic = ({ url, label, mlPicId = '', shopeeImageId = '', variantColor = '' }) => {
+        const clean = String(url || '').trim();
+        if (!clean || seenUrls.has(clean)) return;
+        seenUrls.add(clean);
+        clonedPhotos.push({
+          id: `clone_${clonedPhotos.length}_${Date.now()}`,
+          label,
+          mode: clonedPhotos.length === 0 ? 'white_bg' : 'original',
+          isAi: false,
+          isExistingLive: true,
+          mlPicId,
+          shopeeImageId,
+          prompt: '',
+          variantColor,
+          dataUrl: clean,
+          blob: null,
+          publicUrl: clean,
+        });
+      };
+
+      let clonedTitle = ftObj.name || '';
+      let clonedDesc = '';
+
+      if (direction === 'ml_to_shopee' && (pres.mlIds?.length || 0) > 0) {
+        const tokObj = await getValidMlToken(empresaId);
+        if (!tokObj?.access_token) throw new Error('Mercado Livre não conectado.');
+        const r = await fetch('/api/listing-generator', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'fetch_ml_item_details',
+            accessToken: tokObj.access_token,
+            itemIds: pres.mlIds,
+          }),
+        });
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.error || 'Erro ao ler anúncio origem no ML.');
+        const okItems = (d.items || []).filter((x) => x.ok);
+        if (okItems.length > 0) {
+          clonedTitle = okItems[0].family_name || okItems[0].title || clonedTitle;
+          clonedDesc = okItems[0].description || '';
+          const isMulti = okItems.length >= 2;
+          okItems.forEach((it) => {
+            const colTag = isMulti ? (it.color || '') : '';
+            (it.pictures || []).forEach((p, idx) => {
+              pushPic({
+                url: p.url,
+                label: `📋 Clonada do ML${colTag ? ` (${colTag})` : ''} #${idx + 1}`,
+                mlPicId: p.id || '',
+                variantColor: colTag,
+              });
+            });
+          });
+          if (isMulti) {
+            const builtVars = okItems.map((it, idx) => ({
+              id: `clone_v_${idx}`,
+              varId: '',
+              color: it.color || `Cor ${idx + 1}`,
+              sku: it.sku || `${ftObj.id.replace('-', ' ')} ${it.color || idx + 1}`,
+              stock: String(Math.max(1, Number(it.available_quantity || 2))),
+              coverPhotoIdx: Math.max(0, clonedPhotos.findIndex((p) => p.variantColor === it.color)),
+              selectedPhotoIndices: null,
+              enabled: true,
+            }));
+            setMlColorVariants(builtVars);
+            setMlUseColorFamily(true);
+          }
+        }
+      } else if (direction === 'shopee_to_ml' && (pres.shopeeIds?.length || 0) > 0) {
+        const shpTok = await getValidShopeeToken(empresaId);
+        const shpCreds = getShopeeAppCredentials();
+        if (!shpTok?.access_token || !shpTok?.ml_user_id) throw new Error('Shopee não conectada.');
+        const r = await fetch('/api/listing-generator', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'fetch_shopee_item_details',
+            accessToken: shpTok.access_token,
+            shopId: shpTok.ml_user_id,
+            partnerId: shpCreds.partnerId,
+            partnerKey: shpCreds.partnerKey,
+            isTest: shpCreds.isTest,
+            itemIds: pres.shopeeIds.slice(0, 1),
+          }),
+        });
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.error || 'Erro ao ler anúncio origem na Shopee.');
+        const okItem = (d.items || []).find((x) => x.ok);
+        if (okItem) {
+          clonedTitle = okItem.item_name || clonedTitle;
+          clonedDesc = okItem.description || '';
+          (okItem.pictures || []).forEach((p, idx) => {
+            pushPic({
+              url: p.url,
+              label: `📋 Clonada da Shopee #${idx + 1}`,
+              shopeeImageId: p.id || '',
+            });
+          });
+        }
+      }
+
+      if (clonedPhotos.length > 0) {
+        setFinalPhotos(clonedPhotos);
+      }
+
+      const safeMlTitle = clonedTitle.length > 60 ? clonedTitle.slice(0, 60).trim() : clonedTitle;
+      const safeShopeeTitle = clonedTitle.slice(0, 120).trim();
+      setCopyForm((prev) => ({
+        ...prev,
+        mlTitle: safeMlTitle || prev.mlTitle,
+        shopeeTitle: safeShopeeTitle || prev.shopeeTitle,
+        siteTitle: safeShopeeTitle || prev.siteTitle,
+        description: clonedDesc || prev.description,
+      }));
+
+      setEditorMode('create');
+      setStep(5);
+      setMirrorBanner(
+        direction === 'ml_to_shopee'
+          ? `🔄 Espelhamento ML → Shopee pronto para ${ftObj.id}! ${clonedPhotos.length} foto(s), título, descrição e preço calculado carregados. Escolha a categoria no Card 3 (Shopee) e clique em Criar Anúncio!`
+          : `🔄 Espelhamento Shopee → ML pronto para ${ftObj.id}! ${clonedPhotos.length} foto(s), título, descrição e preço calculado carregados. Confira o Card 2 (Mercado Livre) e clique em Criar Anúncio!`
+      );
+
+      if (direction === 'ml_to_shopee') {
+        setSelectedShopeeCatId('');
+        handleLoadShopeePublishMeta(safeShopeeTitle);
+      } else {
+        setMlCategoryQuery(safeMlTitle);
+        handlePredictMlCategory(safeMlTitle);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      alert('Erro ao clonar anúncio: ' + (err?.message || String(err)));
+    } finally {
+      setCloningBusyId('');
+    }
+  };
+
   const goToStep = (n) => {
     if (n > 1 && !selectedFtId && !ftForm.nomePeca.trim()) return;
     setStep(n);
-    if (editorMode === 'create' && n === 5 && mlCategories.length === 0 && (copyForm.mlTitle || ftForm.nomePeca)) {
-      handlePredictMlCategory(copyForm.mlTitle || ftForm.nomePeca);
+    if (editorMode === 'create' && n === 5) {
+      if (mlCategories.length === 0 && (copyForm.mlTitle || ftForm.nomePeca)) {
+        handlePredictMlCategory(copyForm.mlTitle || ftForm.nomePeca);
+      }
+      if (shopeeCategories.length === 0 && (copyForm.shopeeTitle || ftForm.nomePeca)) {
+        handleLoadShopeePublishMeta(copyForm.shopeeTitle || ftForm.nomePeca);
+      }
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -2929,8 +3301,11 @@ export default function GeradorAnuncios() {
     setStep(1);
     setEditApplyResults([]);
     setLiveLoadWarning('');
+    setMirrorBanner('');
     if (nextMode === 'edit') {
       setSearchParams({ mode: 'edit' });
+    } else if (nextMode === 'mirror') {
+      setSearchParams({ mode: 'mirror' });
     } else {
       setSearchParams(selectedFtId ? { ft: selectedFtId } : {});
     }
@@ -3017,9 +3392,57 @@ export default function GeradorAnuncios() {
             >
               <Edit3 size={15} /> Editar Existente ({ftCounts.announced})
             </button>
+            <button
+              type="button"
+              onClick={() => switchEditorMode('mirror')}
+              style={{
+                padding: '8px 15px',
+                borderRadius: '9px',
+                border: 'none',
+                fontWeight: 800,
+                fontSize: '0.84rem',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: editorMode === 'mirror' ? 'linear-gradient(135deg, #ea580c, #eab308)' : 'transparent',
+                color: editorMode === 'mirror' ? '#fff' : 'var(--text-primary)',
+              }}
+            >
+              <RefreshCw size={15} /> Espelhar ML ↔ Shopee ({ftCounts.mirrorTotal})
+            </button>
           </div>
         </div>
       </div>
+
+      {/* Banner de Espelhamento ML <-> Shopee */}
+      {mirrorBanner && (
+        <div
+          style={{
+            padding: '0.75rem 1.05rem',
+            borderRadius: '12px',
+            background: 'linear-gradient(135deg, rgba(234,88,12,0.12), rgba(234,179,8,0.12))',
+            border: '1.5px solid rgba(234,88,12,0.42)',
+            color: '#9a3412',
+            fontSize: '0.85rem',
+            fontWeight: 800,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '10px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>{mirrorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setMirrorBanner('')}
+            style={{ background: 'transparent', border: 'none', color: '#9a3412', fontWeight: 800, cursor: 'pointer', textDecoration: 'underline', fontSize: '0.78rem' }}
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* Aviso de carregamento ao vivo no modo Editar */}
       {editorMode === 'edit' && liveLoadWarning && (
@@ -3134,7 +3557,121 @@ export default function GeradorAnuncios() {
                 <span>{selectedFtId} — {ftForm.nomePeca}</span>
               </div>
               <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {editorMode === 'edit' ? (
+                {editorMode === 'mirror' ? (
+                  <>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(234,88,12,0.08)', border: '1px solid rgba(234,88,12,0.3)', fontSize: '0.82rem', color: '#9a3412', fontWeight: 700 }}>
+                      🚀 <strong>Espelhamento em 1 clique:</strong> Escolha um produto anunciado em apenas 1 marketplace. O sistema puxa automaticamente <strong>fotos, título, descrição, variações, medidas e calcula o preço com 30% de margem</strong> para publicar direto pela API no outro canal!
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {[
+                          { key: 'ml_to_shopee', label: `🟡 Só no ML → Clonar p/ Shopee (${ftCounts.onlyMl})` },
+                          { key: 'shopee_to_ml', label: `🟠 Só na Shopee → Clonar p/ ML (${ftCounts.onlyShopee})` },
+                          { key: 'all', label: `🔄 Todos (${ftCounts.mirrorTotal})` },
+                        ].map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => setMirrorFilter(f.key)}
+                            style={{
+                              padding: '8px 14px',
+                              borderRadius: '999px',
+                              fontSize: '0.82rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: mirrorFilter === f.key ? '1.5px solid #ea580c' : '1px solid var(--border-color)',
+                              background: mirrorFilter === f.key ? '#ea580c' : 'var(--bg-secondary)',
+                              color: mirrorFilter === f.key ? '#fff' : 'var(--text-primary)',
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="🔍 Buscar por FT, nome ou MLB..."
+                        value={ftSearch}
+                        onChange={(e) => setFtSearch(e.target.value)}
+                        style={{ ...inputStyle, width: '300px' }}
+                      />
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))', gap: '10px', maxHeight: '540px', overflowY: 'auto', paddingRight: '4px' }}>
+                      {filteredFts.map((f) => {
+                        const pres = channelPresenceByFt[f.id] || {};
+                        const hasMl = (pres.mlIds?.length || 0) > 0;
+                        const dir = hasMl ? 'ml_to_shopee' : 'shopee_to_ml';
+                        const isCloningThis = cloningBusyId === f.id;
+                        return (
+                          <div
+                            key={f.id}
+                            style={{
+                              padding: '12px',
+                              borderRadius: '11px',
+                              border: '1px solid var(--border-color)',
+                              background: 'var(--bg-secondary)',
+                              display: 'flex',
+                              gap: '10px',
+                              alignItems: 'center',
+                            }}
+                          >
+                            {pres.thumb ? (
+                              <img src={pres.thumb} alt="" style={{ width: '60px', height: '60px', borderRadius: '9px', objectFit: 'cover', background: '#fff', flexShrink: 0, border: '1px solid var(--border-color)' }} />
+                            ) : (
+                              <div style={{ width: '60px', height: '60px', borderRadius: '9px', background: 'var(--bg-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>📦</div>
+                            )}
+                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                <span style={{ fontSize: '0.76rem', fontWeight: 900, color: '#ea580c' }}>{f.id}</span>
+                                <span style={{ fontSize: '0.72rem', fontWeight: 800, color: f.estoque > 0 ? '#059669' : 'var(--text-secondary)' }}>
+                                  📦 {f.estoque} un
+                                </span>
+                              </div>
+                              <div style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                                {f.name}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={Boolean(cloningBusyId)}
+                                onClick={() => handleCloneAcrossChannels(f, dir)}
+                                style={{
+                                  marginTop: '2px',
+                                  padding: '6px 10px',
+                                  borderRadius: '8px',
+                                  border: 'none',
+                                  background: dir === 'ml_to_shopee'
+                                    ? 'linear-gradient(135deg, #ea580c, #f97316)'
+                                    : 'linear-gradient(135deg, #eab308, #ca8a04)',
+                                  color: dir === 'ml_to_shopee' ? '#fff' : '#0f172a',
+                                  fontWeight: 900,
+                                  fontSize: '0.76rem',
+                                  cursor: cloningBusyId ? 'wait' : 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '5px',
+                                }}
+                              >
+                                <RefreshCw size={13} className={isCloningThis ? 'spin' : ''} />
+                                {isCloningThis
+                                  ? 'Clonando fotos e dados...'
+                                  : dir === 'ml_to_shopee'
+                                  ? 'Clonar ML → Shopee (1 clique)'
+                                  : 'Clonar Shopee → ML (1 clique)'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {filteredFts.length === 0 && (
+                        <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                          ✅ Nenhum produto pendente de espelhamento neste filtro!
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : editorMode === 'edit' ? (
                   <>
                     <span>🟡 ML: <strong>{liveMlItems.length}</strong></span>
                     <span>• 🟠 Shopee: <strong>{liveShopeeItems.length}</strong></span>
@@ -3180,7 +3717,121 @@ export default function GeradorAnuncios() {
           {step === 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {editorMode === 'edit' ? (
+                {editorMode === 'mirror' ? (
+                  <>
+                    <div style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(234,88,12,0.08)', border: '1px solid rgba(234,88,12,0.3)', fontSize: '0.82rem', color: '#9a3412', fontWeight: 700 }}>
+                      🚀 <strong>Espelhamento em 1 clique:</strong> Escolha um produto anunciado em apenas 1 marketplace. O sistema puxa automaticamente <strong>fotos, título, descrição, variações, medidas e calcula o preço com 30% de margem</strong> para publicar direto pela API no outro canal!
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {[
+                          { key: 'ml_to_shopee', label: `🟡 Só no ML → Clonar p/ Shopee (${ftCounts.onlyMl})` },
+                          { key: 'shopee_to_ml', label: `🟠 Só na Shopee → Clonar p/ ML (${ftCounts.onlyShopee})` },
+                          { key: 'all', label: `🔄 Todos (${ftCounts.mirrorTotal})` },
+                        ].map((f) => (
+                          <button
+                            key={f.key}
+                            type="button"
+                            onClick={() => setMirrorFilter(f.key)}
+                            style={{
+                              padding: '8px 14px',
+                              borderRadius: '999px',
+                              fontSize: '0.82rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              border: mirrorFilter === f.key ? '1.5px solid #ea580c' : '1px solid var(--border-color)',
+                              background: mirrorFilter === f.key ? '#ea580c' : 'var(--bg-secondary)',
+                              color: mirrorFilter === f.key ? '#fff' : 'var(--text-primary)',
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="text"
+                        placeholder="🔍 Buscar por FT, nome ou MLB..."
+                        value={ftSearch}
+                        onChange={(e) => setFtSearch(e.target.value)}
+                        style={{ ...inputStyle, width: '300px' }}
+                      />
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(310px, 1fr))', gap: '10px', maxHeight: '540px', overflowY: 'auto', paddingRight: '4px' }}>
+                      {filteredFts.map((f) => {
+                        const pres = channelPresenceByFt[f.id] || {};
+                        const hasMl = (pres.mlIds?.length || 0) > 0;
+                        const dir = hasMl ? 'ml_to_shopee' : 'shopee_to_ml';
+                        const isCloningThis = cloningBusyId === f.id;
+                        return (
+                          <div
+                            key={f.id}
+                            style={{
+                              padding: '12px',
+                              borderRadius: '11px',
+                              border: '1px solid var(--border-color)',
+                              background: 'var(--bg-secondary)',
+                              display: 'flex',
+                              gap: '10px',
+                              alignItems: 'center',
+                            }}
+                          >
+                            {pres.thumb ? (
+                              <img src={pres.thumb} alt="" style={{ width: '60px', height: '60px', borderRadius: '9px', objectFit: 'cover', background: '#fff', flexShrink: 0, border: '1px solid var(--border-color)' }} />
+                            ) : (
+                              <div style={{ width: '60px', height: '60px', borderRadius: '9px', background: 'var(--bg-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>📦</div>
+                            )}
+                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                                <span style={{ fontSize: '0.76rem', fontWeight: 900, color: '#ea580c' }}>{f.id}</span>
+                                <span style={{ fontSize: '0.72rem', fontWeight: 800, color: f.estoque > 0 ? '#059669' : 'var(--text-secondary)' }}>
+                                  📦 {f.estoque} un
+                                </span>
+                              </div>
+                              <div style={{ fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.25, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                                {f.name}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={Boolean(cloningBusyId)}
+                                onClick={() => handleCloneAcrossChannels(f, dir)}
+                                style={{
+                                  marginTop: '2px',
+                                  padding: '6px 10px',
+                                  borderRadius: '8px',
+                                  border: 'none',
+                                  background: dir === 'ml_to_shopee'
+                                    ? 'linear-gradient(135deg, #ea580c, #f97316)'
+                                    : 'linear-gradient(135deg, #eab308, #ca8a04)',
+                                  color: dir === 'ml_to_shopee' ? '#fff' : '#0f172a',
+                                  fontWeight: 900,
+                                  fontSize: '0.76rem',
+                                  cursor: cloningBusyId ? 'wait' : 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '5px',
+                                }}
+                              >
+                                <RefreshCw size={13} className={isCloningThis ? 'spin' : ''} />
+                                {isCloningThis
+                                  ? 'Clonando fotos e dados...'
+                                  : dir === 'ml_to_shopee'
+                                  ? 'Clonar ML → Shopee (1 clique)'
+                                  : 'Clonar Shopee → ML (1 clique)'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {filteredFts.length === 0 && (
+                        <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                          ✅ Nenhum produto pendente de espelhamento neste filtro!
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : editorMode === 'edit' ? (
                   <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -5315,38 +5966,141 @@ export default function GeradorAnuncios() {
                   )}
                 </div>
 
-                {/* CARD 3: SHOPEE & TIKTOK (KIT PRONTO FASE 1 — API SHOPEE NA FASE 2) */}
-                <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(234,88,12,0.35)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#ea580c' }}>🟠 3. Shopee &amp; TikTok (Kit Pronto)</h3>
-                  <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                    Copie em 1 clique e baixe todas as fotos 1200×1200 prontas para subir na Shopee ou TikTok Shop <em>(integração direta pela API Shopee entra na Fase 2!)</em>.
+                {/* CARD 3: SHOPEE (API OFICIAL + KIT PRONTO) */}
+                <div className="card" style={{ padding: '1.3rem', border: '1.5px solid rgba(234,88,12,0.5)', display: 'flex', flexDirection: 'column', gap: '11px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#ea580c' }}>🟠 3. Shopee (API Oficial)</h3>
+                    <button
+                      type="button"
+                      className="btn-outline btn-sm"
+                      disabled={loadingShopeeMeta}
+                      onClick={() => handleLoadShopeePublishMeta(copyForm.shopeeTitle || ftForm.nomePeca)}
+                      style={{ fontSize: '0.73rem', padding: '4px 8px' }}
+                    >
+                      {loadingShopeeMeta ? '⏳...' : '🔄 Categorias'}
+                    </button>
                   </div>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <button type="button" className="btn-outline" onClick={() => copyText(copyForm.shopeeTitle, 'sh_title')} style={{ justifyContent: 'space-between', display: 'flex' }}>
-                      <span>📋 Copiar Título Shopee ({copyForm.shopeeTitle.length}ch)</span>
-                      <strong>{copiedFlag === 'sh_title' ? '✅' : 'Copiar'}</strong>
-                    </button>
-                    <button type="button" className="btn-outline" onClick={() => copyText(copyForm.description, 'sh_desc')} style={{ justifyContent: 'space-between', display: 'flex' }}>
-                      <span>📄 Copiar Descrição Completa</span>
-                      <strong>{copiedFlag === 'sh_desc' ? '✅' : 'Copiar'}</strong>
+                  {/* Categoria Shopee */}
+                  <div>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 800, display: 'block', marginBottom: '4px' }}>Categoria na Shopee:</label>
+                    <select
+                      value={selectedShopeeCatId}
+                      onChange={(e) => setSelectedShopeeCatId(e.target.value)}
+                      style={{ ...inputStyle, fontSize: '0.8rem', fontWeight: 700 }}
+                    >
+                      <option value="">{loadingShopeeMeta ? '⏳ Carregando categorias Shopee...' : '-- Selecione a categoria Shopee --'}</option>
+                      {shopeeCategories.map((c) => (
+                        <option key={c.category_id} value={String(c.category_id)}>
+                          {c.source === 'recommended' ? '⭐ ' : '🏪 '}{c.label}
+                        </option>
+                      ))}
+                    </select>
+                    {shopeeLogistics.length > 0 && (
+                      <div style={{ fontSize: '0.71rem', color: '#047857', marginTop: '4px', fontWeight: 700 }}>
+                        🚚 {shopeeLogistics.length} canal(is) de frete ativo(s) pronto(s)
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Preço Cadastro vs Direto */}
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setShopeeUseBasePrice(true)}
+                      style={{ flex: 1, padding: '6px 8px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 800, cursor: 'pointer', border: shopeeUseBasePrice ? '2px solid #ea580c' : '1px solid var(--border-color)', background: shopeeUseBasePrice ? '#fff7ed' : 'var(--bg-primary)', color: '#9a3412' }}
+                    >
+                      Cadastro "De" ({fmtBRL(pricingForm.shopeeBasePrice)})
                     </button>
                     <button
                       type="button"
-                      className="btn-outline"
-                      onClick={() => copyText(`SKU: ${selectedFtId.replace('-', ' ')} | Preço Cadastro (De): R$ ${pricingForm.shopeeBasePrice} | Preço Promo: R$ ${pricingForm.shopeePrice} | Estoque: ${pricingForm.stockQty}`, 'sh_price')}
-                      style={{ justifyContent: 'space-between', display: 'flex' }}
+                      onClick={() => setShopeeUseBasePrice(false)}
+                      style={{ flex: 1, padding: '6px 8px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 800, cursor: 'pointer', border: !shopeeUseBasePrice ? '2px solid #059669' : '1px solid var(--border-color)', background: !shopeeUseBasePrice ? '#ecfdf5' : 'var(--bg-primary)', color: '#065f46' }}
                     >
-                      <span>💰 Copiar SKU &amp; Preços ({fmtBRL(pricingForm.shopeePrice)})</span>
-                      <strong>{copiedFlag === 'sh_price' ? '✅' : 'Copiar'}</strong>
-                    </button>
-                    <button type="button" className="btn-outline" onClick={handleDownloadAllPhotos}>
-                      <Download size={15} /> Baixar Todas as Fotos (1200×1200)
-                    </button>
-                    <button type="button" className="btn-primary" disabled={savingShopeePrice} onClick={handleSaveShopeeOverride} style={{ background: '#ea580c', borderColor: '#ea580c', fontWeight: 800 }}>
-                      {savingShopeePrice ? 'Salvando...' : '💾 Salvar Preço Alvo na Aba Shopee'}
+                      Preço Direto ({fmtBRL(pricingForm.shopeePrice)})
                     </button>
                   </div>
+
+                  {/* Modo de Entrada Pausado vs Ativo */}
+                  <div style={{ padding: '9px', borderRadius: '10px', background: shopeePublishPaused ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.12)', border: `1.5px solid ${shopeePublishPaused ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.45)'}`, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <span style={{ fontSize: '0.76rem', fontWeight: 800 }}>🔒 Modo de entrada na Shopee:</span>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setShopeePublishPaused(true)}
+                        style={{ flex: 1, padding: '6px 8px', borderRadius: '8px', fontSize: '0.76rem', fontWeight: 800, cursor: 'pointer', border: shopeePublishPaused ? '2px solid #d97706' : '1px solid var(--border-color)', background: shopeePublishPaused ? '#fef3c7' : 'var(--bg-primary)', color: '#92400e', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <PauseCircle size={14} /> Pausado (Revisar)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShopeePublishPaused(false)}
+                        style={{ flex: 1, padding: '6px 8px', borderRadius: '8px', fontSize: '0.76rem', fontWeight: 800, cursor: 'pointer', border: !shopeePublishPaused ? '2px solid #059669' : '1px solid var(--border-color)', background: !shopeePublishPaused ? '#d1fae5' : 'var(--bg-primary)', color: '#065f46', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <PlayCircle size={14} /> Já Ativo
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={publishingShopee || !selectedShopeeCatId}
+                    onClick={handlePublishToShopee}
+                    style={{ background: !selectedShopeeCatId ? '#94a3b8' : 'linear-gradient(135deg, #ea580c, #f97316)', color: '#fff', border: 'none', padding: '0.85rem', fontWeight: 900 }}
+                  >
+                    {publishingShopee
+                      ? '⏳ Subindo fotos e criando na Shopee...'
+                      : shopeePublishPaused
+                      ? '⏸️ Criar Anúncio PAUSADO na Shopee'
+                      : '🟢 Publicar Anúncio ATIVO na Shopee'}
+                  </button>
+
+                  {shopeePublishedInfo && (
+                    <div style={{ padding: '9px 10px', borderRadius: '9px', background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.35)', fontSize: '0.8rem', fontWeight: 800, color: '#047857', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <a href={shopeePublishedInfo.permalink} target="_blank" rel="noreferrer" style={{ color: '#059669', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                        <CheckCircle2 size={15} /> Shopee #{shopeePublishedInfo.itemId} ({shopeePublishedInfo.status}) <ExternalLink size={13} />
+                      </a>
+                      {shopeePublishedInfo.variationsCreated?.length > 0 && (
+                        <span style={{ fontSize: '0.72rem' }}>🎨 {shopeePublishedInfo.variationsCreated.length} variações de cor criadas!</span>
+                      )}
+                      {shopeePublishedInfo.variationsWarning && (
+                        <span style={{ fontSize: '0.72rem', color: '#b45309' }}>⚠️ {shopeePublishedInfo.variationsWarning}</span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Kit Copiar & Baixar (Fallback p/ Shopee/TikTok) */}
+                  <details style={{ marginTop: '2px' }}>
+                    <summary style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                      📋 Atalhos Copiar / Baixar Fotos (TikTok &amp; Manual)
+                    </summary>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' }}>
+                      <button type="button" className="btn-outline btn-sm" onClick={() => copyText(copyForm.shopeeTitle, 'sh_title')} style={{ justifyContent: 'space-between', display: 'flex' }}>
+                        <span>📋 Título Shopee ({copyForm.shopeeTitle.length}ch)</span>
+                        <strong>{copiedFlag === 'sh_title' ? '✅' : 'Copiar'}</strong>
+                      </button>
+                      <button type="button" className="btn-outline btn-sm" onClick={() => copyText(copyForm.description, 'sh_desc')} style={{ justifyContent: 'space-between', display: 'flex' }}>
+                        <span>📄 Descrição Completa</span>
+                        <strong>{copiedFlag === 'sh_desc' ? '✅' : 'Copiar'}</strong>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline btn-sm"
+                        onClick={() => copyText(`SKU: ${selectedFtId.replace('-', ' ')} | Preço Cadastro (De): R$ ${pricingForm.shopeeBasePrice} | Preço Promo: R$ ${pricingForm.shopeePrice} | Estoque: ${pricingForm.stockQty}`, 'sh_price')}
+                        style={{ justifyContent: 'space-between', display: 'flex' }}
+                      >
+                        <span>💰 SKU &amp; Preços ({fmtBRL(pricingForm.shopeePrice)})</span>
+                        <strong>{copiedFlag === 'sh_price' ? '✅' : 'Copiar'}</strong>
+                      </button>
+                      <button type="button" className="btn-outline btn-sm" onClick={handleDownloadAllPhotos}>
+                        <Download size={14} /> Baixar Todas as Fotos (1200×1200)
+                      </button>
+                      <button type="button" className="btn-outline btn-sm" disabled={savingShopeePrice} onClick={handleSaveShopeeOverride}>
+                        {savingShopeePrice ? 'Salvando...' : '💾 Salvar Preço Alvo na Aba Shopee'}
+                      </button>
+                    </div>
+                  </details>
                 </div>
               </div>
 

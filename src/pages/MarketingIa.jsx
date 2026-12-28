@@ -1586,7 +1586,7 @@ export default function MarketingIa() {
     try {
       // Rede de segurança: se for REELS e houver vídeo gerado na memória ainda não salvo em mediaUrlsText, sobe automaticamente agora!
       const hasVideoUrl = rawMediaUrls.some((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
-      if (postType === 'reels' && !hasVideoUrl && (generatedVideo?.publicUrl || generatedVideo?.blob)) {
+      if ((postType === 'reels' || postType === 'shopee_video') && !hasVideoUrl && (generatedVideo?.publicUrl || generatedVideo?.blob)) {
         const autoVidUrl = await uploadGeneratedVideoToCloud(generatedVideo, selectedProduct?.ft_id);
         if (autoVidUrl) {
           rawMediaUrls = [autoVidUrl];

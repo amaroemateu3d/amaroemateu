@@ -27,6 +27,12 @@ const FORMAT_OPTIONS = [
     desc: 'Meshy Pro 4K ou Vídeo Animado + Áudio',
   },
   {
+    key: 'shopee_video',
+    icon: '🛍️',
+    title: 'Shopee Vídeo (9:16)',
+    desc: 'Vídeo curto p/ Shopee Vídeo + cupom orgânico',
+  },
+  {
     key: 'story',
     icon: '📱',
     title: 'Story (Vertical 9:16)',
@@ -190,12 +196,14 @@ export default function MarketingStudioWizard({
   inputStyle,
 }) {
   const realPhotos = getRealProductPhotos();
+  const isVideoPost = postType === 'reels' || postType === 'shopee_video';
+  const isShopeeVideo = postType === 'shopee_video';
   const hashtagLimitReached = selectedHashtags.length >= MAX_IG_HASHTAGS;
 
   // Mídias que serão exibidas no Mockup Real (Passo 4)
   const previewMediaList = (() => {
-    if (postType === 'reels' && generatedVideo?.url) {
-      return [{ type: 'video', url: generatedVideo.url, label: 'Vídeo Reels' }];
+    if (isVideoPost && generatedVideo?.url) {
+      return [{ type: 'video', url: generatedVideo.url, label: isShopeeVideo ? 'Shopee Vídeo 9:16' : 'Vídeo Reels' }];
     }
     if (carouselSlides.length > 0) {
       return carouselSlides.map((sl) => ({
@@ -231,7 +239,7 @@ export default function MarketingStudioWizard({
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
-    if (postType === 'reels') {
+    if (isVideoPost) {
       const videoFromDraft = fromDraft.filter((u) => /\.(mp4|mov|m4v|webm)(\?|$)/i.test(u));
       if (videoFromDraft.length > 0) return videoFromDraft;
       if (generatedVideo?.publicUrl) return [generatedVideo.publicUrl];
@@ -245,11 +253,11 @@ export default function MarketingStudioWizard({
 
   const handleGoToStep4 = async () => {
     // Se há slides locais ainda não salvos no Storage, sobe silenciosamente antes de ir para a validação final
-    if (postType !== 'reels' && carouselSlides.length > 0 && !carouselSlides.every((s) => s.savedPublicUrl)) {
+    if (!isVideoPost && carouselSlides.length > 0 && !carouselSlides.every((s) => s.savedPublicUrl)) {
       await handleUploadCarouselToPost(true);
     }
-    // Se é Reels e há vídeo gerado/importado ainda só na memória, sobe automaticamente antes da validação final
-    if (postType === 'reels' && generatedVideo?.blob && !generatedVideo?.publicUrl) {
+    // Se é Reels/Shopee Vídeo e há vídeo gerado/importado ainda só na memória, sobe automaticamente antes da validação final
+    if (isVideoPost && generatedVideo?.blob && !generatedVideo?.publicUrl) {
       await handleUploadVideoToPost();
     }
     setPreviewSlideIdx(0);
@@ -269,7 +277,7 @@ export default function MarketingStudioWizard({
 
   const stepsMeta = [
     { num: 1, icon: '🎯', title: '1. Produto & Formato', sub: 'Escolha a peça, cor e formato' },
-    { num: 2, icon: '🖼️', title: '2. Fotos, Cenas & Prompts', sub: postType === 'reels' ? 'Meshy Pro ou Vídeo 9:16' : 'Fotos base e cenas da IA' },
+    { num: 2, icon: '🖼️', title: '2. Fotos, Cenas & Prompts', sub: isVideoPost ? (isShopeeVideo ? 'Vídeo 9:16 Shopee Vídeo' : 'Meshy Pro ou Vídeo 9:16') : 'Fotos base e cenas da IA' },
     { num: 3, icon: '✨', title: '3. Artes, Texto & Hashtags', sub: 'Veja grande, ajuste e selecione' },
     { num: 4, icon: '📱', title: '4. Prévia Real & Postar', sub: 'Valide como ficará no Insta' },
   ];
@@ -895,7 +903,7 @@ export default function MarketingStudioWizard({
           )}
 
           {/* MODO IMAGENS (Carrossel / Feed / Story) */}
-          {postType !== 'reels' ? (
+          {!isVideoPost ? (
             <div className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
                 <div>
@@ -1771,7 +1779,7 @@ export default function MarketingStudioWizard({
       {studioStep === 3 && selectedProduct && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
           {/* Bloco A: Mídias Geradas em Tamanho Grande */}
-          {carouselSlides.length > 0 && postType !== 'reels' && (
+          {carouselSlides.length > 0 && !isVideoPost && (
             <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(124, 58, 237, 0.32)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '1rem' }}>
                 <h3 style={{ margin: 0, fontSize: '1.08rem', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -2249,7 +2257,7 @@ export default function MarketingStudioWizard({
 
             {/* Roteiro de Reels (aberto em Reels ou recolhível nos outros formatos) */}
             <div>
-              {postType !== 'reels' && (
+              {!isVideoPost && (
                 <button
                   type="button"
                   onClick={() => setShowReelsScriptBox((p) => !p)}
@@ -2264,13 +2272,15 @@ export default function MarketingStudioWizard({
                     cursor: 'pointer',
                   }}
                 >
-                  {showReelsScriptBox ? '▲ Ocultar Roteiro de Reels' : '🎬 Ver / Editar Roteiro de Reels (opcional)'}
+                  {showReelsScriptBox ? '▲ Ocultar Roteiro de Vídeo' : '🎬 Ver / Editar Roteiro de Vídeo (opcional)'}
                 </button>
               )}
-              {(postType === 'reels' || showReelsScriptBox) && (
-                <div style={{ marginTop: postType === 'reels' ? 0 : '10px' }}>
+              {(isVideoPost || showReelsScriptBox) && (
+                <div style={{ marginTop: isVideoPost ? 0 : '10px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
-                    <label style={{ fontSize: '0.86rem', fontWeight: 800 }}>🎬 Roteiro de Reels (20–25s)</label>
+                    <label style={{ fontSize: '0.86rem', fontWeight: 800 }}>
+                      {isShopeeVideo ? '🛍️ Roteiro Shopee Vídeo (15–22s)' : '🎬 Roteiro de Reels (20–25s)'}
+                    </label>
                     {draft.reels_script && (
                       <button type="button" className="btn-outline btn-sm" onClick={() => copyText(draft.reels_script, 'reels')}>
                         {copiedFlag === 'reels' ? '✅ Copiado!' : '📋 Copiar Roteiro'}
@@ -2506,11 +2516,11 @@ export default function MarketingStudioWizard({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: effectiveMediaUrlsForPublish.length > 0 ? '#059669' : '#dc2626', fontWeight: 700 }}>
                   {effectiveMediaUrlsForPublish.length > 0 ? <CheckCircle2 size={17} /> : <AlertCircle size={17} />}
                   {effectiveMediaUrlsForPublish.length > 0
-                    ? postType === 'reels'
-                      ? `Vídeo Reels salvo na nuvem e pronto p/ publicar (${generatedVideo?.ext ? `.${generatedVideo.ext}` : 'vídeo'})`
+                    ? isVideoPost
+                      ? `${isShopeeVideo ? 'Shopee Vídeo' : 'Vídeo Reels'} salvo na nuvem e pronto (${generatedVideo?.ext ? `.${generatedVideo.ext}` : 'vídeo'})`
                       : `Mídias prontas: ${effectiveMediaUrlsForPublish.length} ${effectiveMediaUrlsForPublish.length === 1 ? 'arquivo' : 'arquivos'}`
-                    : postType === 'reels'
-                      ? 'Nenhum vídeo Reels salvo na nuvem — volte ao Passo 2 para gerar ou importar o .MP4'
+                    : isVideoPost
+                      ? `Nenhum vídeo ${isShopeeVideo ? 'Shopee Vídeo' : 'Reels'} salvo na nuvem — volte ao Passo 2 para gerar ou importar o .MP4`
                       : 'Nenhuma mídia pronta — volte ao Passo 2 ou 3'}
                 </div>
 
@@ -2536,7 +2546,85 @@ export default function MarketingStudioWizard({
               </div>
             </div>
 
-            {/* Publicar Agora ou Agendar */}
+            {/* Publicar Agora ou Agendar (ou Kit Exportação Shopee Vídeo) */}
+            {isShopeeVideo ? (
+              <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(234, 88, 12, 0.45)', background: 'rgba(255, 247, 237, 0.4)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <h3 style={{ margin: 0, fontSize: '1.08rem', color: '#c2410c' }}>🛍️ Kit Pronto para Subir no Shopee Vídeo</h3>
+                <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  O Shopee Vídeo libera <strong>tráfego orgânico + cupom patrocinado pela Shopee</strong> quando você vincula o produto da sua loja no vídeo. Baixe o vídeo abaixo e publique direto pelo App da Shopee!
+                </p>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {generatedVideo?.blob || generatedVideo?.url ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => triggerBlobDownload(generatedVideo.blob || generatedVideo.url, generatedVideo.filename || `shopee_video_${selectedFtId || 'am3d'}.${generatedVideo.ext || 'mp4'}`)}
+                      style={{ background: 'linear-gradient(135deg, #ea580c, #f97316)', border: 'none', padding: '0.95rem 1.3rem', fontSize: '0.98rem', fontWeight: 900, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+                    >
+                      <Download size={18} /> Baixar Vídeo 9:16 p/ Shopee Vídeo (.{generatedVideo.ext || 'mp4'})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => goToStep(2)}
+                      style={{ background: 'linear-gradient(135deg, #ea580c, #f97316)', border: 'none', padding: '0.9rem 1.2rem', fontWeight: 800 }}
+                    >
+                      🎬 Ir ao Passo 2 para Gerar / Importar o Vídeo 9:16
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    onClick={() => copyText([draft.caption, selectedHashtags.join(' ')].filter(Boolean).join('\n\n'), 'sh_vid_caption')}
+                    disabled={!draft.caption}
+                    style={{ justifyContent: 'space-between', display: 'flex', fontWeight: 800 }}
+                  >
+                    <span>📋 Copiar Descrição + Hashtags Shopee Vídeo</span>
+                    <strong>{copiedFlag === 'sh_vid_caption' ? '✅ Copiado!' : 'Copiar'}</strong>
+                  </button>
+
+                  {draft.reels_script && (
+                    <button
+                      type="button"
+                      className="btn-outline"
+                      onClick={() => copyText(draft.reels_script, 'sh_vid_script')}
+                      style={{ justifyContent: 'space-between', display: 'flex', fontWeight: 700 }}
+                    >
+                      <span>🎬 Copiar Roteiro de Gravação (15–22s)</span>
+                      <strong>{copiedFlag === 'sh_vid_script' ? '✅ Copiado!' : 'Copiar'}</strong>
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ padding: '10px 12px', borderRadius: '9px', background: '#fff', border: '1px solid rgba(234,88,12,0.28)', fontSize: '0.78rem', color: '#7c2d12', lineHeight: 1.55 }}>
+                  <strong>Passo a passo no App Shopee (30 seg):</strong><br />
+                  1. Abra o App Shopee → aba <strong>Vídeo</strong> → toque em <strong>+</strong> (Criar)<br />
+                  2. Escolha o vídeo baixado → cole a descrição + hashtags acima<br />
+                  3. Toque em <strong>Adicionar Produto</strong> e selecione <strong>{selectedProduct?.titulo || selectedFtId}</strong> da sua loja (isso ativa o carrinho laranja + cupom!)
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-outline btn-sm"
+                    disabled={savingPost}
+                    onClick={() => handleSavePost('draft')}
+                  >
+                    💾 Salvar no Histórico
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-outline btn-sm"
+                    onClick={() => goToStep(3)}
+                  >
+                    ← Voltar para Ajustar
+                  </button>
+                </div>
+              </div>
+            ) : (
             <div className="card" style={{ padding: '1.35rem', border: '1.5px solid rgba(16, 185, 129, 0.38)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.08rem' }}>🚀 Publicar ou Agendar</h3>
 
@@ -2648,6 +2736,7 @@ export default function MarketingStudioWizard({
                 )}
               </div>
             </div>
+            )}
           </div>
         </div>
       )}

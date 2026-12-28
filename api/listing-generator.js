@@ -1736,6 +1736,379 @@ Retorne EXCLUSIVAMENTE JSON válido:
       });
     }
 
+    // =========================================================================
+    // 11. METADADOS SHOPEE PARA PUBLICAÇÃO (CATEGORIAS RECOMENDADAS + LOGÍSTICA)
+    // =========================================================================
+    if (action === 'get_shopee_publish_meta') {
+      const {
+        accessToken = '',
+        shopId = '',
+        partnerId = '',
+        partnerKey = '',
+        isTest = false,
+        itemName = '',
+        sampleItemIds = [],
+      } = body;
+
+      if (!accessToken || !shopId) {
+        return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
+      }
+
+      const [logRes, recRes, sampleBaseRes] = await Promise.all([
+        callShopeeJson({
+          apiPath: '/api/v2/logistics/get_channel_list',
+          method: 'GET',
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        }).catch(() => null),
+        itemName
+          ? callShopeeJson({
+              apiPath: '/api/v2/product/category_recommend',
+              method: 'GET',
+              query: { item_name: clampTitle(itemName, 120) },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            }).catch(() => null)
+          : Promise.resolve(null),
+        Array.isArray(sampleItemIds) && sampleItemIds.length > 0
+          ? callShopeeJson({
+              apiPath: '/api/v2/product/get_item_base_info',
+              method: 'GET',
+              query: { item_id_list: sampleItemIds.slice(0, 12).map(String).join(',') },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      const rawLogistics = Array.isArray(logRes?.response?.logistics_channel_list)
+        ? logRes.response.logistics_channel_list
+        : [];
+      const enabledLogistics = rawLogistics
+        .filter((c) => c.enabled && (!c.mask_channel_id || Number(c.mask_channel_id) === 0))
+        .map((c) => ({
+          logistic_id: Number(c.logistics_channel_id),
+          name: c.logistics_channel_name || `Canal ${c.logistics_channel_id}`,
+          cod_enabled: Boolean(c.cod_enabled),
+        }));
+
+      const recommendedIds = Array.isArray(recRes?.response?.category_id)
+        ? recRes.response.category_id.map((x) => Number(x)).filter(Boolean)
+        : [];
+
+      // Categorias comprovadas já usadas nos anúncios existentes da própria loja
+      const shopCatMap = new Map();
+      const sampleItems = Array.isArray(sampleBaseRes?.response?.item_list) ? sampleBaseRes.response.item_list : [];
+      sampleItems.forEach((it) => {
+        const cid = Number(it.category_id || 0);
+        if (cid && !shopCatMap.has(cid)) {
+          shopCatMap.set(cid, String(it.item_name || '').slice(0, 42));
+        }
+      });
+
+      // Tenta resolver nomes legíveis das categorias (PT-BR)
+      const catNameMap = new Map();
+      if (recommendedIds.length > 0 || shopCatMap.size > 0) {
+        try {
+          const catListRes = await callShopeeJson({
+            apiPath: '/api/v2/product/get_category',
+            method: 'GET',
+            query: { language: 'pt-BR' },
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+          const allCats = Array.isArray(catListRes?.response?.category_list) ? catListRes.response.category_list : [];
+          allCats.forEach((c) => {
+            catNameMap.set(Number(c.category_id), c.display_category_name || c.original_category_name || `Cat #${c.category_id}`);
+          });
+        } catch {
+          // fallback para IDs + exemplo da loja
+        }
+      }
+
+      const categories = [];
+      const seenCat = new Set();
+      recommendedIds.forEach((cid) => {
+        if (seenCat.has(cid)) return;
+        seenCat.add(cid);
+        categories.push({
+          category_id: cid,
+          label: catNameMap.get(cid) || `Categoria Recomendada #${cid}`,
+          source: 'recommended',
+        });
+      });
+      for (const [cid, exampleName] of shopCatMap.entries()) {
+        if (seenCat.has(cid)) continue;
+        seenCat.add(cid);
+        const catLabel = catNameMap.get(cid) || `Categoria da Loja #${cid}`;
+        categories.push({
+          category_id: cid,
+          label: `${catLabel} (ex: ${exampleName})`,
+          source: 'shop_proven',
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        logistics: enabledLogistics,
+        categories,
+      });
+    }
+
+    // =========================================================================
+    // 12. PUBLICAR NOVO ANÚNCIO NA SHOPEE VIA API OFICIAL (SIMPLES OU MULTI-COR)
+    // =========================================================================
+    if (action === 'publish_shopee_item') {
+      const {
+        accessToken = '',
+        shopId = '',
+        partnerId = '',
+        partnerKey = '',
+        isTest = false,
+        title = '',
+        description = '',
+        categoryId = 0,
+        price = 0,
+        stock = 1,
+        sku = '',
+        weightKg = 0.2,
+        dimensionsCm = {},
+        pictures = [], // [{ shopeeImageId?, url }]
+        logisticIds = [],
+        publishPaused = true,
+        colorVariants = [], // [{ color, sku, stock, price, imageUrl? }]
+      } = body;
+
+      if (!accessToken || !shopId) {
+        return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
+      }
+      const numCatId = Number(categoryId || 0);
+      if (!numCatId) {
+        return res.status(400).json({ ok: false, error: 'Selecione uma categoria válida da Shopee antes de publicar.' });
+      }
+      const cleanTitle = clampTitle(title, 120);
+      if (cleanTitle.length < 5) {
+        return res.status(400).json({ ok: false, error: 'Título da Shopee muito curto.' });
+      }
+      let cleanDesc = String(description || '').trim();
+      if (cleanDesc.length < 25) {
+        cleanDesc = `${cleanTitle}\n\nPeça exclusiva produzida em impressão 3D com acabamento de alta precisão pela A&M 3D. Envio rápido e bem embalado para todo o Brasil.`;
+      }
+      if (cleanDesc.length > 3000) cleanDesc = cleanDesc.slice(0, 2995);
+
+      const numPrice = Number(Number(price || 0).toFixed(2));
+      if (!(numPrice > 0)) {
+        return res.status(400).json({ ok: false, error: 'Preço de cadastro da Shopee inválido.' });
+      }
+      const numStock = Math.max(1, parseInt(stock, 10) || 1);
+      const safeWeight = Math.max(0.05, Math.min(30, Number(Number(weightKg || 0.2).toFixed(3))));
+      const pkgL = Math.max(5, Math.round(Number(dimensionsCm?.length || 16)));
+      const pkgW = Math.max(5, Math.round(Number(dimensionsCm?.width || 12)));
+      const pkgH = Math.max(2, Math.round(Number(dimensionsCm?.height || 10)));
+
+      // 1. Sobe fotos para o Media Space da Shopee (máx 9 fotos)
+      const uploadedImageIds = [];
+      const uploadedUrlToId = new Map();
+      let firstThumbUrl = '';
+      for (const p of (Array.isArray(pictures) ? pictures : []).slice(0, 9)) {
+        if (p?.shopeeImageId) {
+          const sid = String(p.shopeeImageId).trim();
+          uploadedImageIds.push(sid);
+          if (p.url) {
+            uploadedUrlToId.set(String(p.url).trim(), sid);
+            if (!firstThumbUrl) firstThumbUrl = String(p.url).trim();
+          }
+        } else if (p?.url) {
+          const up = await uploadImageUrlToShopee({
+            imageUrl: String(p.url).trim(),
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+          uploadedImageIds.push(up.imageId);
+          uploadedUrlToId.set(String(p.url).trim(), up.imageId);
+          if (!firstThumbUrl) firstThumbUrl = up.imageUrl || String(p.url).trim();
+        }
+      }
+      if (uploadedImageIds.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Adicione ao menos 1 foto antes de publicar na Shopee.' });
+      }
+
+      // 2. Garante canais logísticos habilitados da loja
+      let finalLogisticIds = (Array.isArray(logisticIds) ? logisticIds : []).map(Number).filter(Boolean);
+      if (finalLogisticIds.length === 0) {
+        const logRes = await callShopeeJson({
+          apiPath: '/api/v2/logistics/get_channel_list',
+          method: 'GET',
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        });
+        const list = Array.isArray(logRes?.response?.logistics_channel_list) ? logRes.response.logistics_channel_list : [];
+        finalLogisticIds = list
+          .filter((c) => c.enabled && (!c.mask_channel_id || Number(c.mask_channel_id) === 0))
+          .map((c) => Number(c.logistics_channel_id))
+          .filter(Boolean);
+      }
+      if (finalLogisticIds.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Nenhum canal de frete habilitado encontrado na sua conta Shopee.' });
+      }
+
+      const activeVariants = (Array.isArray(colorVariants) ? colorVariants : [])
+        .filter((v) => v && v.enabled !== false && String(v.color || '').trim());
+      const hasMultiVars = activeVariants.length >= 2;
+      const totalStockForAdd = hasMultiVars
+        ? Math.max(1, activeVariants.reduce((acc, v) => acc + Math.max(1, parseInt(v.stock, 10) || 1), 0))
+        : numStock;
+
+      const addPayload = {
+        original_price: numPrice,
+        description: cleanDesc,
+        weight: safeWeight,
+        item_name: cleanTitle,
+        item_status: publishPaused ? 'UNLIST' : 'NORMAL',
+        dimension: {
+          package_length: pkgL,
+          package_width: pkgW,
+          package_height: pkgH,
+        },
+        logistic_info: finalLogisticIds.map((lid) => ({ logistic_id: lid, enabled: true })),
+        category_id: numCatId,
+        image: { image_id_list: uploadedImageIds },
+        seller_stock: [{ stock: totalStockForAdd }],
+        brand: { brand_id: 0, original_brand_name: 'NoBrand' },
+        item_sku: String(sku || '').trim().slice(0, 100),
+        condition: 'NEW',
+      };
+
+      let addResp;
+      try {
+        addResp = await callShopeeJson({
+          apiPath: '/api/v2/product/add_item',
+          method: 'POST',
+          payload: addPayload,
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        });
+      } catch (addErr) {
+        const msg = String(addErr?.message || '');
+        if (msg.toLowerCase().includes('description_info') || msg.toLowerCase().includes('extended')) {
+          const retryPayload = { ...addPayload };
+          delete retryPayload.description;
+          retryPayload.description_type = 'extended';
+          retryPayload.description_info = {
+            extended_description: {
+              field_list: [{ field_type: 'text', text: cleanDesc }],
+            },
+          };
+          addResp = await callShopeeJson({
+            apiPath: '/api/v2/product/add_item',
+            method: 'POST',
+            payload: retryPayload,
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+        } else {
+          throw addErr;
+        }
+      }
+
+      const createdItemId = String(addResp?.response?.item_id || '');
+      if (!createdItemId) {
+        throw new Error('A Shopee não retornou o ID do anúncio criado.');
+      }
+
+      // 3. Se houver 2+ cores, inicializa as variações automaticamente via init_tier_variation
+      let variationsCreated = [];
+      let variationsWarning = '';
+      if (hasMultiVars) {
+        try {
+          const optionList = activeVariants.map((v, idx) => {
+            const imgId = (v.imageUrl && uploadedUrlToId.get(String(v.imageUrl).trim())) || uploadedImageIds[idx] || uploadedImageIds[0];
+            return {
+              option: String(v.color).trim().slice(0, 20),
+              ...(imgId ? { image: { image_id: imgId } } : {}),
+            };
+          });
+          const modelList = activeVariants.map((v, idx) => ({
+            tier_index: [idx],
+            original_price: Number(Number(v.price || numPrice).toFixed(2)),
+            model_sku: String(v.sku || `${sku} ${v.color}`).trim().slice(0, 100),
+            seller_stock: [{ stock: Math.max(1, parseInt(v.stock, 10) || 1) }],
+          }));
+
+          const tierRes = await callShopeeJson({
+            apiPath: '/api/v2/product/init_tier_variation',
+            method: 'POST',
+            payload: {
+              item_id: Number(createdItemId),
+              tier_variation: [
+                {
+                  name: 'Cor',
+                  option_list: optionList,
+                },
+              ],
+              model: modelList,
+            },
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+          const createdModels = Array.isArray(tierRes?.response?.model) ? tierRes.response.model : [];
+          variationsCreated = createdModels.map((m, idx) => {
+            const srcV = activeVariants[idx] || {};
+            return {
+              id: String(m.model_id),
+              model_id: Number(m.model_id),
+              name: srcV.color || `Cor ${idx + 1}`,
+              label: srcV.color || `Cor ${idx + 1}`,
+              sku: srcV.sku || m.model_sku || '',
+              price: Number(srcV.price || numPrice),
+              stock: Math.max(1, parseInt(srcV.stock, 10) || 1),
+              stock_ml: Math.max(1, parseInt(srcV.stock, 10) || 1),
+              ft_id: srcV.ftVarLink || null,
+            };
+          });
+        } catch (varErr) {
+          variationsWarning = `Anúncio criado na Shopee (#${createdItemId}), mas as variações de cor precisam ser ajustadas no Seller Center (${varErr?.message || String(varErr)}).`;
+        }
+      }
+
+      return res.status(200).json({
+        ok: true,
+        itemId: createdItemId,
+        status: publishPaused ? 'paused' : 'active',
+        permalink: `https://shopee.com.br/product/${shopId}/${createdItemId}`,
+        thumbnail: firstThumbUrl,
+        variationsCreated,
+        variationsWarning,
+      });
+    }
+
     return res.status(400).json({ ok: false, error: `Ação desconhecida: ${action}` });
   } catch (err) {
     console.error('[listing-generator] Erro:', err);
