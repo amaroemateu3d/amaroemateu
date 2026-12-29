@@ -482,6 +482,8 @@ export default function GeradorAnuncios() {
   const [mlPublishedInfo, setMlPublishedInfo] = useState(null);
   const [savingShopeePrice, setSavingShopeePrice] = useState(false);
   const [shopeeCategories, setShopeeCategories] = useState([]);
+  const [shopeeCategoryQuery, setShopeeCategoryQuery] = useState('');
+  const [shopeeMetaError, setShopeeMetaError] = useState('');
   const [selectedShopeeCatId, setSelectedShopeeCatId] = useState('');
   const [shopeeLogistics, setShopeeLogistics] = useState([]);
   const [loadingShopeeMeta, setLoadingShopeeMeta] = useState(false);
@@ -2940,18 +2942,22 @@ export default function GeradorAnuncios() {
   // =========================================================================
   // CARREGAR METADADOS SHOPEE (CATEGORIAS RECOMENDADAS + LOGÍSTICA) E PUBLICAR VIA API v2
   // =========================================================================
-  const handleLoadShopeePublishMeta = async (titleHint = '') => {
+  const handleLoadShopeePublishMeta = async (titleHint = '', { forceSelectFirst = false } = {}) => {
     setLoadingShopeeMeta(true);
+    setShopeeMetaError('');
     try {
       const shpTok = await getValidShopeeToken(empresaId);
       const shpCreds = getShopeeAppCredentials();
       if (!shpTok?.access_token || !shpTok?.ml_user_id) {
+        setShopeeMetaError('Conta Shopee não conectada. Conecte em Estoque > Anúncios Shopee.');
         return;
       }
       const sampleIds = (listingsList || [])
         .filter((l) => l.platform === 'shopee' && l.ml_item_id)
         .map((l) => String(l.ml_item_id))
         .slice(0, 12);
+      const queryText = String(titleHint || shopeeCategoryQuery || copyForm.shopeeTitle || ftForm.nomePeca || '').trim();
+      if (queryText && !shopeeCategoryQuery) setShopeeCategoryQuery(queryText);
 
       const resp = await fetch('/api/listing-generator', {
         method: 'POST',
@@ -2963,25 +2969,50 @@ export default function GeradorAnuncios() {
           partnerId: shpCreds.partnerId,
           partnerKey: shpCreds.partnerKey,
           isTest: shpCreds.isTest,
-          itemName: String(titleHint || copyForm.shopeeTitle || ftForm.nomePeca || '').trim(),
+          itemName: String(copyForm.shopeeTitle || ftForm.nomePeca || queryText).trim(),
+          searchQuery: queryText,
           sampleItemIds: sampleIds,
         }),
       });
       const data = await resp.json();
-      if (resp.ok && data.ok) {
-        setShopeeLogistics(Array.isArray(data.logistics) ? data.logistics : []);
-        const cats = Array.isArray(data.categories) ? data.categories : [];
-        setShopeeCategories(cats);
-        if (cats.length > 0 && !selectedShopeeCatId) {
-          setSelectedShopeeCatId(String(cats[0].category_id));
-        }
+      if (!resp.ok || !data.ok) {
+        setShopeeMetaError(data?.error || `Falha HTTP ${resp.status} ao buscar categorias Shopee.`);
+        return;
+      }
+      setShopeeLogistics(Array.isArray(data.logistics) ? data.logistics : []);
+      const cats = Array.isArray(data.categories) ? data.categories : [];
+      setShopeeCategories(cats);
+      if (cats.length > 0 && (forceSelectFirst || !selectedShopeeCatId || !cats.some((c) => String(c.category_id) === String(selectedShopeeCatId)))) {
+        setSelectedShopeeCatId(String(cats[0].category_id));
+      } else if (cats.length === 0) {
+        setShopeeMetaError('Nenhuma categoria encontrada para esse termo — tente uma palavra mais simples (ex: suporte, organizador, decoração).');
       }
     } catch (e) {
       console.warn('[Shopee Meta]', e);
+      setShopeeMetaError(e?.message || 'Erro ao carregar categorias da Shopee.');
     } finally {
       setLoadingShopeeMeta(false);
     }
   };
+
+  // Auto-carrega categorias da Shopee ao entrar ou restaurar o Passo 5!
+  useEffect(() => {
+    if (
+      !loading &&
+      editorMode !== 'edit' &&
+      step === 5 &&
+      selectedFtId &&
+      shopeeCategories.length === 0 &&
+      !loadingShopeeMeta &&
+      !shopeeMetaError
+    ) {
+      const hint = copyForm.shopeeTitle || copyForm.mlTitle || ftForm.nomePeca || '';
+      if (hint) {
+        setShopeeCategoryQuery(hint);
+        handleLoadShopeePublishMeta(hint);
+      }
+    }
+  }, [loading, editorMode, step, selectedFtId, shopeeCategories.length, loadingShopeeMeta, shopeeMetaError]);
 
   const handlePublishToShopee = async () => {
     if (!selectedFtId) return alert('Selecione uma FT primeiro.');
@@ -5981,9 +6012,33 @@ export default function GeradorAnuncios() {
                     </button>
                   </div>
 
-                  {/* Categoria Shopee */}
+                  {/* Categoria Shopee (com busca na árvore completa + recomendadas + da loja) */}
                   <div>
                     <label style={{ fontSize: '0.8rem', fontWeight: 800, display: 'block', marginBottom: '4px' }}>Categoria na Shopee:</label>
+                    <div style={{ display: 'flex', gap: '6px', marginBottom: '6px' }}>
+                      <input
+                        type="text"
+                        value={shopeeCategoryQuery}
+                        onChange={(e) => setShopeeCategoryQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleLoadShopeePublishMeta(shopeeCategoryQuery, { forceSelectFirst: true });
+                          }
+                        }}
+                        placeholder="Buscar categoria (ex: suporte, organizador, decoração)..."
+                        style={{ ...inputStyle, fontSize: '0.82rem' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-outline btn-sm"
+                        disabled={loadingShopeeMeta}
+                        onClick={() => handleLoadShopeePublishMeta(shopeeCategoryQuery, { forceSelectFirst: true })}
+                        style={{ whiteSpace: 'nowrap' }}
+                      >
+                        {loadingShopeeMeta ? '⏳...' : <><Search size={14} /> Buscar</>}
+                      </button>
+                    </div>
                     <select
                       value={selectedShopeeCatId}
                       onChange={(e) => setSelectedShopeeCatId(e.target.value)}
@@ -5992,10 +6047,16 @@ export default function GeradorAnuncios() {
                       <option value="">{loadingShopeeMeta ? '⏳ Carregando categorias Shopee...' : '-- Selecione a categoria Shopee --'}</option>
                       {shopeeCategories.map((c) => (
                         <option key={c.category_id} value={String(c.category_id)}>
-                          {c.source === 'recommended' ? '⭐ ' : '🏪 '}{c.label} (#{c.category_id})
+                          {c.source === 'recommended' ? '⭐ ' : c.source === 'shop_proven' ? '🏪 ' : '📁 '}
+                          {c.label} (#{c.category_id})
                         </option>
                       ))}
                     </select>
+                    {shopeeMetaError && (
+                      <div style={{ fontSize: '0.73rem', color: '#b91c1c', marginTop: '4px', fontWeight: 700 }}>
+                        ⚠️ {shopeeMetaError}
+                      </div>
+                    )}
                     {shopeeLogistics.length > 0 && (
                       <div style={{ fontSize: '0.71rem', color: '#047857', marginTop: '4px', fontWeight: 700 }}>
                         🚚 {shopeeLogistics.length} canal(is) de frete ativo(s) pronto(s)

@@ -1737,7 +1737,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
     }
 
     // =========================================================================
-    // 11. METADADOS SHOPEE PARA PUBLICAÇÃO (CATEGORIAS RECOMENDADAS + LOGÍSTICA)
+    // 11. METADADOS SHOPEE PARA PUBLICAÇÃO (CATEGORIAS RECOMENDADAS + BUSCA + LOGÍSTICA)
     // =========================================================================
     if (action === 'get_shopee_publish_meta') {
       const {
@@ -1747,6 +1747,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         partnerKey = '',
         isTest = false,
         itemName = '',
+        searchQuery = '',
         sampleItemIds = [],
       } = body;
 
@@ -1754,7 +1755,9 @@ Retorne EXCLUSIVAMENTE JSON válido:
         return res.status(400).json({ ok: false, error: 'Conta Shopee não conectada.' });
       }
 
-      const [logRes, recRes, sampleBaseRes] = await Promise.all([
+      const effectiveQuery = String(searchQuery || itemName || '').trim();
+
+      const [logRes, recRes, sampleBaseRes, catListRes] = await Promise.all([
         callShopeeJson({
           apiPath: '/api/v2/logistics/get_channel_list',
           method: 'GET',
@@ -1764,11 +1767,11 @@ Retorne EXCLUSIVAMENTE JSON válido:
           partnerKey,
           isTest,
         }).catch(() => null),
-        itemName
+        effectiveQuery
           ? callShopeeJson({
               apiPath: '/api/v2/product/category_recommend',
               method: 'GET',
-              query: { item_name: clampTitle(itemName, 120) },
+              query: { item_name: clampTitle(effectiveQuery, 120) },
               accessToken,
               shopId,
               partnerId,
@@ -1788,6 +1791,16 @@ Retorne EXCLUSIVAMENTE JSON válido:
               isTest,
             }).catch(() => null)
           : Promise.resolve(null),
+        callShopeeJson({
+          apiPath: '/api/v2/product/get_category',
+          method: 'GET',
+          query: { language: 'pt-BR' },
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        }).catch(() => null),
       ]);
 
       const rawLogistics = Array.isArray(logRes?.response?.logistics_channel_list)
@@ -1801,61 +1814,104 @@ Retorne EXCLUSIVAMENTE JSON válido:
           cod_enabled: Boolean(c.cod_enabled),
         }));
 
+      const allCats = Array.isArray(catListRes?.response?.category_list) ? catListRes.response.category_list : [];
+      const catById = new Map();
+      allCats.forEach((c) => {
+        catById.set(Number(c.category_id), {
+          id: Number(c.category_id),
+          parentId: Number(c.parent_category_id || 0),
+          name: String(c.display_category_name || c.original_category_name || `Cat #${c.category_id}`).trim(),
+          hasChildren: Boolean(c.has_children),
+        });
+      });
+
+      const buildCatPath = (cid) => {
+        const parts = [];
+        let cur = catById.get(Number(cid));
+        let guard = 0;
+        while (cur && guard < 6) {
+          parts.unshift(cur.name);
+          cur = cur.parentId ? catById.get(cur.parentId) : null;
+          guard++;
+        }
+        return parts.join(' > ') || `Categoria #${cid}`;
+      };
+
       const recommendedIds = Array.isArray(recRes?.response?.category_id)
         ? recRes.response.category_id.map((x) => Number(x)).filter(Boolean)
         : [];
 
-      // Categorias comprovadas já usadas nos anúncios existentes da própria loja
       const shopCatMap = new Map();
       const sampleItems = Array.isArray(sampleBaseRes?.response?.item_list) ? sampleBaseRes.response.item_list : [];
       sampleItems.forEach((it) => {
         const cid = Number(it.category_id || 0);
         if (cid && !shopCatMap.has(cid)) {
-          shopCatMap.set(cid, String(it.item_name || '').slice(0, 42));
+          shopCatMap.set(cid, String(it.item_name || '').slice(0, 38));
         }
       });
-
-      // Tenta resolver nomes legíveis das categorias (PT-BR)
-      const catNameMap = new Map();
-      if (recommendedIds.length > 0 || shopCatMap.size > 0) {
-        try {
-          const catListRes = await callShopeeJson({
-            apiPath: '/api/v2/product/get_category',
-            method: 'GET',
-            query: { language: 'pt-BR' },
-            accessToken,
-            shopId,
-            partnerId,
-            partnerKey,
-            isTest,
-          });
-          const allCats = Array.isArray(catListRes?.response?.category_list) ? catListRes.response.category_list : [];
-          allCats.forEach((c) => {
-            catNameMap.set(Number(c.category_id), c.display_category_name || c.original_category_name || `Cat #${c.category_id}`);
-          });
-        } catch {
-          // fallback para IDs + exemplo da loja
-        }
-      }
 
       const categories = [];
       const seenCat = new Set();
+
       recommendedIds.forEach((cid) => {
         if (seenCat.has(cid)) return;
+        const meta = catById.get(cid);
+        if (meta && meta.hasChildren) return; // Shopee exige categoria folha!
         seenCat.add(cid);
         categories.push({
           category_id: cid,
-          label: catNameMap.get(cid) || `Categoria Recomendada #${cid}`,
+          label: buildCatPath(cid),
           source: 'recommended',
         });
       });
+
+      // Busca textual nas categorias folha oficiais da Shopee
+      const normCat = (s) =>
+        String(s || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .trim();
+      const tokens = normCat(effectiveQuery)
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3 && !['para', 'com', 'sem', 'dos', 'das', 'por'].includes(t));
+
+      if (tokens.length > 0 && allCats.length > 0) {
+        const scored = [];
+        for (const c of catById.values()) {
+          if (c.hasChildren || seenCat.has(c.id)) continue;
+          const fullPath = buildCatPath(c.id);
+          const normFull = normCat(fullPath);
+          const normLeaf = normCat(c.name);
+          let score = 0;
+          tokens.forEach((tok) => {
+            if (normLeaf.includes(tok)) score += 3;
+            else if (normFull.includes(tok)) score += 1;
+          });
+          if (score > 0) {
+            scored.push({ category_id: c.id, label: fullPath, score });
+          }
+        }
+        scored
+          .sort((a, b) => b.score - a.score || a.label.localeCompare(b.label))
+          .slice(0, 40)
+          .forEach((hit) => {
+            seenCat.add(hit.category_id);
+            categories.push({
+              category_id: hit.category_id,
+              label: hit.label,
+              source: 'search',
+            });
+          });
+      }
+
+      // Categorias comprovadas já usadas nos anúncios existentes da própria loja
       for (const [cid, exampleName] of shopCatMap.entries()) {
         if (seenCat.has(cid)) continue;
         seenCat.add(cid);
-        const catLabel = catNameMap.get(cid) || `Categoria da Loja #${cid}`;
         categories.push({
           category_id: cid,
-          label: `${catLabel} (ex: ${exampleName})`,
+          label: `${buildCatPath(cid)} (ex: ${exampleName})`,
           source: 'shop_proven',
         });
       }
