@@ -1977,6 +1977,26 @@ Retorne EXCLUSIVAMENTE JSON válido:
         ? Math.max(1, activeVariants.reduce((acc, v) => acc + Math.max(1, parseInt(v.stock, 10) || 1), 0))
         : numStock;
 
+      // Resolve location_id se a loja usar armazém/location_id na Shopee API v2
+      let locationId = '';
+      try {
+        const whRes = await callShopeeJson({
+          apiPath: '/api/v2/shop/get_warehouse_detail',
+          method: 'GET',
+          accessToken,
+          shopId,
+          partnerId,
+          partnerKey,
+          isTest,
+        });
+        const whList = Array.isArray(whRes?.response) ? whRes.response : (Array.isArray(whRes?.response?.warehouse_list) ? whRes.response.warehouse_list : []);
+        const firstWh = whList.find((w) => w?.location_id);
+        if (firstWh?.location_id) locationId = String(firstWh.location_id).trim();
+      } catch {
+        // loja sem multi-armazém
+      }
+      const makeSellerStock = (qty) => (locationId ? [{ location_id: locationId, stock: qty }] : [{ stock: qty }]);
+
       const addPayload = {
         original_price: numPrice,
         description: cleanDesc,
@@ -1991,7 +2011,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         logistic_info: finalLogisticIds.map((lid) => ({ logistic_id: lid, enabled: true })),
         category_id: numCatId,
         image: { image_id_list: uploadedImageIds },
-        seller_stock: [{ stock: totalStockForAdd }],
+        seller_stock: makeSellerStock(totalStockForAdd),
         brand: { brand_id: 0, original_brand_name: 'NoBrand' },
         item_sku: String(sku || '').trim().slice(0, 100),
         condition: 'NEW',
@@ -2056,7 +2076,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
             tier_index: [idx],
             original_price: Number(Number(v.price || numPrice).toFixed(2)),
             model_sku: String(v.sku || `${sku} ${v.color}`).trim().slice(0, 100),
-            seller_stock: [{ stock: Math.max(1, parseInt(v.stock, 10) || 1) }],
+            seller_stock: makeSellerStock(Math.max(1, parseInt(v.stock, 10) || 1)),
           }));
 
           const tierRes = await callShopeeJson({

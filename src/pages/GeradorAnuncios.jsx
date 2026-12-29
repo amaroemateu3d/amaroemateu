@@ -3004,7 +3004,7 @@ export default function GeradorAnuncios() {
         throw new Error('Conta Shopee não conectada. Conecte primeiro na aba Estoque > Anúncios Shopee.');
       }
 
-      const publicUrls = await ensureFinalPhotosPublicUrls();
+      const publicUrls = await ensurePublicPhotoUrls();
       if (publicUrls.length === 0) {
         throw new Error('Adicione ao menos 1 foto no Passo 2 antes de publicar na Shopee.');
       }
@@ -3016,9 +3016,9 @@ export default function GeradorAnuncios() {
 
       const rawDim = parseDimensionParts(ftForm.medidaComCaixa || ftForm.medidaSemCaixa || '');
       const dims = {
-        length: Math.max(10, Math.round(rawDim?.[0] || 16)),
-        width: Math.max(8, Math.round(rawDim?.[1] || 12)),
-        height: Math.max(4, Math.round(rawDim?.[2] || 10)),
+        length: Math.max(10, Math.round(parseNumber(rawDim?.largura) || 16)),
+        width: Math.max(8, Math.round(parseNumber(rawDim?.profundidade || rawDim?.largura) || 12)),
+        height: Math.max(4, Math.round(parseNumber(rawDim?.altura) || 10)),
       };
       const weightG = parseNumber(ftForm.pesoComCaixa) || unitMetrics.unitWeightGrams || parseNumber(ftForm.pesoGramas) || 180;
       const weightKg = Math.max(0.05, Number((weightG / 1000).toFixed(3)));
@@ -5992,7 +5992,7 @@ export default function GeradorAnuncios() {
                       <option value="">{loadingShopeeMeta ? '⏳ Carregando categorias Shopee...' : '-- Selecione a categoria Shopee --'}</option>
                       {shopeeCategories.map((c) => (
                         <option key={c.category_id} value={String(c.category_id)}>
-                          {c.source === 'recommended' ? '⭐ ' : '🏪 '}{c.label}
+                          {c.source === 'recommended' ? '⭐ ' : '🏪 '}{c.label} (#{c.category_id})
                         </option>
                       ))}
                     </select>
