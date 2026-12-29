@@ -2053,6 +2053,132 @@ Retorne EXCLUSIVAMENTE JSON válido:
       }
       const makeSellerStock = (qty) => (locationId ? [{ location_id: locationId, stock: qty }] : [{ stock: qty }]);
 
+      // Resolve atributos obrigatórios da categoria Shopee automaticamente (ex: Bluetooth/RF -> Não, Origem -> Brasil, Material -> Plástico/PLA)
+      const autoAttributeList = [];
+      try {
+        let rawAttrs = [];
+        try {
+          const treeRes = await callShopeeJson({
+            apiPath: '/api/v2/product/get_attribute_tree',
+            method: 'GET',
+            query: { category_id_list: String(numCatId), language: 'pt-BR' },
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+          const treeList = Array.isArray(treeRes?.response?.list) ? treeRes.response.list : [];
+          rawAttrs = Array.isArray(treeList[0]?.attribute_tree) ? treeList[0].attribute_tree : [];
+        } catch {
+          const attrRes = await callShopeeJson({
+            apiPath: '/api/v2/product/get_attributes',
+            method: 'GET',
+            query: { category_id: numCatId, language: 'pt-BR' },
+            accessToken,
+            shopId,
+            partnerId,
+            partnerKey,
+            isTest,
+          });
+          rawAttrs = Array.isArray(attrRes?.response?.attribute_list) ? attrRes.response.attribute_list : [];
+        }
+
+        const normAttr = (s) =>
+          String(s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .trim();
+
+        const pickOption = (vals, patterns = []) => {
+          for (const pat of patterns) {
+            const hit = vals.find((v) => {
+              const nm = normAttr(v.display_value_name || v.name || v.original_value_name || '');
+              return pat instanceof RegExp ? pat.test(nm) : nm === pat || nm.includes(pat);
+            });
+            if (hit) return hit;
+          }
+          return null;
+        };
+
+        for (const attr of rawAttrs) {
+          const isMandatory = Boolean(attr?.mandatory ?? attr?.is_mandatory ?? attr?.attribute_info?.is_mandatory);
+          if (!isMandatory) continue;
+
+          const attrId = Number(attr.attribute_id);
+          if (!attrId) continue;
+
+          const attrName = normAttr(
+            attr.display_attribute_name || attr.name || attr.original_attribute_name || ''
+          );
+          const vals = Array.isArray(attr.attribute_value_list) ? attr.attribute_value_list : [];
+          const inputType = String(attr.input_type || attr?.attribute_info?.input_type || '').toUpperCase();
+          const valType = String(attr.input_validation_type || attr?.attribute_info?.input_validation_type || '').toUpperCase();
+          const units = Array.isArray(attr.attribute_unit) ? attr.attribute_unit : (Array.isArray(attr?.attribute_info?.attribute_unit_list) ? attr.attribute_info.attribute_unit_list : []);
+          const firstUnit = units[0] ? String(units[0]) : '';
+
+          if (vals.length > 0) {
+            let chosen = null;
+            if (/bluetooth|wireless|radio|rf|bateria|battery|perigos|danger|inflam|liquid|anatel|inmetro|eletric|pilha|wifi|wi-fi|certific/i.test(attrName)) {
+              chosen = pickOption(vals, [/^nao$/, /^no$/, /^nao\b/, /^no\b/, /nao se aplica/, /nenhum/, /none/, /sem /]);
+            } else if (/pais|country|origem|origin/i.test(attrName)) {
+              chosen = pickOption(vals, [/brasil/, /brazil/]);
+            } else if (/material/i.test(attrName)) {
+              chosen = pickOption(vals, [/\bpla\b/, /plastico/, /plastic/, /resina/, /outros?/]);
+            } else if (/garantia|warranty/i.test(attrName)) {
+              chosen = pickOption(vals, [/sem garantia/, /no warranty/, /vendedor/, /supplier/, /1 mes/, /3 mes/]);
+            } else if (/condicao|condition/i.test(attrName)) {
+              chosen = pickOption(vals, [/novo/, /new/]);
+            } else if (/quantidade|quantity|pack/i.test(attrName)) {
+              chosen = pickOption(vals, [/^1$/, /^1\b/]);
+            }
+
+            if (!chosen) {
+              chosen = pickOption(vals, [/^nao$/, /^no$/, /nao se aplica/, /outros?/, /other/, /universal/, /padrao/]) || vals[0];
+            }
+
+            if (chosen?.value_id !== undefined && chosen?.value_id !== null) {
+              autoAttributeList.push({
+                attribute_id: attrId,
+                attribute_value_list: [
+                  {
+                    value_id: Number(chosen.value_id),
+                    ...(chosen.original_value_name ? { original_value_name: String(chosen.original_value_name) } : {}),
+                  },
+                ],
+              });
+            }
+          } else {
+            // Campo de texto ou número livre obrigatório
+            let textVal = 'Não se aplica';
+            if (/int|float|num/i.test(valType) || /quantidade|quantity|peso|altura|largura|comprimento/i.test(attrName)) {
+              textVal = '1';
+            } else if (/material/i.test(attrName)) {
+              textVal = 'PLA';
+            } else if (/modelo|model/i.test(attrName)) {
+              textVal = cleanTitle.slice(0, 40);
+            } else if (/marca|brand/i.test(attrName)) {
+              textVal = 'A&M 3D';
+            } else if (inputType.includes('COMBO')) {
+              textVal = 'Não';
+            }
+            autoAttributeList.push({
+              attribute_id: attrId,
+              attribute_value_list: [
+                {
+                  value_id: 0,
+                  original_value_name: textVal,
+                  ...(firstUnit ? { value_unit: firstUnit } : {}),
+                },
+              ],
+            });
+          }
+        }
+      } catch (attrErr) {
+        console.warn('[listing-generator] Aviso ao ler atributos obrigatórios Shopee:', attrErr?.message || attrErr);
+      }
+
       const addPayload = {
         original_price: numPrice,
         description: cleanDesc,
@@ -2071,6 +2197,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         brand: { brand_id: 0, original_brand_name: 'NoBrand' },
         item_sku: String(sku || '').trim().slice(0, 100),
         condition: 'NEW',
+        ...(autoAttributeList.length > 0 ? { attribute_list: autoAttributeList } : {}),
       };
 
       let addResp;
