@@ -3095,6 +3095,7 @@ export default function GeradorAnuncios() {
           pictures: picturesPayload,
           logisticIds: shopeeLogistics.map((l) => l.logistic_id),
           publishPaused: shopeePublishPaused,
+          promoDealPrice: shopeeUseBasePrice ? parseNumber(pricingForm.shopeePrice) : 0,
           colorVariants: activeVars.length >= 2 ? activeVars : [],
         }),
       });
@@ -3113,7 +3114,7 @@ export default function GeradorAnuncios() {
         permalink: data.permalink,
         status: data.status || (shopeePublishPaused ? 'paused' : 'active'),
         price: chosenPrice,
-        price_promo: null,
+        price_promo: data.promoApplied ? Number(data.promoDealPrice || 0) : null,
         stock_ml: activeVars.length >= 2
           ? activeVars.reduce((acc, v) => acc + v.stock, 0)
           : Math.max(1, parseInt(pricingForm.stockQty, 10) || 1),
@@ -3144,13 +3145,18 @@ export default function GeradorAnuncios() {
       );
 
       setShopeePublishedInfo(data);
+      const promoNote = data.promoApplied
+        ? `\n• 🏷️ Promoção automática aplicada: De ${fmtBRL(chosenPrice)} por ${fmtBRL(data.promoDealPrice)}!`
+        : shopeeUseBasePrice && data.promoReason
+        ? `\n• ⚠️ Promoção não entrou automaticamente (${data.promoReason}) — você pode aplicar em 1 clique na aba IA & Ads → Shopee.`
+        : '';
       const varNote = data.variationsCreated?.length > 0
         ? `\n• ${data.variationsCreated.length} variações de cor criadas e vinculadas!`
         : data.variationsWarning
         ? `\n⚠️ ${data.variationsWarning}`
         : '';
       alert(
-        `✅ Anúncio criado na Shopee (${data.status === 'paused' ? 'PAUSADO / RASCUNHO' : 'ATIVO'})!\n\nID Shopee: #${data.itemId}${varNote}`
+        `✅ Anúncio criado na Shopee (${data.status === 'paused' ? 'PAUSADO / RASCUNHO' : 'ATIVO'})!\n\nID Shopee: #${data.itemId}${promoNote}${varNote}`
       );
     } catch (err) {
       alert('Erro ao publicar na Shopee: ' + (err?.message || String(err)));
@@ -6081,6 +6087,11 @@ export default function GeradorAnuncios() {
                       Preço Direto ({fmtBRL(pricingForm.shopeePrice)})
                     </button>
                   </div>
+                  {shopeeUseBasePrice && (
+                    <div style={{ padding: '7px 9px', borderRadius: '8px', background: 'rgba(16,185,129,0.09)', border: '1px solid rgba(16,185,129,0.32)', fontSize: '0.73rem', color: '#065f46', lineHeight: 1.4 }}>
+                      🏷️ <strong>Padrão 30% OFF:</strong> nasce em <strong>{fmtBRL(pricingForm.shopeeBasePrice)}</strong> e já entra automaticamente na campanha de desconto por <strong>{fmtBRL(pricingForm.shopeePrice)}</strong> (margem 30%)!
+                    </div>
+                  )}
 
                   {/* Modo de Entrada Pausado vs Ativo */}
                   <div style={{ padding: '9px', borderRadius: '10px', background: shopeePublishPaused ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.12)', border: `1.5px solid ${shopeePublishPaused ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.45)'}`, display: 'flex', flexDirection: 'column', gap: '6px' }}>

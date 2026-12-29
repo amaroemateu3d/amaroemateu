@@ -1944,6 +1944,7 @@ Retorne EXCLUSIVAMENTE JSON válido:
         pictures = [], // [{ shopeeImageId?, url }]
         logisticIds = [],
         publishPaused = true,
+        promoDealPrice = 0,
         colorVariants = [], // [{ color, sku, stock, price, imageUrl? }]
       } = body;
 
@@ -2301,6 +2302,92 @@ Retorne EXCLUSIVAMENTE JSON válido:
         }
       }
 
+      // 4. Se foi criado no Preço Cadastro "De" com preço promocional alvo (ex: -30% OFF), já coloca em campanha de desconto na Shopee!
+      let promoApplied = false;
+      let promoReason = '';
+      const cleanDeal = Number(Number(promoDealPrice || 0).toFixed(2));
+      if (cleanDeal > 0 && cleanDeal < numPrice * 0.96) {
+        try {
+          let targetDiscountId = 0;
+          try {
+            const listRes = await callShopeeJson({
+              apiPath: '/api/v2/discount/get_discount_list',
+              method: 'GET',
+              query: { discount_status: 'ongoing', page_no: 1, page_size: 20 },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            });
+            const dList = Array.isArray(listRes?.response?.discount_list) ? listRes.response.discount_list : [];
+            const ongoing = dList.find((d) => d?.discount_id);
+            if (ongoing?.discount_id) targetDiscountId = Number(ongoing.discount_id);
+          } catch {
+            // cria nova campanha abaixo
+          }
+
+          if (!targetDiscountId) {
+            const nowSec = Math.floor(Date.now() / 1000) + 120;
+            const endSec = nowSec + 60 * 24 * 60 * 60;
+            const newDisc = await callShopeeJson({
+              apiPath: '/api/v2/discount/add_discount',
+              method: 'POST',
+              payload: {
+                discount_name: `Oferta AM3D ${new Date().toISOString().slice(0, 10)}`,
+                start_time: nowSec,
+                end_time: endSec,
+              },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            });
+            targetDiscountId = Number(newDisc?.response?.discount_id || 0);
+          }
+
+          if (targetDiscountId) {
+            const itemPromoPayload = variationsCreated.length > 0
+              ? {
+                  item_id: Number(createdItemId),
+                  purchase_limit: 0,
+                  model_list: variationsCreated.map((v) => ({
+                    model_id: Number(v.model_id),
+                    model_promotion_price: cleanDeal,
+                  })),
+                }
+              : {
+                  item_id: Number(createdItemId),
+                  purchase_limit: 0,
+                  item_promotion_price: cleanDeal,
+                };
+
+            const addDiscRes = await callShopeeJson({
+              apiPath: '/api/v2/discount/add_discount_item',
+              method: 'POST',
+              payload: {
+                discount_id: targetDiscountId,
+                item_list: [itemPromoPayload],
+              },
+              accessToken,
+              shopId,
+              partnerId,
+              partnerKey,
+              isTest,
+            });
+            const errList = Array.isArray(addDiscRes?.response?.error_list) ? addDiscRes.response.error_list : [];
+            if (errList.length > 0) {
+              promoReason = errList.map((e) => e.fail_message || e.fail_error).join(' | ');
+            } else {
+              promoApplied = true;
+            }
+          }
+        } catch (promoErr) {
+          promoReason = promoErr?.message || 'Aplique a promoção pela aba IA & Ads → Shopee.';
+        }
+      }
+
       return res.status(200).json({
         ok: true,
         itemId: createdItemId,
@@ -2309,6 +2396,9 @@ Retorne EXCLUSIVAMENTE JSON válido:
         thumbnail: firstThumbUrl,
         variationsCreated,
         variationsWarning,
+        promoApplied,
+        promoDealPrice: promoApplied ? cleanDeal : null,
+        promoReason,
       });
     }
 
