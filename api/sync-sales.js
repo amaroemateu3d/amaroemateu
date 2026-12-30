@@ -1400,7 +1400,7 @@ async function autoRenewShopeePromos(tokenObj, guardCtx = {}) {
 // AUTO-IMPULSIONAR SHOPEE (5 PRODUTOS A CADA 4 HORAS — RODÍZIO + FAVORITOS)
 // ============================================================================
 
-async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = false } = {}) {
+async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = false, ftsDataMap = null } = {}) {
   const token = tokenObj.access_token;
   const shopId = Number(tokenObj.ml_user_id);
 
@@ -1473,8 +1473,31 @@ async function autoBoostShopeeItems(tokenObj, allListings = [], { forceManual = 
     return Number(l.stock_ml ?? 0);
   };
 
+  // Ignora itens marcados na Geladeira (sazonais fora de época) para não gastar os 5 impulsos grátis!
+  const isListingInGeladeira = (l) => {
+    if (!ftsDataMap || ftsDataMap.size === 0) return false;
+    const baseFt = String(l.ft_id || '').split('__var__')[0].trim();
+    if (baseFt && ftsDataMap.get(baseFt)?.geladeira?.ativo) return true;
+    if (Array.isArray(l.variations) && l.variations.length > 0) {
+      const varFts = l.variations
+        .map((v) => String(v.ft_id || '').split('__var__')[0].trim())
+        .filter(Boolean);
+      if (varFts.length > 0 && varFts.every((fid) => Boolean(ftsDataMap.get(fid)?.geladeira?.ativo))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const eligibleAll = (allListings || [])
-    .filter((l) => l.platform === 'shopee' && l.status === 'active' && l.ml_item_id && getListingStock(l) > 0)
+    .filter(
+      (l) =>
+        l.platform === 'shopee' &&
+        l.status === 'active' &&
+        l.ml_item_id &&
+        getListingStock(l) > 0 &&
+        !isListingInGeladeira(l)
+    )
     .sort((a, b) => String(a.ml_item_id).localeCompare(String(b.ml_item_id), undefined, { numeric: true }));
 
   if (eligibleAll.length === 0) {
@@ -2190,6 +2213,8 @@ async function runAutopilotCycle({
     let reason = '';
     let actionType = '';
 
+    const isGeladeiraItem = Boolean(ftData?.geladeira?.ativo);
+
     // Regra A: Proteção de Piso (sempre tem prioridade, ignora cooldown)
     if (cfg.protectFloor && currentPrice < metrics.precoPiso - 0.05) {
       proposedPrice = metrics.precoPiso;
@@ -2197,7 +2222,8 @@ async function runAutopilotCycle({
       actionType = 'protect_floor';
     } else if (cfg.optimizePrices && !inCooldown && stock > 0) {
       // Regra B: Estoque baixo ou vendendo bem -> sobe gradualmente rumo à Margem Saudável
-      if ((stock <= Number(cfg.lowStockThreshold || 3) || sales15d >= 3) && currentPrice < metrics.precoSaudavel - 0.15) {
+      // (Itens na Geladeira/Sazonais NÃO sobem preço por estoque baixo — deixa liquidar o resto!)
+      if (!isGeladeiraItem && (stock <= Number(cfg.lowStockThreshold || 3) || sales15d >= 3) && currentPrice < metrics.precoSaudavel - 0.15) {
         const nextP = Math.min(metrics.precoSaudavel, Number((currentPrice * (1 + stepUpRatio)).toFixed(2)));
         if (nextP > currentPrice + 0.05) {
           proposedPrice = nextP;
@@ -3082,8 +3108,13 @@ export default async function handler(req, res) {
       }
       const snapshot = await supaFetch('rpc/sync_get_catalog_snapshot', { method: 'POST', body: '{}' });
       const allListings = snapshot?.listings || [];
+      const boostFtsMap = new Map();
+      (snapshot?.fts || []).forEach((row) => {
+        const indice = row?.data?.indiceFt || row.id;
+        if (indice) boostFtsMap.set(indice, row.data);
+      });
       const isAutoCron = String(req.query?.auto || '') === '1' || runType === 'cron_boost';
-      const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: !isAutoCron });
+      const boostRes = await autoBoostShopeeItems(shopeeToken, allListings, { forceManual: !isAutoCron, ftsDataMap: boostFtsMap });
       return res.status(200).json({ ok: true, mode: 'boost_shopee', ...boostRes });
     }
 
@@ -3254,7 +3285,7 @@ export default async function handler(req, res) {
           shopeeOverridesByFt,
           channelDefaultsByCh
         }).catch((e) => ({ error: e?.message || String(e) }));
-        const shopeeAutoBoost = await autoBoostShopeeItems(shopeeToken, allListings).catch((e) => ({ error: e?.message || String(e) }));
+        const shopeeAutoBoost = await autoBoostShopeeItems(shopeeToken, allListings, { ftsDataMap }).catch((e) => ({ error: e?.message || String(e) }));
         summary.shopee = { ...shopeeRes, listingsStockSynced: shopeeStocksSynced, promoAutoRenew: shopeePromoRenew, autoBoost: shopeeAutoBoost };
         summary.stockDeductedUnits += shopeeRes.stockDeductedUnits;
         summary.stockRestoredUnits += shopeeRes.stockRestoredUnits;

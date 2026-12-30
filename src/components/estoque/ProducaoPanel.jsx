@@ -1,6 +1,7 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { Printer, Plus, CheckCircle2, Trash2, Search, Clock, Layers } from 'lucide-react';
 import { parseNumber, parseTime } from '../../utils/financeCalculators';
+import { formatGeladeiraReturnDate, isGeladeiraReturnDue } from './GeladeiraModal';
 
 function formatHoursHM(decimalHours) {
   const hTotal = Math.max(0, Number(decimalHours || 0));
@@ -39,14 +40,28 @@ function normMatchStr(s) {
 
 export default function ProducaoPanel({
   allRows = [],
+  ftsList = [],
   recentOrders30d = [],
   queue = [],
   onSaveQueue,
   onCompleteItemToStock,
   savingStock = false,
+  initialFilter = '',
+  onOpenFreezeSingle,
+  onOpenFreezeBatch,
+  onConfirmThaw,
 }) {
-  // 'fila' | 'imprimindo' | 'criticos' | 'atencao' | 'previsao'
-  const [activeFilter, setActiveFilter] = useState('criticos');
+  // 'fila' | 'imprimindo' | 'criticos' | 'atencao' | 'previsao' | 'geladeira'
+  const [activeFilter, setActiveFilter] = useState(
+    ['fila', 'imprimindo', 'criticos', 'atencao', 'previsao', 'geladeira'].includes(initialFilter)
+      ? initialFilter
+      : 'criticos'
+  );
+  useEffect(() => {
+    if (['fila', 'imprimindo', 'criticos', 'atencao', 'previsao', 'geladeira'].includes(initialFilter)) {
+      setActiveFilter(initialFilter);
+    }
+  }, [initialFilter]);
   const [horizonDays, setHorizonDays] = useState(15); // 7 | 15 | 30
   const [searchTerm, setSearchTerm] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -128,9 +143,10 @@ export default function ProducaoPanel({
     return map;
   }, [queue]);
 
-  // Previsão de demanda para cada item (FT / Variação)
+  // Previsão de demanda para cada item (FT / Variação) — ignora itens na ❄️ Geladeira (sazonais)
   const forecastRows = useMemo(() => {
     return (allRows || [])
+      .filter((r) => !r.isGeladeira)
       .map((r) => {
         const vendas30d = r.hasVariacoes
           ? sales30dMaps.byKey.get(r.rowKey) || 0
@@ -286,9 +302,36 @@ export default function ProducaoPanel({
     setCompletePrompt(null);
   };
 
+  // Itens na Geladeira (por FT)
+  const geladeiraFts = useMemo(() => {
+    return (ftsList || [])
+      .filter((f) => f.isGeladeira)
+      .sort((a, b) => {
+        const dueA = isGeladeiraReturnDue(a.geladeira, 15) ? 0 : 1;
+        const dueB = isGeladeiraReturnDue(b.geladeira, 15) ? 0 : 1;
+        if (dueA !== dueB) return dueA - dueB;
+        return String(a.geladeira?.dataRetorno || '9999').localeCompare(String(b.geladeira?.dataRetorno || '9999'));
+      });
+  }, [ftsList]);
+
+  const geladeiraDueCount = useMemo(
+    () => geladeiraFts.filter((f) => isGeladeiraReturnDue(f.geladeira, 15)).length,
+    [geladeiraFts]
+  );
+
   // Listas filtradas
   const qNorm = searchTerm.trim().toLowerCase();
   const isQueueView = activeFilter === 'fila' || activeFilter === 'imprimindo';
+  const isGeladeiraView = activeFilter === 'geladeira';
+
+  const visibleGeladeira = useMemo(() => {
+    if (!qNorm) return geladeiraFts;
+    return geladeiraFts.filter((f) =>
+      String(f.id || '').toLowerCase().includes(qNorm) ||
+      String(f.nome || '').toLowerCase().includes(qNorm) ||
+      String(f.geladeira?.label || '').toLowerCase().includes(qNorm)
+    );
+  }, [geladeiraFts, qNorm]);
 
   const visibleQueue = useMemo(() => {
     return (queue || []).filter((q) => {
@@ -417,6 +460,24 @@ export default function ProducaoPanel({
             {summary.needProductionCount} modelos • ⏱️ {formatHoursHM(summary.totalSuggestedHours)}
           </div>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveFilter('geladeira')}
+          style={cardStyle(activeFilter === 'geladeira', '#0284C7')}
+        >
+          <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#0284C7' }}>
+            ❄️ NA GELADEIRA (SAZONAIS)
+          </div>
+          <div style={{ fontSize: '1.45rem', fontWeight: 800, color: '#0284C7', marginTop: '4px' }}>
+            {geladeiraFts.length} modelos
+          </div>
+          <div style={{ fontSize: '0.72rem', color: geladeiraDueCount > 0 ? '#B45309' : 'var(--text-secondary)', fontWeight: geladeiraDueCount > 0 ? 800 : 500, marginTop: '2px' }}>
+            {geladeiraDueCount > 0
+              ? `🔔 ${geladeiraDueCount} pronto(s) p/ confirmar volta!`
+              : 'Fora de alertas e do Site'}
+          </div>
+        </button>
       </div>
 
       {/* BARRA DE CONTROLES: HORIZONTE 7/15/30d + ADICIONAR MANUAL + BUSCA */}
@@ -482,6 +543,28 @@ export default function ProducaoPanel({
           >
             <Plus size={15} /> Adicionar Peça à Fila
           </button>
+
+          {onOpenFreezeBatch && (
+            <button
+              type="button"
+              onClick={onOpenFreezeBatch}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '0.42rem 0.9rem',
+                borderRadius: '8px',
+                border: '1px solid #7DD3FC',
+                background: '#E0F2FE',
+                color: '#0369A1',
+                fontWeight: 800,
+                fontSize: '0.8rem',
+                cursor: 'pointer',
+              }}
+            >
+              ❄️ Congelar Sazonais em Lote
+            </button>
+          )}
         </div>
 
         <div style={{ position: 'relative', minWidth: '240px', flex: '0 1 300px' }}>
@@ -806,6 +889,84 @@ export default function ProducaoPanel({
               </table>
             </div>
           )
+        ) : isGeladeiraView ? (
+          visibleGeladeira.length === 0 ? (
+            <div style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.88rem' }}>
+              ❄️ Nenhum produto na Geladeira no momento. Use o botão <strong>"❄️ Congelar Sazonais em Lote"</strong> acima (ou o botão <strong>❄️</strong> em qualquer produto) para hibernar itens fora de época!
+            </div>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="data-table" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>FT / Produto Sazonal</th>
+                    <th style={{ textAlign: 'center' }}>Temporada</th>
+                    <th style={{ textAlign: 'center' }}>Data de Aviso / Retorno</th>
+                    <th style={{ textAlign: 'center' }}>Est. Físico</th>
+                    <th style={{ textAlign: 'center' }}>Site (aem3d.com.br)</th>
+                    <th style={{ textAlign: 'right' }}>Ação</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleGeladeira.map((f) => {
+                    const isDue = isGeladeiraReturnDue(f.geladeira, 15);
+                    return (
+                      <tr key={f.id} style={isDue ? { background: 'rgba(254, 243, 199, 0.35)' } : {}}>
+                        <td>
+                          <div style={{ fontWeight: 800, fontSize: '0.85rem' }}>
+                            <span style={{ color: '#0369A1', marginRight: '6px' }}>{f.id}</span>
+                            {f.nome}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          <span style={{ padding: '3px 9px', borderRadius: '999px', fontSize: '0.73rem', fontWeight: 800, background: '#E0F2FE', color: '#0369A1' }}>
+                            ❄️ {f.geladeira?.label || 'Sazonal'}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'center', fontWeight: 700, fontSize: '0.8rem' }}>
+                          <div>{formatGeladeiraReturnDate(f.geladeira?.dataRetorno)}</div>
+                          {isDue && (
+                            <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#B45309' }}>
+                              🔔 Época chegando — confirmar!
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ textAlign: 'center', fontWeight: 800 }}>{f.estoque} un</td>
+                        <td style={{ textAlign: 'center' }}>
+                          <span style={{ fontSize: '0.73rem', fontWeight: 700, color: '#64748B' }}>
+                            🚫 Oculto do site
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px' }}>
+                            {onOpenFreezeSingle && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenFreezeSingle(f)}
+                                style={{ padding: '5px 8px', borderRadius: '7px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
+                                title="Alterar temporada ou data de retorno"
+                              >
+                                📅 Data
+                              </button>
+                            )}
+                            {onConfirmThaw && (
+                              <button
+                                type="button"
+                                onClick={() => onConfirmThaw([f.id])}
+                                style={{ padding: '5px 10px', borderRadius: '7px', border: 'none', background: '#059669', color: '#fff', fontWeight: 800, fontSize: '0.74rem', cursor: 'pointer' }}
+                              >
+                                ☀️ Tirar da Geladeira
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
         ) : visibleForecast.length === 0 ? (
           <div style={{ padding: '2.5rem', textAlign: 'center', color: '#059669', fontWeight: 700, fontSize: '0.88rem' }}>
             ✅ Nenhum item nesta categoria para os próximos {horizonDays} dias!
@@ -897,22 +1058,43 @@ export default function ProducaoPanel({
                       </div>
                     </td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => handleSendToQueue(r, Math.max(1, r.suggestedQty || 2))}
-                        style={{
-                          padding: '5px 10px',
-                          borderRadius: '7px',
-                          border: 'none',
-                          background: '#7C3AED',
-                          color: '#fff',
-                          fontWeight: 700,
-                          fontSize: '0.74rem',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        + Fila ({Math.max(1, r.suggestedQty || 2)} un)
-                      </button>
+                      <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleSendToQueue(r, Math.max(1, r.suggestedQty || 2))}
+                          style={{
+                            padding: '5px 10px',
+                            borderRadius: '7px',
+                            border: 'none',
+                            background: '#7C3AED',
+                            color: '#fff',
+                            fontWeight: 700,
+                            fontSize: '0.74rem',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          + Fila ({Math.max(1, r.suggestedQty || 2)} un)
+                        </button>
+                        {onOpenFreezeSingle && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenFreezeSingle(r.parentFt)}
+                            title={`Colocar ${r.ftId} na Geladeira (sazonal fora de época — sai de Produção, Home e Site)`}
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '7px',
+                              border: '1px solid #7DD3FC',
+                              background: '#E0F2FE',
+                              color: '#0369A1',
+                              fontWeight: 800,
+                              fontSize: '0.74rem',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            ❄️
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

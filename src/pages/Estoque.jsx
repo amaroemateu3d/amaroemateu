@@ -41,6 +41,7 @@ import {
 } from '../services/shopee';
 import ShopeeEstoquePanel from '../components/estoque/ShopeeEstoquePanel';
 import ProducaoPanel from '../components/estoque/ProducaoPanel';
+import GeladeiraModal, { formatGeladeiraReturnDate, isGeladeiraReturnDue } from '../components/estoque/GeladeiraModal';
 import { ShopeePasteUrlModal, ShopeeAppConfigModal } from '../components/estoque/ShopeeConfigModals';
 import './Estoque.css';
 
@@ -56,7 +57,22 @@ export default function Estoque() {
   const { profile, session } = useAuth();
   const empresaId = profile?.empresa_id || 'a0d8e8fc-66de-4e31-8c4d-eb4044c3c3a9';
 
-  const [activeViewTab, setActiveViewTab] = useState('fisico'); // 'fisico' | 'producao' | 'ml' | 'shopee'
+  const [activeViewTab, setActiveViewTab] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (['fisico', 'producao', 'ml', 'shopee'].includes(t)) return t;
+    }
+    return 'fisico';
+  }); // 'fisico' | 'producao' | 'ml' | 'shopee'
+  const [initialProdFilter] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('filter') || '';
+    }
+    return '';
+  });
+  const [hideGeladeira, setHideGeladeira] = useState(false);
+  const [geladeiraModal, setGeladeiraModal] = useState({ isOpen: false, mode: 'single', targetFt: null });
+  const [savingGeladeira, setSavingGeladeira] = useState(false);
   const [productionQueue, setProductionQueue] = useState([]);
   const [recentOrders30d, setRecentOrders30d] = useState([]);
   const [siteSyncing, setSiteSyncing] = useState(false);
@@ -554,6 +570,8 @@ export default function Estoque() {
             estoqueCasa,
             estoque: estoqueGalpao + estoqueCasa,
             variacoes,
+            geladeira: rawData.geladeira || null,
+            isGeladeira: Boolean(rawData.geladeira?.ativo),
             rawData
           };
         });
@@ -818,6 +836,8 @@ export default function Estoque() {
           estoqueCasa: c,
           estoque: g + c,
           isKit,
+          geladeira: ft.geladeira || null,
+          isGeladeira: Boolean(ft.isGeladeira),
           hasVariacoes: true,
           totalVariacoes: ft.variacoes.length,
           activeChannels,
@@ -842,6 +862,8 @@ export default function Estoque() {
       estoqueCasa: ft.estoqueCasa,
       estoque: ft.estoque,
       isKit,
+      geladeira: ft.geladeira || null,
+      isGeladeira: Boolean(ft.isGeladeira),
       hasVariacoes: false,
       totalVariacoes: 0,
       activeChannels,
@@ -1839,10 +1861,79 @@ export default function Estoque() {
     }
   };
 
-  // Filtra pelo campo de busca + filtro anunciados + aplica ordenação
+  // ============================================================================
+  // MODO GELADEIRA (PRODUTOS SAZONAIS — SAI DE PRODUÇÃO, HOME, SITE E AUTO-BOOST)
+  // ============================================================================
+  const geladeiraFts = useMemo(() => fts.filter((f) => f.isGeladeira), [fts]);
+  const dueReturnGeladeiraFts = useMemo(
+    () => geladeiraFts.filter((f) => isGeladeiraReturnDue(f.geladeira, 15)),
+    [geladeiraFts]
+  );
+
+  const handleSaveGeladeira = async (ftIds = [], geladeiraObj = null) => {
+    const cleanIds = Array.from(new Set((ftIds || []).filter(Boolean)));
+    if (cleanIds.length === 0) return;
+    setSavingGeladeira(true);
+    try {
+      const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
+      const SUPA_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const headers = { apikey: SUPA_KEY, Authorization: `Bearer ${SUPA_KEY}` };
+
+      for (const ftId of cleanIds) {
+        const getResp = await fetch(
+          `${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}&select=data`,
+          { headers }
+        );
+        if (!getResp.ok) continue;
+        const rows = await getResp.json();
+        const curData = rows?.[0]?.data || {};
+        const nextData = { ...curData };
+        if (geladeiraObj?.ativo) {
+          nextData.geladeira = geladeiraObj;
+        } else {
+          delete nextData.geladeira;
+        }
+        await fetch(`${SUPA_URL}/rest/v1/fichas_tecnicas?id=eq.${encodeURIComponent(ftId)}`, {
+          method: 'PATCH',
+          headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+          body: JSON.stringify({ data: nextData }),
+        });
+      }
+
+      setGeladeiraModal({ isOpen: false, mode: 'single', targetFt: null });
+      await fetchEstoque();
+    } catch (e) {
+      console.error('Erro ao atualizar Geladeira:', e);
+      alert('Erro ao salvar status da Geladeira: ' + (e?.message || String(e)));
+    } finally {
+      setSavingGeladeira(false);
+    }
+  };
+
+  const handleConfirmThawGeladeira = async (ftListOrIds = []) => {
+    const ids = (Array.isArray(ftListOrIds) ? ftListOrIds : [ftListOrIds])
+      .map((x) => (typeof x === 'string' ? x : x?.id || x?.ftId))
+      .filter(Boolean);
+    if (ids.length === 0) return;
+    const namesPreview = ids
+      .slice(0, 5)
+      .map((id) => {
+        const f = fts.find((x) => x.id === id);
+        return f ? `• ${f.id} — ${f.nome}` : `• ${id}`;
+      })
+      .join('\n');
+    const ok = window.confirm(
+      `☀️ Confirmar saída da Geladeira para ${ids.length} ${ids.length === 1 ? 'produto' : 'produtos'}?\n\n${namesPreview}${ids.length > 5 ? `\n... e mais ${ids.length - 5}` : ''}\n\nAo confirmar, ${ids.length === 1 ? 'ele volta' : 'eles voltam'} para os alertas de Produção, Home, Shopee Auto-Impulsionar e voltam a aparecer automaticamente no Site (aem3d.com.br).`
+    );
+    if (!ok) return;
+    await handleSaveGeladeira(ids, { ativo: false });
+  };
+
+  // Filtra pelo campo de busca + filtro anunciados + ocultar geladeira + aplica ordenação
   const filteredRows = allRows
     .filter(r => {
       if (filterAnunciados && !r.isAnunciado) return false;
+      if (hideGeladeira && r.isGeladeira) return false;
       const term = searchTerm.toLowerCase().trim();
       if (!term) return true;
       return (
@@ -2020,6 +2111,46 @@ export default function Estoque() {
         </div>
       </div>
 
+      {/* Aviso de Confirmação quando itens na Geladeira chegam na data de retorno */}
+      {dueReturnGeladeiraFts.length > 0 && (
+        <div
+          style={{
+            marginBottom: '1rem',
+            padding: '0.85rem 1.1rem',
+            borderRadius: '12px',
+            background: 'linear-gradient(135deg, #E0F2FE, #FEF3C7)',
+            border: '1.5px solid #0284C7',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ fontSize: '0.85rem', color: '#0C4A6E', fontWeight: 700 }}>
+            🔔 <strong>Retorno Sazonal (Confirmação):</strong> {dueReturnGeladeiraFts.length}{' '}
+            {dueReturnGeladeiraFts.length === 1 ? 'produto na Geladeira chegou' : 'produtos na Geladeira chegaram'} na data de retorno ({dueReturnGeladeiraFts.slice(0, 3).map((f) => f.id).join(', ')}{dueReturnGeladeiraFts.length > 3 ? '...' : ''}). Deseja tirar da Geladeira e reativar no site e produção?
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setActiveViewTab('producao')}
+              style={{ padding: '6px 11px', borderRadius: '8px', border: '1px solid #0284C7', background: '#fff', color: '#0369A1', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer' }}
+            >
+              ❄️ Ver na Geladeira
+            </button>
+            <button
+              type="button"
+              disabled={savingGeladeira}
+              onClick={() => handleConfirmThawGeladeira(dueReturnGeladeiraFts)}
+              style={{ padding: '6px 12px', borderRadius: '8px', border: 'none', background: '#059669', color: '#fff', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer' }}
+            >
+              ☀️ Confirmar e Tirar ({dueReturnGeladeiraFts.length})
+            </button>
+          </div>
+        </div>
+      )}
+
       {activeViewTab === 'fisico' ? (
         <>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '1.25rem' }}>
@@ -2044,6 +2175,50 @@ export default function Estoque() {
                 title="Filtrar apenas produtos marcados como No Ar nos Marketplaces"
               >
                 {filterAnunciados ? '✅' : '☐'} Anunciados no Marketplace ({totalAnunciadosCount})
+              </button>
+
+              {geladeiraFts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setHideGeladeira((p) => !p)}
+                  style={{
+                    background: hideGeladeira ? '#0284C7' : '#F0F9FF',
+                    color: hideGeladeira ? '#fff' : '#0369A1',
+                    border: '1px solid #7DD3FC',
+                    borderRadius: '10px',
+                    padding: '0.55rem 0.9rem',
+                    fontWeight: 700,
+                    fontSize: '0.84rem',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                  title="Ocultar produtos sazonais que estão na Geladeira"
+                >
+                  {hideGeladeira ? '✅' : '❄️'} Ocultar Geladeira ({geladeiraFts.length})
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setGeladeiraModal({ isOpen: true, mode: 'batch', targetFt: null })}
+                style={{
+                  background: '#E0F2FE',
+                  color: '#0369A1',
+                  border: '1px solid #7DD3FC',
+                  borderRadius: '10px',
+                  padding: '0.55rem 0.9rem',
+                  fontWeight: 700,
+                  fontSize: '0.84rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}
+                title="Colocar produtos sazonais (ex: Natal, Páscoa) na Geladeira em lote — sai de Produção, Home e Site"
+              >
+                ❄️ Geladeira Sazonais
               </button>
 
               <button
@@ -2270,17 +2445,67 @@ export default function Estoque() {
                             </span>
                           </td>
                           <td style={{ textAlign: 'center', padding: '8px 4px' }}>
-                            <button
-                              type="button"
-                              className="btn-add-var"
-                              onClick={() => handleOpenVarModal(item)}
-                              title={`Adicionar ou gerenciar variações de ${item.ftId}`}
-                            >
-                              <Plus size={15} />
-                            </button>
+                            <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                className="btn-add-var"
+                                onClick={() => handleOpenVarModal(item)}
+                                title={`Adicionar ou gerenciar variações de ${item.ftId}`}
+                              >
+                                <Plus size={15} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  item.isGeladeira
+                                    ? handleConfirmThawGeladeira([item.ftId])
+                                    : setGeladeiraModal({ isOpen: true, mode: 'single', targetFt: item.parentFt })
+                                }
+                                title={
+                                  item.isGeladeira
+                                    ? `Na Geladeira (${item.geladeira?.label || 'Sazonal'}) — clique para confirmar e tirar da Geladeira`
+                                    : `Colocar ${item.ftId} na Geladeira (sai de Produção, Home e Site)`
+                                }
+                                style={{
+                                  width: '28px',
+                                  height: '28px',
+                                  borderRadius: '7px',
+                                  border: item.isGeladeira ? '1.5px solid #0284C7' : '1px dashed var(--border-color)',
+                                  background: item.isGeladeira ? '#E0F2FE' : 'transparent',
+                                  color: item.isGeladeira ? '#0369A1' : 'var(--text-secondary)',
+                                  cursor: 'pointer',
+                                  fontSize: '0.78rem',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  padding: 0,
+                                }}
+                              >
+                                ❄️
+                              </button>
+                            </div>
                           </td>
                           <td style={{ fontWeight: '500' }}>
-                            <div>{item.nome}</div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <span>{item.nome}</span>
+                              {item.isGeladeira && (
+                                <span
+                                  style={{
+                                    fontSize: '0.68rem',
+                                    fontWeight: 800,
+                                    padding: '1px 7px',
+                                    borderRadius: '999px',
+                                    background: '#E0F2FE',
+                                    color: '#0369A1',
+                                    border: '1px solid #7DD3FC',
+                                  }}
+                                  title="Fora de Produção, Home, Auto-Boost Shopee e oculto no Site (aem3d.com.br)"
+                                >
+                                  ❄️ Geladeira • {item.geladeira?.label || 'Sazonal'}
+                                  {item.geladeira?.dataRetorno ? ` (volta ${formatGeladeiraReturnDate(item.geladeira.dataRetorno)})` : ''}
+                                </span>
+                              )}
+                            </div>
                             {item.sku && (
                               <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', fontFamily: 'monospace', background: 'var(--bg-secondary)', padding: '1px 6px', borderRadius: '4px' }}>
                                 SKU: {item.sku}
@@ -2489,11 +2714,16 @@ export default function Estoque() {
       ) : activeViewTab === 'producao' ? (
         <ProducaoPanel
           allRows={allRows}
+          ftsList={fts}
           recentOrders30d={recentOrders30d}
           queue={productionQueue}
           onSaveQueue={handleSaveProductionQueue}
           onCompleteItemToStock={handleCompleteProductionToStock}
           savingStock={saving}
+          initialFilter={initialProdFilter}
+          onOpenFreezeSingle={(ftObj) => setGeladeiraModal({ isOpen: true, mode: 'single', targetFt: ftObj })}
+          onOpenFreezeBatch={() => setGeladeiraModal({ isOpen: true, mode: 'batch', targetFt: null })}
+          onConfirmThaw={handleConfirmThawGeladeira}
         />
       ) : activeViewTab === 'shopee' ? (
         <ShopeeEstoquePanel
@@ -3782,6 +4012,15 @@ export default function Estoque() {
           if (Array.isArray(updated)) setShopeeListings(updated);
           await fetchEstoque();
         }}
+      />
+      <GeladeiraModal
+        isOpen={geladeiraModal.isOpen}
+        mode={geladeiraModal.mode}
+        targetFt={geladeiraModal.targetFt}
+        ftsList={fts}
+        saving={savingGeladeira}
+        onClose={() => setGeladeiraModal({ isOpen: false, mode: 'single', targetFt: null })}
+        onSave={handleSaveGeladeira}
       />
     </div>
   );

@@ -178,6 +178,8 @@ export default function Home() {
         id,
         nome: d.nomePeca || id,
         isKit: Boolean(d.isKit && Array.isArray(d.components) && d.components.length > 0),
+        isGeladeira: Boolean(d.geladeira?.ativo),
+        geladeira: d.geladeira || null,
         components: Array.isArray(d.components) ? d.components : [],
         estoqueDireto: directStock,
         estoqueTotal: directStock,
@@ -426,10 +428,27 @@ export default function Home() {
 
     const criticalStockItems = [];
     const productsToImprove = [];
+    const geladeiraDueReturn = [];
+
+    Object.values(ftMap).forEach(ft => {
+      if (!ft.isGeladeira || !ft.geladeira?.dataRetorno) return;
+      const dt = new Date(`${String(ft.geladeira.dataRetorno).slice(0, 10)}T12:00:00`);
+      if (isNaN(dt.getTime())) return;
+      const diffDays = Math.ceil((dt.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+      if (diffDays <= 15) {
+        geladeiraDueReturn.push({
+          ft_id: ft.id,
+          nome: ft.nome,
+          label: ft.geladeira.label || 'Sazonal',
+          dataRetorno: ft.geladeira.dataRetorno,
+          diffDays
+        });
+      }
+    });
 
     activeLinkedFts.forEach(ftId => {
       const ft = ftMap[ftId];
-      if (!ft) return;
+      if (!ft || ft.isGeladeira) return;
       const sold30 = soldLast30dByFt[ftId] || 0;
 
       // KITs: avalia pelo estoque real calculado pelos componentes (não pelas variações vazias do kit)
@@ -505,6 +524,18 @@ export default function Home() {
         detail: `${topConsig.cliente}: ${topConsig.openBatches} lotes com saldo pendente (lote mais antigo há ${topConsig.oldestDaysOpen} dias${topConsig.daysSinceLastPayment !== null ? ` • último acerto há ${topConsig.daysSinceLastPayment} dias` : ''}).`,
         to: '/consignados',
         cta: 'Conferir Consignados'
+      });
+    }
+
+    if (geladeiraDueReturn.length > 0) {
+      const labels = Array.from(new Set(geladeiraDueReturn.map(g => g.label))).slice(0, 2).join(', ');
+      priorities.push({
+        type: 'estoque',
+        severity: 'medium',
+        title: `❄️ ${geladeiraDueReturn.length} ${geladeiraDueReturn.length === 1 ? 'item sazonal pronto' : 'itens sazonais prontos'} para sair da Geladeira (${labels})`,
+        detail: `Chegou a época de retorno (${geladeiraDueReturn.slice(0, 3).map(g => g.ft_id).join(', ')}). Acesse Estoque > Produção para confirmar quais deseja tirar da Geladeira e reativar no site.`,
+        to: '/estoque?tab=producao&filter=geladeira',
+        cta: 'Confirmar Retorno'
       });
     }
 
